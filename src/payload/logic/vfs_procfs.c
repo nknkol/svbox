@@ -1261,6 +1261,8 @@ long pb_proc_maps(Bridge *b, int flags)
 
     int is_self = (pid == self_pid);
     int is_hm = platform_is_harmonyos();
+    struct vdev_compat32_mm cmm;
+    int has_cmm = is_self && vdev_compat32_get_mm(&cmm);
     long kfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, O_RDONLY | O_CLOEXEC, 0, 0, 0);
     if (kfd < 0) return kfd;
 
@@ -1460,6 +1462,23 @@ long pb_proc_maps(Bridge *b, int flags)
                 maps_emit(&w, line, prefix_len);
                 maps_emit(&w, vname, 6);
                 maps_emit(&w, "\n", 1);
+            } else if (has_cmm && is_smaps != 2 && path_len == 0 &&
+                       ((cmm.start_stack && start <= cmm.start_stack && cmm.start_stack <= end) ||
+                        (cmm.start_brk && cmm.brk > cmm.start_brk && start <= cmm.start_brk && cmm.brk <= end))) {
+                const char *tag = (cmm.start_stack && start <= cmm.start_stack && cmm.start_stack <= end)
+                    ? "[stack]" : "[heap]";
+                size_t prefix_len = (size_t)(ino_end - line);
+                maps_emit(&w, line, prefix_len);
+                size_t col = prefix_len;
+                maps_emit(&w, " ", 1);
+                col++;
+                if (col < 73) {
+                    static const char spaces[74] =
+                        "                                                                         ";
+                    maps_emit(&w, spaces, 73 - col);
+                }
+                maps_emit(&w, tag, strlen(tag));
+                maps_emit(&w, "\n", 1);
             } else {
                 maps_emit(&w, line, line_len);
             }
@@ -1474,6 +1493,126 @@ long pb_proc_maps(Bridge *b, int flags)
     if (w.rc < 0) {
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return w.rc;
+    }
+    return mfd;
+}
+
+static size_t fmt_u64_dec(char *dst, uint64_t v)
+{
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v > 0 && n < sizeof(tmp));
+    for (size_t i = 0; i < n; i++)
+        dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
+/* Virtualize /proc/<self>[/task/<tid>]/stat when a compat32 virtual device has
+ * updated mm layout via TANGO32_SET_MM (matching Linux kernel mm->start_stack
+ * etc., which Bionic pthread_getattr_np reads from /proc/self/stat field 28). */
+long pb_proc_stat(Bridge *b, int flags)
+{
+    struct vdev_compat32_mm cmm;
+    if (!vdev_compat32_get_mm(&cmm))
+        return -ENOENT;
+    if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
+        return -ENOENT;
+    const char *cursor = b->guest + strlen("/proc/");
+    long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long pid = 0;
+    if (!strncmp(cursor, "self/", 5) || !strncmp(cursor, "thread-self/", 12)) {
+        pid = self_pid;
+        cursor = strchr(cursor, '/');
+    } else {
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') pid = pid * 10 + (*cursor++ - '0');
+    }
+    if (pid != self_pid)
+        return -ENOENT;
+    if (!strncmp(cursor, "/task/", 6)) {
+        cursor += 6;
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    }
+    if (strcmp(cursor, "/stat") != 0)
+        return -ENOENT;
+
+    long kfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (kfd < 0) return kfd;
+    char raw[1024];
+    long nr = raw_syscall(__NR_read, kfd, (long)raw, sizeof(raw) - 1, 0, 0, 0);
+    raw_syscall(__NR_close, kfd, 0, 0, 0, 0, 0);
+    if (nr <= 0)
+        return nr < 0 ? nr : -EIO;
+    raw[nr] = '\0';
+
+    /* Find the last ')' separating "<pid> (<comm>)" from space-delimited fields. */
+    const char *rp = NULL;
+    for (long i = nr - 1; i >= 0; i--) {
+        if (raw[i] == ')') {
+            rp = raw + i;
+            break;
+        }
+    }
+    if (!rp)
+        return -ENOENT;
+
+    char out[1280];
+    size_t opos = (size_t)((rp + 1) - raw);
+    if (opos >= sizeof(out) - 64)
+        return -ENOENT;
+    memcpy(out, raw, opos);
+
+    const char *p = rp + 1;
+    const char *end = raw + nr;
+    int idx = 0; /* 0 = state (field 3), 25 = startstack (field 28) */
+    while (p < end && *p != '\n' && *p != '\r') {
+        while (p < end && *p == ' ') p++;
+        if (p >= end || *p == '\n' || *p == '\r') break;
+        const char *tok = p;
+        while (p < end && *p != ' ' && *p != '\n' && *p != '\r') p++;
+        size_t tlen = (size_t)(p - tok);
+
+        uint64_t val = 0;
+        int replace = 0;
+        switch (idx) {
+        case 23: if (cmm.start_code)  { val = cmm.start_code;  replace = 1; } break;
+        case 24: if (cmm.end_code)    { val = cmm.end_code;    replace = 1; } break;
+        case 25: if (cmm.start_stack) { val = cmm.start_stack; replace = 1; } break;
+        case 42: if (cmm.start_data)  { val = cmm.start_data;  replace = 1; } break;
+        case 43: if (cmm.end_data)    { val = cmm.end_data;    replace = 1; } break;
+        case 44: if (cmm.start_brk)   { val = cmm.start_brk;   replace = 1; } break;
+        case 45: if (cmm.arg_start)   { val = cmm.arg_start;   replace = 1; } break;
+        case 46: if (cmm.arg_end)     { val = cmm.arg_end;     replace = 1; } break;
+        case 47: if (cmm.env_start)   { val = cmm.env_start;   replace = 1; } break;
+        case 48: if (cmm.env_end)     { val = cmm.env_end;     replace = 1; } break;
+        default: break;
+        }
+        if (opos + 32 >= sizeof(out))
+            break;
+        out[opos++] = ' ';
+        if (replace) {
+            opos += fmt_u64_dec(out + opos, val);
+        } else {
+            if (opos + tlen + 2 >= sizeof(out)) break;
+            memcpy(out + opos, tok, tlen);
+            opos += tlen;
+        }
+        idx++;
+    }
+    if (opos + 1 < sizeof(out))
+        out[opos++] = '\n';
+
+    long mfd = raw_syscall(__NR_memfd_create, (long)"stat", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+    if (mfd < 0) return mfd;
+    long wrc = write_all_fd((int)mfd, out, opos);
+    if (wrc >= 0) wrc = raw_syscall(__NR_lseek, mfd, 0, 0, 0, 0, 0);
+    if (wrc < 0) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return wrc;
     }
     return mfd;
 }

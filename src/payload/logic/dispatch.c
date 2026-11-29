@@ -15,6 +15,7 @@
 #include "hook_runtime.h"
 #include "host_syscall.h"
 #include "platform.h"
+#include "vdev.h"
 #include "vfs_bridge.h"
 
 #define PROT_READ     0x1
@@ -105,7 +106,10 @@ static long map_exec_copy(const long a[6])
     if (mapped < 0)
         return mapped;
     long rc = read_region(fd, (unsigned char *)mapped, len, a[5]);
-    int skip_patch = should_skip_inline_patch_fd(fd);
+    int skip_patch = should_skip_inline_patch_fd(fd) ||
+                     (vdev_compat32_active() && g_payload_config.seccomp_backstop &&
+                      (unsigned long)mapped + len <= 0x100000000UL &&
+                      (unsigned long)mapped + len >= (unsigned long)mapped);
     if (rc >= 0 && !skip_patch &&
         install_hook_file((void *)mapped, len, (void *)&_start,
                           PROT_READ | PROT_WRITE, fd, (unsigned long)a[5]) < 0) {
@@ -383,7 +387,10 @@ static long map_exec(long number, long a[6])
      * or integrity-checked code stays intact while svc #0 traps cleanly. */
     int skip_mprot_patch = (g_payload_config.seccomp_backstop &&
                             (g_payload_config.no_inline_patch_all ||
-                             g_payload_config.no_inline_patch_count > 0));
+                             g_payload_config.no_inline_patch_count > 0 ||
+                             (vdev_compat32_active() &&
+                              base + (unsigned long)a[1] <= 0x100000000UL &&
+                              base + (unsigned long)a[1] >= base)));
     if (!skip_mprot_patch &&
         install_hook_prot((void *)base, (size_t)a[1], (void *)&_start, (int)a[2]) < 0) {
         /* When --seccomp-backstop is active, leave unpatched svc #0 to the
@@ -594,6 +601,10 @@ long dispatch_syscall(long number, long a[6])
         return rc;
     }
     case __NR_mmap:
+        /* Linux ignores MAP_EXECUTABLE (0x1000) in mmap(2); HarmonyOS rejects
+         * it with -EINVAL. Strip it so standard Linux ELF loaders work. */
+        if (platform_is_harmonyos())
+            a[3] &= ~0x1000L;
         /* On HarmonyOS, a large unhinted mmap(NULL, ...) (e.g. Android Bionic
          * Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
          * exhausting the low 4 GiB space required by Android ART's 32-bit

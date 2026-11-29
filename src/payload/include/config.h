@@ -33,6 +33,7 @@
 #define BINFMT_FLAG_GUEST    2u /* G: guest VFS interpreter */
 #define BINFMT_FLAG_PRESERVE 4u /* P: [interp, path, orig_argv0, argv1...] */
 #define BINFMT_FLAG_ARGV0    8u /* 0: [interp, "-0", orig_argv0, path, argv1...] */
+#define BINFMT_FLAG_OPEN    16u /* O: open target binary and pass FD via AT_EXECFD */
 
 struct binfmt_entry {
     uint8_t  kind;
@@ -261,6 +262,10 @@ typedef struct payload_config {
      * the host's execve environment. */
     uint64_t init_env_addr;
     uint64_t init_env_size;
+    /* Pre-reserved high VA arena (>4 GiB) for svbox internal runtime mappings
+     * when compat32 guests reserve the 64-bit VA space above 4 GiB. */
+    uint64_t internal_arena_base;
+    uint64_t internal_arena_size;
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
 } payload_config_t;
@@ -281,6 +286,7 @@ typedef struct svbox_handoff {
     int32_t exec_fd;
     int32_t exec_interp_fd;
     int32_t exec_host_interp;
+    int32_t binfmt_exec_fd;
 } svbox_handoff_t;
 
 #endif /* PAYLOAD_CONFIG_H */

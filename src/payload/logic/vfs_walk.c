@@ -53,7 +53,7 @@ static PathFrame *deep_frames(void *opaque)
 {
     Bridge *b = opaque;
     if (!b->deep_frames) {
-        long mem = raw_syscall(__NR_mmap, 0, DEEP_FRAMES_SIZE, 3, 0x22, -1, 0);
+        long mem = svbox_internal_mmap(DEEP_FRAMES_SIZE, 3, 0x22, -1, 0);
         if ((unsigned long)mem >= (unsigned long)-4095)
             return NULL;
         b->deep_frames = (PathFrame *)mem;

@@ -163,10 +163,12 @@ static int backstop_filter(int fast_io)
 		178, /* gettid */
 		21,  /* epoll_ctl */
 		22,  /* epoll_pwait */
+		72,  /* pselect6 */
 		73,  /* ppoll */
 		95,  /* waitid */
 		214, /* brk */
 		260, /* wait4 */
+		278, /* getrandom */
 	};
 	static const unsigned io_allowed[] = {
 		62,  /* lseek */
@@ -185,6 +187,47 @@ static int backstop_filter(int fast_io)
 			BPF(0x15, 0, 0, io_allowed[i]); /* jeq -> allow (patched below) */
 	}
 	int allow_end = n;
+
+	/* Stackless thread-exit teardown (e.g. Tango/compat32 re-parking a thread's
+	 * own stack via mmap(addr, len, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|
+	 * MAP_FIXED|MAP_NORESERVE, -1, 0) immediately before exit(2)) cannot trap
+	 * via SIGSYS onto the stack being unmapped. In non-isolated mode, allow
+	 * that exact PROT_NONE anonymous teardown when strictly outside the
+	 * 0x3e00000000..0x3fffffffff loader/arena/payload window. */
+	int mmap_exit_allow_idx = -1;
+	if (fast_io) {
+		BPF(0x15, 0, 14, 222);        /* jeq __NR_mmap, +0, skip 14 */
+		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
+		BPF(0x15, 0, 12, 0);          /* jeq PROT_NONE */
+		BPF(0x20, 0, 0, 36);          /* ld args[2].hi */
+		BPF(0x15, 0, 10, 0);          /* jeq 0 */
+		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
+		BPF(0x15, 0, 8, 0x4032u);     /* jeq MAP_PRIV|ANON|FIXED|NORESERVE */
+		BPF(0x20, 0, 0, 44);          /* ld args[3].hi */
+		BPF(0x15, 0, 6, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
+		BPF(0x15, 0, 4, 0xffffffffu); /* jeq -1 */
+		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len < 4 GiB) */
+		BPF(0x15, 0, 2, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 20);          /* ld args[0].hi (addr >> 32) */
+		BPF(0x15, 0, 0, 0x3eu);       /* placeholder: patched below -> skip if 0x3e */
+		int skip_3e = n - 1;
+		BPF(0x15, 0, 0, 0x3fu);       /* placeholder: patched below -> skip if 0x3f */
+		int skip_3f = n - 1;
+		mmap_exit_allow_idx = n;
+		BPF(0x05, 0, 0, 0);           /* jmp allow_idx (patched below) */
+		/* Fix up jump offsets now that we know exact block end = n. */
+		int after = n;
+		f[skip_3e - 14].jf = (unsigned char)(after - (skip_3e - 14) - 1);
+		f[skip_3e - 12].jf = (unsigned char)(after - (skip_3e - 12) - 1);
+		f[skip_3e - 10].jf = (unsigned char)(after - (skip_3e - 10) - 1);
+		f[skip_3e - 8].jf  = (unsigned char)(after - (skip_3e - 8) - 1);
+		f[skip_3e - 6].jf  = (unsigned char)(after - (skip_3e - 6) - 1);
+		f[skip_3e - 4].jf  = (unsigned char)(after - (skip_3e - 4) - 1);
+		f[skip_3e - 2].jf  = (unsigned char)(after - (skip_3e - 2) - 1);
+		f[skip_3e].jt      = (unsigned char)(after - skip_3e - 1);
+		f[skip_3f].jt      = (unsigned char)(after - skip_3f - 1);
+	}
 
 	for (int r = 0; r < 2; r++) {
 		if ((ranges[r][0] >> 32) != ((ranges[r][1] - 1) >> 32))
@@ -205,6 +248,8 @@ static int backstop_filter(int fast_io)
 		f[i].jt = (unsigned char)(enosys_idx - i - 1);
 	for (int i = allow_start; i < allow_end; i++)
 		f[i].jt = (unsigned char)(allow_idx - i - 1);
+	if (mmap_exit_allow_idx >= 0)
+		f[mmap_exit_allow_idx].k = (unsigned)(allow_idx - mmap_exit_allow_idx - 1);
 #undef BPF
 	struct { unsigned short len; void *filter; } prog = {(unsigned short)n, f};
 	if (z_syscall(__NR_prctl, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0) < 0)

@@ -7,6 +7,11 @@
 #include "loader.h"
 #include "elf_abi.h"
 #include "binfmt_match.h"
+#include "vdev_proto.h"
+
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0x4000
+#endif
 
 static void z_fini(void)
 {
@@ -156,6 +161,10 @@ static const char *interpreter(const struct image *prog, const char *file,
 	return NULL;
 }
 
+#ifndef AT_EXECFD
+#define AT_EXECFD 2
+#endif
+
 /* The program's auxv: its own headers, entry and interpreter base. */
 static void set_auxv(Elf_auxv_t *av, const struct image *prog, const struct image *interp,
 		     const char *execfn)
@@ -170,6 +179,32 @@ static void set_auxv(Elf_auxv_t *av, const struct image *prog, const struct imag
 		case AT_EXECFN: av->a_un.a_val = (unsigned long)execfn; break;
 		}
 	}
+}
+
+/* Copy auxv into dst, inserting or replacing AT_EXECFD when execfd >= 0. */
+static void build_auxv(Elf_auxv_t *dst, size_t cap, const Elf_auxv_t *src, int execfd)
+{
+	size_t n = 0;
+	int found_execfd = 0;
+	while (src[n].a_type != AT_NULL) {
+		if (n + 1 >= cap)
+			z_errx(1, "auxv exceeds capacity");
+		dst[n] = src[n];
+		if (dst[n].a_type == AT_EXECFD && execfd >= 0) {
+			dst[n].a_un.a_val = (unsigned long)execfd;
+			found_execfd = 1;
+		}
+		n++;
+	}
+	if (execfd >= 0 && !found_execfd) {
+		if (n + 2 > cap)
+			z_errx(1, "auxv exceeds capacity for AT_EXECFD");
+		dst[n].a_type = AT_EXECFD;
+		dst[n].a_un.a_val = (unsigned long)execfd;
+		n++;
+	}
+	dst[n].a_type = AT_NULL;
+	dst[n].a_un.a_val = 0;
 }
 
 /* What the payload needs beyond the options: the guest auxv (for
@@ -198,6 +233,10 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
 		dst->protected_ranges[n][0] = cfg->init_env_addr;
 		dst->protected_ranges[n++][1] = ROUND_PG(cfg->init_env_addr + cfg->init_env_size);
 	}
+	if (cfg->internal_arena_base && cfg->internal_arena_size && n < 64) {
+		dst->protected_ranges[n][0] = cfg->internal_arena_base;
+		dst->protected_ranges[n++][1] = cfg->internal_arena_base + cfg->internal_arena_size;
+	}
 	dst->protected_count = n;
 	dst->init_vma_count = g_loader_vma_count;
 	for (unsigned i = 0; i < g_loader_vma_count && i < CONFIG_MAX_INIT_VMAS; i++)
@@ -211,17 +250,21 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
  * if extra arguments (e.g. --binfmt rewrite) or -e entries expand the
  * vector, place the rebuilt vector safely below the current stack frame. */
 static unsigned long *rebuild_stack(unsigned long *sp, char **argv, int argc, int target,
-				    char **env, int envc, const Elf_auxv_t *auxv)
+				    char **env, int envc, const Elf_auxv_t *auxv,
+				    const Elf_auxv_t *orig_auxv)
 {
 	int new_argc = target < argc ? argc - target : 0;
 	int auxc = 1;
 	while (auxv[auxc - 1].a_type != AT_NULL)
 		auxc++;
+	int orig_auxc = 1;
+	while (orig_auxv[orig_auxc - 1].a_type != AT_NULL)
+		orig_auxc++;
 	char **dst = (char **)(sp + 1);
 	char **dst_env = dst + new_argc + 1;
 	Elf_auxv_t *dst_aux = (Elf_auxv_t *)(dst_env + envc + 1);
 	unsigned long *out_sp = sp;
-	if ((const void *)dst_aux > (const void *)auxv) {
+	if (auxc > orig_auxc || (const void *)dst_aux > (const void *)orig_auxv) {
 		volatile unsigned long frame_anchor = 0;
 		size_t need = (size_t)(1 + new_argc + 1 + envc + 1) * sizeof(unsigned long) +
 			      (size_t)auxc * sizeof(Elf_auxv_t);
@@ -352,6 +395,7 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	const char *named = file;
 	char **bf_argv = NULL;
 	int bf_argc = 0;
+	int bf_execfd = -1;
 	if (!opt.child) {
 		/* The initial program is named relative to the root. */
 		if (cfg.root[0] && file[0] == '/')
@@ -374,10 +418,23 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 			if (bfd >= 0) {
 				uint8_t hdr[256];
 				ssize_t hn = z_read(bfd, hdr, 255);
-				z_close(bfd);
+				int keep_bfd = 0;
 				if (hn > 0 && !binfmt_is_native_aarch64_elf(hdr, (int)hn)) {
 					const struct binfmt_entry *bf = binfmt_find_match(&cfg, hdr, (int)hn);
 					if (bf) {
+						if (bf->flags & BINFMT_FLAG_OPEN) {
+							z_syscall(__NR_lseek, bfd, 0, 0, 0, 0, 0);
+							if (bfd < 3) {
+								long hi = z_syscall(__NR_fcntl, bfd, 0 /* F_DUPFD */, 3, 0, 0, 0);
+								z_close(bfd);
+								bfd = (int)hi;
+							}
+							if (bfd >= 0) {
+								z_syscall(__NR_fcntl, bfd, 2 /* F_SETFD */, 0, 0, 0, 0);
+								bf_execfd = bfd;
+								keep_bfd = 1;
+							}
+						}
 						if (opt.isolate && !(bf->flags & BINFMT_FLAG_GUEST))
 							z_errx(1, "binfmt host interpreter not allowed with --isolate; use :G");
 						const char *f = named;
@@ -426,6 +483,8 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 						bf_argv[bf_argc] = NULL;
 					}
 				}
+				if (!keep_bfd && bfd >= 0)
+					z_close(bfd);
 			}
 		}
 	} else if (!isolated_child && !is_elf_file_at(AT_FDCWD, file)) {
@@ -475,6 +534,17 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		if (total > 0) {
 			char *buf = z_mmap(NULL, ROUND_PG(total), PROT_READ | PROT_WRITE,
 					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (buf != (void *)-1 && (uintptr_t)buf < 0x100000000UL) {
+				char *hi = z_mmap((void *)0x4000000000UL, ROUND_PG(total),
+						  PROT_READ | PROT_WRITE,
+						  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (hi != (void *)-1 && (uintptr_t)hi >= 0x100000000UL) {
+					z_munmap(buf, ROUND_PG(total));
+					buf = hi;
+				} else if (hi != (void *)-1) {
+					z_munmap(hi, ROUND_PG(total));
+				}
+			}
 			if (buf != (void *)-1) {
 				size_t off = 0;
 				for (int i = 0; i < envc; i++) {
@@ -493,9 +563,48 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		}
 	}
 
+	/* When a compat32 virtual device is configured, pre-reserve a 256 MiB
+	 * PROT_NONE|MAP_NORESERVE VA window above 4 GiB (between loader and
+	 * payload) for svbox internal runtime mappings so compat32 translators
+	 * that fill [4 GiB, TASK_SIZE) with PROT_NONE walls cannot push svbox
+	 * internal allocations into the 32-bit guest address space. */
+	int has_compat32 = 0;
+	for (int i = 0; i < cfg.vdev_count; i++) {
+		if (cfg.vdevs[i].type == VDEV_TYPE_COMPAT32) {
+			has_compat32 = 1;
+			break;
+		}
+	}
+	if (has_compat32 && !cfg.internal_arena_base) {
+		static const uint64_t arena_hints[] = {
+			0x3f20000000ULL, 0x3f40000000ULL, 0x3f60000000ULL
+		};
+		const size_t arena_sz = 256UL * 1024UL * 1024UL;
+		for (unsigned hi = 0; hi < 3; hi++) {
+			void *a = z_mmap((void *)(uintptr_t)arena_hints[hi], arena_sz,
+					 PROT_NONE,
+					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE_,
+					 -1, 0);
+			if (a == (void *)(uintptr_t)arena_hints[hi]) {
+				cfg.internal_arena_base = arena_hints[hi];
+				cfg.internal_arena_size = arena_sz;
+				break;
+			}
+			if (a != (void *)-1)
+				z_munmap(a, arena_sz);
+		}
+	}
+
 	unsigned long payload_entry = payload_load(opt.payload);
 	hook_set_section_scan(cfg.seccomp_backstop);
-	g_loader_no_inline_patch = (cfg.seccomp_backstop && cfg.no_inline_patch_all);
+	/* Userspace compat32 binary translators maintain static PC tables
+	 * (interrupt_restart_list / safemem_trap_list) over their own svc #0 sites
+	 * to interrupt blocking syscalls on async signals (e.g. GC stop-the-world).
+	 * Keep the translator image bit-for-bit unmodified when --seccomp-backstop
+	 * is active: hot sync/time/poll/I/O syscalls run natively via seccomp ALLOW
+	 * at their original PCs, while VFS/ioctl/mmap trap cleanly via SIGSYS. */
+	int is_compat32_interp = (has_compat32 && (bf_argv != NULL || opt.binfmt_exec_fd >= 0));
+	g_loader_no_inline_patch = (cfg.seccomp_backstop && (cfg.no_inline_patch_all || is_compat32_interp));
 	hook_set_scratch(cfg.isolate ? NULL : cfg.mount_scratch);
 	/* An isolated child reads the program and interpreter from the FDs the
 	 * broker opened (and closes them); otherwise they are opened here. */
@@ -517,11 +626,14 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	if (!isolated_child && opt.exec_fd > 2)
 		z_close(opt.exec_fd);
 
-	set_auxv(auxv, &prog, interp_path ? &interp : NULL,
+	int execfd_aux = opt.child ? opt.binfmt_exec_fd : bf_execfd;
+	Elf_auxv_t guest_auxv[CONFIG_AUXV_PAIRS];
+	build_auxv(guest_auxv, CONFIG_AUXV_PAIRS, auxv, execfd_aux);
+	set_auxv(guest_auxv, &prog, interp_path ? &interp : NULL,
 		 opt.exec_path ? opt.exec_path :
 		 bf_argv ? bf_guest_path :
 		 opt.target < argc ? argv[opt.target] : file);
-	configure_payload(payload_entry, &cfg, auxv);
+	configure_payload(payload_entry, &cfg, guest_auxv);
 
 	if (cfg.log_level != LOG_LEVEL_NONE)
 		debugger_install();
@@ -566,7 +678,7 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	if (*name)
 		z_prctl(15 /* PR_SET_NAME */, (unsigned long)name, 0);
 	sp = rebuild_stack(sp, bf_argv ? bf_argv : argv, bf_argv ? bf_argc : argc,
-			   bf_argv ? 0 : opt.target, env, envc, auxv);
+			   bf_argv ? 0 : opt.target, env, envc, guest_auxv, auxv);
 	z_trampo((void (*)(void))(interp_path ? interp.entry : prog.entry), sp, z_fini);
 	z_exit(0);
 }

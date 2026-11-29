@@ -135,6 +135,16 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 	void *hint = dyn ? NULL : (void *)minva;
 	unsigned char *base = z_mmap(hint, maxva - minva, PROT_NONE,
 				     (dyn ? 0 : MAP_FIXED_NOREPLACE_) | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (dyn && base != (void *)-1 && (unsigned long)base < 0x100000000UL) {
+		unsigned char *hi = z_mmap((void *)0x4000000000UL, maxva - minva, PROT_NONE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (hi != (void *)-1 && (unsigned long)hi >= 0x100000000UL) {
+			z_munmap(base, maxva - minva);
+			base = hi;
+		} else if (hi != (void *)-1) {
+			z_munmap(hi, maxva - minva);
+		}
+	}
 	if (base == (void *)-1 || (!dyn && base != hint))
 		z_errx(1, "can't load ELF %s: address range unavailable", file);
 	unsigned long bias = dyn ? (unsigned long)base - minva : 0;

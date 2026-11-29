@@ -351,7 +351,8 @@ static void add_binfmt(payload_config_t *cfg, const char *spec)
 			else if (*f == 'G') flags |= BINFMT_FLAG_GUEST;
 			else if (*f == 'P') flags |= BINFMT_FLAG_PRESERVE;
 			else if (*f == '0') flags |= BINFMT_FLAG_ARGV0;
-			else z_errx(1, "--binfmt unknown flag '%c' (expect H|G|P|0)", *f);
+			else if (*f == 'O') flags |= BINFMT_FLAG_OPEN;
+			else z_errx(1, "--binfmt unknown flag '%c' (expect H|G|P|0|O)", *f);
 		}
 	}
 	if ((flags & BINFMT_FLAG_HOST) && (flags & BINFMT_FLAG_GUEST))
@@ -482,6 +483,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	opt->exec_fd = g_handoff.exec_fd;
 	opt->exec_interp_fd = g_handoff.exec_interp_fd;
 	opt->exec_host_interp = g_handoff.exec_host_interp ? 1 : 0;
+	opt->binfmt_exec_fd = g_handoff.binfmt_exec_fd;
 }
 
 void options_print_help(int fd)
@@ -573,6 +575,7 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	z_memset(opt, 0, sizeof(*opt));
 	opt->exec_fd = -1;
 	opt->exec_interp_fd = -1;
+	opt->binfmt_exec_fd = -1;
 	opt->target = argc;
 	z_memset(cfg, 0, sizeof(*cfg));
 	cfg->mode = CONFIG_MODE_COMPAT;
@@ -770,13 +773,11 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 		} else if (is(arg, "--vdev")) {
 			const char *spec = value(argc, argv, &i);
 			const char *c1 = z_strchr(spec, ':');
-			if (!c1 || c1 == spec || !c1[1])
-				z_errx(1, "--vdev needs GUEST:SOCK[:chr|binder]");
+			if (!c1 || c1 == spec)
+				z_errx(1, "--vdev needs GUEST:SOCK[:chr|binder|tun|compat32]");
 			const char *c2 = z_strchr(c1 + 1, ':');
 			size_t glen = (size_t)(c1 - spec);
 			size_t slen = c2 ? (size_t)(c2 - (c1 + 1)) : z_strlen(c1 + 1);
-			if (spec[0] != '/' || c1[1] != '/' || glen >= CONFIG_MAX_PATH || slen == 0 || slen >= CONFIG_MAX_PATH)
-				z_errx(1, "--vdev needs absolute GUEST and SOCK paths");
 			int32_t vtype = VDEV_TYPE_CHR;
 			if (c2) {
 				if (is(c2 + 1, "chr"))
@@ -785,15 +786,22 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 					vtype = VDEV_TYPE_BINDER;
 				else if (is(c2 + 1, "tun"))
 					vtype = VDEV_TYPE_TUN;
+				else if (is(c2 + 1, "compat32"))
+					vtype = VDEV_TYPE_COMPAT32;
 				else
-					z_errx(1, "invalid --vdev type %s (expect chr|binder|tun)", c2 + 1);
+					z_errx(1, "invalid --vdev type %s (expect chr|binder|tun|compat32)", c2 + 1);
 			}
+			if (spec[0] != '/' || glen >= CONFIG_MAX_PATH || slen >= CONFIG_MAX_PATH)
+				z_errx(1, "--vdev needs absolute GUEST path");
+			if (vtype != VDEV_TYPE_COMPAT32 && (slen == 0 || c1[1] != '/'))
+				z_errx(1, "--vdev needs absolute GUEST and SOCK paths");
 			if (cfg->vdev_count >= CONFIG_MAX_VDEVS)
 				z_errx(1, "too many --vdev entries");
 			struct vdev_entry *ve = &cfg->vdevs[cfg->vdev_count++];
 			z_memcpy(ve->guest, spec, glen);
 			ve->guest[glen] = '\0';
-			z_memcpy(ve->sock, c1 + 1, slen);
+			if (slen > 0)
+				z_memcpy(ve->sock, c1 + 1, slen);
 			ve->sock[slen] = '\0';
 			ve->type = vtype;
 		} else if (is(arg, "-w") || is(arg, "--workdir")) {

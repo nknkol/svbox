@@ -53,6 +53,7 @@ struct loader_options {
 	int isolate;             /* --isolate: start the broker (initial loader) */
 	int exec_interp_fd;      /* isolation: the interpreter, opened by the broker */
 	int exec_host_interp;    /* --binfmt H: load target's PT_INTERP from host path */
+	int binfmt_exec_fd;      /* --binfmt O: target binary FD passed via AT_EXECFD */
 	int filter_dump;         /* --dump-filter: print the guest filter */
 	const char *cwd;         /* -w / --workdir: guest working directory */
 	int emulate_mounts;      /* --emulate-mounts: a new shared mount table */

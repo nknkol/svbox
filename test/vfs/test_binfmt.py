@@ -46,6 +46,20 @@ void run(long *sp)
     for (long i = 0; i < argc; i++) {
         text("ARG["); num(i); text("]="); text(av[i]); text("\n");
     }
+    char **ev = av + argc + 1;
+    while (*ev) ev++;
+    unsigned long *aux = (unsigned long *)(ev + 1);
+    for (long i = 0; aux[i]; i += 2) {
+        if (aux[i] == 2 /* AT_EXECFD */) {
+            long efd = (long)aux[i + 1];
+            unsigned char magic[4] = {0, 0, 0, 0};
+            long rn = sc(63, efd, (long)magic, 4, 0, 0, 0);
+            if (rn == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+                text("EXECFD_ELF_OK\n");
+            }
+            break;
+        }
+    }
     char buf[512];
     long n = sc(78, -100, (long)"/proc/self/exe", (long)buf, sizeof(buf) - 1, 0, 0);
     if (n > 0) {
@@ -396,6 +410,266 @@ with tempfile.TemporaryDirectory(prefix="binfmt-", dir=build) as tmp:
         ["--seccomp-backstop", "--trap-sigsys", "--no-inline-patch"],
         ["./bin/sigmask_test"],
         ["SIGRETURN_SIGSYS_OK\n"],
+    )
+
+    # 10c. --binfmt HPO passes AT_EXECFD on initial and child execve
+    run_check(
+        "initial exec binfmt HPO delivers AT_EXECFD",
+        ["--binfmt", f"arm:{host_interp}:HPO"],
+        ["./bin/fake_arm", "arg1"],
+        [
+            "INTERP_ARGC=4\n",
+            f"ARG[0]={host_interp}\n",
+            "ARG[1]=/bin/fake_arm\n",
+            "ARG[2]=./bin/fake_arm\n",
+            "ARG[3]=arg1\n",
+            "EXECFD_ELF_OK\n",
+        ],
+    )
+    run_check(
+        "child execve binfmt HPO delivers AT_EXECFD",
+        ["--binfmt", f"arm:{host_interp}:HPO"],
+        ["./bin/launcher", "/bin/fake_arm", "arm0", "arg2"],
+        [
+            "INTERP_ARGC=4\n",
+            f"ARG[0]={host_interp}\n",
+            "ARG[1]=/bin/fake_arm\n",
+            "ARG[2]=arm0\n",
+            "ARG[3]=arg2\n",
+            "EXECFD_ELF_OK\n",
+        ],
+    )
+
+    # 10d. --vdev /dev/tango32::compat32 ioctls + dup/fork inheritance + MAP_EXECUTABLE
+    compat32_c = COMMON_SC + r"""
+    struct ver { unsigned short major, minor; };
+    struct lseek_req { unsigned int fd, whence; unsigned long offset, result; };
+    struct gd_req { unsigned int fd, count; unsigned long dirp; };
+    void _start(void) {
+        long fd = sc(56, -100, (long)"/dev/tango32", 02000000 /* O_CLOEXEC */, 0, 0, 0);
+        if (fd < 0) sc(94, 1, 0, 0, 0, 0, 0);
+        /* Move FD to high slot via F_DUPFD_CLOEXEC and close original (like Tango fd_manager) */
+        long hfd = sc(25 /* fcntl */, fd, 1030 /* F_DUPFD_CLOEXEC */, 64, 0, 0, 0);
+        sc(57, fd, 0, 0, 0, 0, 0);
+        if (hfd < 64) sc(94, 2, 0, 0, 0, 0, 0);
+        struct ver v = {0, 0};
+        if (sc(29 /* ioctl */, hfd, 0x800474a0UL, (long)&v, 0, 0, 0) != 0 || v.major != 2)
+            sc(94, 3, 0, 0, 0, 0, 0);
+        if (sc(29, hfd, 0x000074a2UL, 0xf7000000UL, 0, 0, 0) != 0)
+            sc(94, 4, 0, 0, 0, 0, 0);
+        long rfd = sc(56, -100, (long)"/real/file", 0, 0, 0, 0);
+        struct lseek_req ls = { (unsigned int)rfd, 2 /* SEEK_END */, 0, 0 };
+        if (rfd < 0 || sc(29, hfd, 0xc01874a7UL, (long)&ls, 0, 0, 0) != 0 || ls.result < 7)
+            sc(94, 5, 0, 0, 0, 0, 0);
+        /* Test MAP_EXECUTABLE (0x1000) stripped on mmap */
+        long mp = sc(222 /* mmap */, 0, 4096, 1 /* PROT_READ */, 0x1002 /* MAP_PRIVATE|MAP_EXECUTABLE */, rfd, 0);
+        if (mp < 0 && mp > -4096) sc(94, 6, 0, 0, 0, 0, 0);
+        sc(215 /* munmap */, mp, 4096, 0, 0, 0, 0);
+        sc(57, rfd, 0, 0, 0, 0, 0);
+        /* Test compat32 getdents64 on /bin */
+        long dfd = sc(56, -100, (long)"/bin", 040000 /* AArch64 O_DIRECTORY */, 0, 0, 0);
+        char dbuf[1024];
+        struct gd_req gd = { (unsigned int)dfd, sizeof(dbuf), (unsigned long)dbuf };
+        if (dfd < 0 || sc(29, hfd, 0x401074a6UL, (long)&gd, 0, 0, 0) <= 0)
+            sc(94, 7, 0, 0, 0, 0, 0);
+        sc(57, dfd, 0, 0, 0, 0, 0);
+        /* Test inheritance across fork() */
+        long pid = sc(220 /* clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (pid == 0) {
+            struct ver cv = {0, 0};
+            long crc = sc(29, hfd, 0x800474a0UL, (long)&cv, 0, 0, 0);
+            sc(94, (crc == 0 && cv.major == 2) ? 0 : 9, 0, 0, 0, 0, 0);
+        }
+        int status = 0;
+        sc(260 /* wait4 */, pid, (long)&status, 0, 0, 0, 0);
+        if (((status >> 8) & 0xff) != 0) sc(94, 8, 0, 0, 0, 0, 0);
+        text("COMPAT32_VDEV_OK\n");
+        sc(94, 0, 0, 0, 0, 0, 0);
+    }
+    """
+    (tdir / "compat32_test.c").write_text(compat32_c)
+    subprocess.run(
+        ["clang", "-O2", "-nostdlib", "-static", "-ffreestanding", "-fno-builtin",
+         "-fno-stack-protector", "-Wl,-e,_start", str(tdir / "compat32_test.c"),
+         "-o", str(root / "bin/compat32_test")],
+        check=True,
+    )
+    run_check(
+        "compat32 local vdev ioctls + dup/fork + MAP_EXECUTABLE",
+        ["--vdev", "/dev/tango32::compat32"],
+        ["./bin/compat32_test"],
+        ["COMPAT32_VDEV_OK\n"],
+    )
+
+    # 10e. compat32 HarmonyOS runtime guarantees:
+    #   - /proc/self/fd/<memfd> & /proc/thread-self/fd/<memfd> reopen fallback with F_SEAL_WRITE
+    #   - TANGO32_SET_MM -> /proc/self/stat field 28 (startstack) + /proc/self/maps [stack]/[heap]
+    #   - seccomp fast-allow for stackless PROT_NONE|0x4032 thread teardown + 0x3e..0x3f protection
+    compat32_rt_c = COMMON_SC + r"""
+    struct mm_req {
+        unsigned long start_code, end_code, start_data, end_data;
+        unsigned long start_brk, brk, start_stack, arg_start, arg_end, env_start, env_end;
+        unsigned long auxv, auxv_size;
+    };
+    static int has_str(const char *hay, long hlen, const char *needle) {
+        long nlen = 0; while (needle[nlen]) nlen++;
+        for (long i = 0; i + nlen <= hlen; i++) {
+            long j = 0;
+            while (j < nlen && hay[i + j] == needle[j]) j++;
+            if (j == nlen) return 1;
+        }
+        return 0;
+    }
+    static void u64_dec(unsigned long v, char *out) {
+        char tmp[32]; int n = 0;
+        if (v == 0) { out[0] = '0'; out[1] = 0; return; }
+        while (v > 0) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+        for (int i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+        out[n] = 0;
+    }
+    static void append_str(char *dst, const char *src) {
+        while (*dst) dst++;
+        while ((*dst++ = *src++)) {}
+    }
+    void _start(void) {
+        /* 1. memfd_create + F_SEAL_WRITE + /proc/{self,thread-self}/fd/<N> reopen */
+        long mfd = sc(279 /* memfd_create */, (long)"tango_maps", 3 /* MFD_CLOEXEC|MFD_ALLOW_SEALING */, 0, 0, 0, 0);
+        if (mfd < 0) sc(94, 10, 0, 0, 0, 0, 0);
+        const char payload[] = "MEMFD_REOPEN_DATA";
+        if (sc(64 /* write */, mfd, (long)payload, sizeof(payload) - 1, 0, 0, 0) != (long)(sizeof(payload) - 1))
+            sc(94, 11, 0, 0, 0, 0, 0);
+        if (sc(25 /* fcntl */, mfd, 1033 /* F_ADD_SEALS */, 8 /* F_SEAL_WRITE */, 0, 0, 0) != 0)
+            sc(94, 12, 0, 0, 0, 0, 0);
+        char fds[24]; u64_dec((unsigned long)mfd, fds);
+        const char *prefixes[2] = { "/proc/self/fd/", "/proc/thread-self/fd/" };
+        for (int k = 0; k < 2; k++) {
+            char p[64]; p[0] = 0;
+            append_str(p, prefixes[k]); append_str(p, fds);
+            long rfd = sc(56 /* openat */, -100, (long)p, 02000000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
+            if (rfd < 0) sc(94, 13 + k, 0, 0, 0, 0, 0);
+            char rb[32];
+            long rn = sc(63 /* read */, rfd, (long)rb, sizeof(rb), 0, 0, 0);
+            if (rn != (long)(sizeof(payload) - 1) || !has_str(rb, rn, payload))
+                sc(94, 15 + k, 0, 0, 0, 0, 0);
+            long seals = sc(25, rfd, 1034 /* F_GET_SEALS */, 0, 0, 0, 0);
+            if ((seals & 8) == 0) sc(94, 17 + k, 0, 0, 0, 0, 0);
+            sc(57, rfd, 0, 0, 0, 0, 0);
+        }
+        sc(57, mfd, 0, 0, 0, 0, 0);
+        text("MEMFD_PROC_REOPEN_OK\n");
+
+        /* 2. TANGO32_SET_MM -> /proc/self/stat startstack + /proc/self/maps [stack]/[heap] */
+        long tfd = sc(56, -100, (long)"/dev/tango32", 02000000, 0, 0, 0);
+        if (tfd < 0) sc(94, 20, 0, 0, 0, 0, 0);
+        unsigned long stk = (unsigned long)sc(222, 0, 65536, 3, 0x22, -1, 0);
+        sc(222, 0, 4096, 0 /* PROT_NONE guard so kernel does not merge VMAs */, 0x22, -1, 0);
+        unsigned long hp  = (unsigned long)sc(222, 0, 16384, 3, 0x22, -1, 0);
+        if ((long)stk < 0 || (long)hp < 0) sc(94, 21, 0, 0, 0, 0, 0);
+        struct mm_req mm = {0};
+        mm.start_brk = hp;
+        mm.brk = hp + 16384;
+        mm.start_stack = stk + 61440;
+        if (sc(29, tfd, 0x406874a1UL, (long)&mm, 0, 0, 0) != 0)
+            sc(94, 22, 0, 0, 0, 0, 0);
+        long sfd = sc(56, -100, (long)"/proc/self/stat", 0, 0, 0, 0);
+        char sbuf[1024];
+        long sn = sfd >= 0 ? sc(63, sfd, (long)sbuf, sizeof(sbuf) - 1, 0, 0, 0) : -1;
+        if (sfd >= 0) sc(57, sfd, 0, 0, 0, 0, 0);
+        if (sn <= 0) sc(94, 23, 0, 0, 0, 0, 0);
+        sbuf[sn] = 0;
+        /* Parse field 28 (startstack): find ')' then count 26 spaces */
+        long idx = sn - 1;
+        while (idx >= 0 && sbuf[idx] != ')') idx--;
+        if (idx < 0) sc(94, 24, 0, 0, 0, 0, 0);
+        int sp_cnt = 0;
+        long f28_start = -1;
+        for (long i = idx + 1; i < sn; i++) {
+            if (sbuf[i] == ' ') {
+                sp_cnt++;
+                if (sp_cnt == 26) { f28_start = i + 1; break; }
+            }
+        }
+        char exp_stk[32]; u64_dec(mm.start_stack, exp_stk);
+        if (f28_start < 0 || !has_str(sbuf + f28_start, sn - f28_start, exp_stk))
+            sc(94, 25, 0, 0, 0, 0, 0);
+
+        long mpfd = sc(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+        static char mbuf[65536];
+        long mn = 0;
+        if (mpfd >= 0) {
+            for (;;) {
+                long r = sc(63, mpfd, (long)(mbuf + mn), (long)sizeof(mbuf) - mn, 0, 0, 0);
+                if (r <= 0) break;
+                mn += r;
+            }
+            sc(57, mpfd, 0, 0, 0, 0, 0);
+        }
+        if (!has_str(mbuf, mn, "[stack]") || !has_str(mbuf, mn, "[heap]"))
+            sc(94, 26, 0, 0, 0, 0, 0);
+        text("SET_MM_PROC_OK\n");
+
+        /* 3. Protected 0x3f window STILL blocked for PROT_NONE|0x4032 */
+        long bad = sc(222, 0x3f00000000L, 4096, 0, 0x4032, -1, 0);
+        if (bad != -1 /* -EPERM */) sc(94, 30, 0, 0, 0, 0, 0);
+
+        /* 4. Stackless child thread teardown via mmap(own_stack, PROT_NONE, 0x4032, -1, 0) + exit(0) */
+        unsigned long tstk = (unsigned long)sc(222, 0, 65536, 3, 0x22, -1, 0);
+        if ((long)tstk < 0) sc(94, 31, 0, 0, 0, 0, 0);
+        volatile unsigned int ctid = 1;
+        register long x0 __asm__("x0") = 0x00250f00 /* CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */;
+        register long x1 __asm__("x1") = (long)(tstk + 65536);
+        register long x2 __asm__("x2") = 0;
+        register long x3 __asm__("x3") = 0;
+        register long x4 __asm__("x4") = (long)&ctid;
+        register long x8 __asm__("x8") = 220 /* clone */;
+        register long x19_stk __asm__("x19") = (long)tstk;
+        __asm__ volatile(
+            "svc #0\n"
+            "cbnz x0, 1f\n"
+            "mov x0, x19\n"
+            "mov x1, #65536\n"
+            "mov x2, #0\n"
+            "mov x3, #0x4032\n"
+            "mov x4, #-1\n"
+            "mov x5, #0\n"
+            "mov x8, #222\n"
+            "svc #0\n"
+            "mov x0, #0\n"
+            "mov x8, #93\n"
+            "svc #0\n"
+            "1:\n"
+            : "+r"(x0)
+            : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(x19_stk)
+            : "memory", "x5", "cc"
+        );
+        if (x0 < 0) sc(94, 32, 0, 0, 0, 0, 0);
+        while (ctid != 0) {
+            sc(98 /* futex */, (long)&ctid, 0 /* FUTEX_WAIT */, 1, 0, 0, 0);
+        }
+        text("STACKLESS_TEARDOWN_OK\n");
+        sc(94, 0, 0, 0, 0, 0, 0);
+    }
+    """
+    (tdir / "compat32_rt_test.c").write_text(compat32_rt_c)
+    subprocess.run(
+        ["clang", "-O2", "-nostdlib", "-static", "-ffreestanding", "-fno-builtin",
+         "-fno-stack-protector", "-Wl,-e,_start", str(tdir / "compat32_rt_test.c"),
+         "-o", str(root / "bin/compat32_rt_test")],
+        check=True,
+    )
+    run_check(
+        "compat32 memfd reopen + SET_MM procfs + stackless thread teardown",
+        [
+            "--seccomp-backstop", "--trap-sigsys",
+            "--vdev", "/dev/tango32::compat32",
+            "--binfmt", f"arm:{root / 'bin/compat32_rt_test'}:HPO",
+        ],
+        ["./bin/fake_arm"],
+        [
+            "MEMFD_PROC_REOPEN_OK\n",
+            "SET_MM_PROC_OK\n",
+            "STACKLESS_TEARDOWN_OK\n",
+        ],
     )
 
     # 11. Optional live QEMU user-mode multi-arch chain (runs when qemu-arm/qemu-x86_64 are present)

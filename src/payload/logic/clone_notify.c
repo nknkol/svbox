@@ -44,19 +44,29 @@ __attribute__((weak)) void broker_clone_finish(unsigned long flags, long result)
 __attribute__((weak)) void payload_stack_clone_finish(unsigned long flags, long result)
 { (void)flags; (void)result; }
 
+#include <stddef.h>
+__attribute__((weak)) long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
+__attribute__((weak)) void svbox_internal_munmap(void *addr, size_t len);
+
 static struct clone_pool *get_pool(void)
 {
     struct clone_pool *p = __atomic_load_n(&pool, __ATOMIC_ACQUIRE);
     if (p) return p;
-    long mem = raw_syscall(__NR_mmap, 0, sizeof(*p), PROT_READ | PROT_WRITE,
-                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    long mem = svbox_internal_mmap
+        ? svbox_internal_mmap(sizeof(*p), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0)
+        : raw_syscall(__NR_mmap, 0, sizeof(*p), PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if ((unsigned long)mem >= (unsigned long)-4095) return (void *)mem;
     struct clone_pool *fresh = (void *)mem;
     p = 0;
     if (__atomic_compare_exchange_n(&pool, &p, fresh, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
         return fresh;
-    raw_syscall(__NR_munmap, mem, sizeof(*fresh), 0, 0, 0, 0);
+    if (svbox_internal_munmap)
+        svbox_internal_munmap((void *)mem, sizeof(*fresh));
+    else
+        raw_syscall(__NR_munmap, mem, sizeof(*fresh), 0, 0, 0, 0);
     return p;
 }
 

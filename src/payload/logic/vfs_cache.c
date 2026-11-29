@@ -87,19 +87,21 @@ static void ro_unlock(void)
     __sync_lock_release(&g_ro_lock);
 }
 
+#include "hook_runtime.h"
+
 static struct ro_cache_pool *ro_pool_get(void)
 {
     struct ro_cache_pool *p = __atomic_load_n(&g_ro_pool, __ATOMIC_ACQUIRE);
     if (p)
         return p;
     size_t sz = (sizeof(struct ro_cache_pool) + 4095u) & ~(size_t)4095u;
-    long mem = raw_syscall(__NR_mmap, 0, (long)sz, PROT_RW_, MAP_PRIV_ANON_, -1, 0);
+    long mem = svbox_internal_mmap(sz, PROT_RW_, MAP_PRIV_ANON_, -1, 0);
     if ((unsigned long)mem >= (unsigned long)-4095)
         return NULL;
     struct ro_cache_pool *np = (struct ro_cache_pool *)mem;
     struct ro_cache_pool *expected = NULL;
     if (!__atomic_compare_exchange_n(&g_ro_pool, &expected, np, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        raw_syscall(__NR_munmap, mem, (long)sz, 0, 0, 0, 0);
+        svbox_internal_munmap((void *)mem, sz);
         return expected;
     }
     return np;

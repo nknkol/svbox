@@ -37,14 +37,14 @@ static void *map_shared(int fd, size_t size, int *state, void **slot)
         return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (s == 3 || fd < 0 || !size)
         return NULL;
-    long p = raw_syscall(__NR_mmap, 0, (long)size, PROT_READ_ | PROT_WRITE_, MAP_SHARED_, fd, 0);
+    long p = svbox_internal_mmap(size, PROT_READ_ | PROT_WRITE_, MAP_SHARED_, fd, 0);
     if (p < 0 && p > -4096) {
         __atomic_store_n(state, 3, __ATOMIC_RELEASE);
         return NULL;
     }
     void *expected = NULL;
     if (!__atomic_compare_exchange_n(slot, &expected, (void *)p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        raw_syscall(__NR_munmap, p, (long)size, 0, 0, 0, 0); /* a racing thread won */
+        svbox_internal_munmap((void *)p, size); /* a racing thread won */
         p = (long)expected;
     } else {
         hook_note_internal((uintptr_t)p, size);
@@ -151,8 +151,8 @@ int mounts_unshare(void)
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return -ENOMEM;
     }
-    long mapped = raw_syscall(__NR_mmap, 0, (long)MOUNT_TABLE_SIZE,
-                              PROT_READ_ | PROT_WRITE_, MAP_SHARED_, mfd, 0);
+    long mapped = svbox_internal_mmap(MOUNT_TABLE_SIZE,
+                                      PROT_READ_ | PROT_WRITE_, MAP_SHARED_, (int)mfd, 0);
     if (mapped < 0 && mapped > -4096) {
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return (int)mapped;
@@ -163,7 +163,7 @@ int mounts_unshare(void)
         new_t->lock = 0;
     }
     if (raw_syscall(__NR_dup3, mfd, old_fd, 0, 0, 0, 0) < 0) {
-        raw_syscall(__NR_munmap, mapped, (long)MOUNT_TABLE_SIZE, 0, 0, 0, 0);
+        svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return -EIO;
     }
@@ -174,7 +174,7 @@ int mounts_unshare(void)
     __atomic_add_fetch(&g_mounts_unshare_gen, 1u, __ATOMIC_RELEASE);
     if (prev) {
         hook_unnote_internal((uintptr_t)prev, MOUNT_TABLE_SIZE);
-        raw_syscall(__NR_munmap, (long)prev, (long)MOUNT_TABLE_SIZE, 0, 0, 0, 0);
+        svbox_internal_munmap(prev, MOUNT_TABLE_SIZE);
     }
     return 0;
 }
@@ -682,7 +682,7 @@ static int normalize_virtual_mount(const char *guest, const char **src_out,
 
 long mounts_render(int fd, int info)
 {
-    long mem = raw_syscall(__NR_mmap, 0, sizeof(struct render_scratch), 3, 0x22, -1, 0);
+    long mem = svbox_internal_mmap(sizeof(struct render_scratch), 3, 0x22, -1, 0);
     if (mem < 0 && mem > -4096)
         return mem;
     struct render_scratch *s = (void *)mem;
@@ -781,7 +781,7 @@ long mounts_render(int fd, int info)
         put_row(&s->out, &s->rows[i], info);
     flush(&s->out);
     long rc = s->out.error;
-    raw_syscall(__NR_munmap, mem, sizeof(struct render_scratch), 0, 0, 0, 0);
+    svbox_internal_munmap((void *)mem, sizeof(struct render_scratch));
     return rc;
 }
 

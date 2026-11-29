@@ -50,7 +50,7 @@ static void bridge_release(Bridge *b)
             return;
         }
     if (b->deep_frames)
-        raw_syscall(__NR_munmap, (long)b->deep_frames, DEEP_FRAMES_SIZE, 0, 0, 0, 0);
+        svbox_internal_munmap(b->deep_frames, DEEP_FRAMES_SIZE);
     proot_scratch_free(b, sizeof(Bridge));
 }
 
@@ -454,7 +454,7 @@ static bool optimism_retry(Bridge *b, struct optimism *o, long ret)
     if (ret != -ELOOP)
         return false;
     if (!o->hints) {
-        long mem = raw_syscall(__NR_mmap, 0, sizeof(*o->hints), 3, 0x22, -1, 0);
+        long mem = svbox_internal_mmap(sizeof(*o->hints), 3, 0x22, -1, 0);
         o->hints = (unsigned long)mem >= (unsigned long)-4095 ? NULL : (void *)mem;
         if (o->hints) o->hints->count = 0;
     }
@@ -468,7 +468,7 @@ static bool optimism_retry(Bridge *b, struct optimism *o, long ret)
 
 static void optimism_end(struct optimism *o)
 {
-    if (o->hints) raw_syscall(__NR_munmap, (long)o->hints, sizeof(*o->hints), 0, 0, 0, 0);
+    if (o->hints) svbox_internal_munmap(o->hints, sizeof(*o->hints));
 }
 
 static long bridge_run(long number, long args[6], const struct proot_open_origin *anchor,

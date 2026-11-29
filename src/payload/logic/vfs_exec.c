@@ -261,7 +261,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     s->argv = s->inline_argv;
     if (argc >= EXEC_ARGS) {
         argv_bytes = (argc + CHAIN_EXTRA) * sizeof(char *);
-        long array = raw_syscall(__NR_mmap, 0, (long)argv_bytes, 3, 0x22, -1, 0);
+        long array = svbox_internal_mmap(argv_bytes, 3, 0x22, -1, 0);
         if ((unsigned long)array >= (unsigned long)-4095) {
             proot_scratch_free((void *)mem, sizeof(ExecScratch));
             return array;
@@ -275,6 +275,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     /* Isolation mode: the program (the final ELF) and its interpreter as
      * FDs the broker opened; the child loader reads only those. */
     long target_fd = -1, interp_fd = -1;
+    long binfmt_open_fd = -1;
     if (exec_fd >= 0) {
         /* The guest's FD may be close-on-exec: the chain gets its own copy,
          * which the child loader closes once it has opened the program. In
@@ -366,6 +367,25 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     int script = depth > 0;
     int exec_host_interp = 0;
     if (bf) {
+        if (bf->flags & BINFMT_FLAG_OPEN) {
+            if (target_fd >= 0) {
+                binfmt_open_fd = target_fd;
+                target_fd = -1;
+                raw_syscall(__NR_lseek, binfmt_open_fd, 0, 0, 0, 0, 0);
+            } else if (exec_fd >= 0 && !script) {
+                binfmt_open_fd = raw_syscall(__NR_fcntl, exec_fd, F_DUPFD_CLOEXEC, 3, 0, 0, 0);
+            } else {
+                binfmt_open_fd = raw_syscall(__NR_openat, AT_FDCWD, (long)target,
+                                             O_RDONLY | O_CLOEXEC, 0, 0, 0);
+            }
+            if (binfmt_open_fd < 0) { ret = binfmt_open_fd; goto done; }
+            if (binfmt_open_fd < 3) {
+                long hi = raw_syscall(__NR_fcntl, binfmt_open_fd, F_DUPFD_CLOEXEC, 3, 0, 0, 0);
+                raw_syscall(__NR_close, binfmt_open_fd, 0, 0, 0, 0, 0);
+                if (hi < 0) { binfmt_open_fd = -1; ret = hi; goto done; }
+                binfmt_open_fd = hi;
+            }
+        }
         if (target_fd >= 0) {
             raw_syscall(__NR_close, target_fd, 0, 0, 0, 0, 0);
             target_fd = -1;
@@ -464,6 +484,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
                          (!bf && exec_fd >= 0 ? (int32_t)fd_copy : -1);
     s->handoff.exec_interp_fd = (cfg->isolate && interp_fd >= 0) ? (int32_t)interp_fd : -1;
     s->handoff.exec_host_interp = exec_host_interp ? 1 : 0;
+    s->handoff.binfmt_exec_fd = (int32_t)binfmt_open_fd;
 
     uint32_t ids[8];
     fake_ids_current(ids);
@@ -491,9 +512,12 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     s->handoff.cfg.fake_group_count = group_count;
     for (int i = 0; i < group_count && i < 32; i++)
         s->handoff.cfg.fake_groups[i] = groups[i];
-    /* Child execve passes the guest's own envp directly to the kernel. */
+    /* Child execve passes the guest's own envp directly to the kernel and
+     * reserves a fresh high internal VA arena in the new address space. */
     s->handoff.cfg.init_env_addr = 0;
     s->handoff.cfg.init_env_size = 0;
+    s->handoff.cfg.internal_arena_base = 0;
+    s->handoff.cfg.internal_arena_size = 0;
 
     /* Export FD runtime snapshot BEFORE creating handoff_fd so the snapshot
      * never records the internal handoff descriptor. */
@@ -584,6 +608,10 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         ret = raw_syscall(__NR_fcntl, transport, F_SETFD, 0, 0, 0, 0);
         if (ret < 0) goto done;
     }
+    if (binfmt_open_fd >= 0) {
+        ret = raw_syscall(__NR_fcntl, binfmt_open_fd, F_SETFD, 0, 0, 0, 0);
+        if (ret < 0) goto done;
+    }
     struct reentry_slot *lease = reentry_exec_release();
     /* Isolation mode: the guest filter only lets an FD run. */
     /* The empty path of the loader's constant page (--allow-device). */
@@ -601,7 +629,8 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     if (fd_copy >= 0) raw_syscall(__NR_close, fd_copy, 0, 0, 0, 0, 0);
     if (target_fd >= 0) raw_syscall(__NR_close, target_fd, 0, 0, 0, 0, 0);
     if (interp_fd >= 0) raw_syscall(__NR_close, interp_fd, 0, 0, 0, 0, 0);
-    if (argv_bytes) raw_syscall(__NR_munmap, (long)s->argv, (long)argv_bytes, 0, 0, 0, 0);
+    if (binfmt_open_fd >= 0) raw_syscall(__NR_close, binfmt_open_fd, 0, 0, 0, 0, 0);
+    if (argv_bytes) svbox_internal_munmap(s->argv, argv_bytes);
     proot_scratch_free((void *)mem,sizeof(ExecScratch));
     return ret;
 }

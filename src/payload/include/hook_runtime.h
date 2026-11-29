@@ -20,6 +20,10 @@ int hook_fixed_runtime_overlap(uintptr_t addr, size_t len);
  * touch it while active and /proc/self/maps omits it. */
 int hook_note_internal(uintptr_t base, size_t len);
 void hook_unnote_internal(uintptr_t base, size_t len);
+/* Allocate/free svbox internal mappings inside the pre-reserved high VA arena
+ * (>4 GiB) when active, falling back to plain mmap/munmap otherwise. */
+long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
+void svbox_internal_munmap(void *addr, size_t len);
 /* Reclaim pooled stub-island pages associated with an unmapped code range. */
 void hook_on_munmap(uintptr_t addr, size_t len);
 

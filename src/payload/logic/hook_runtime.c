@@ -46,11 +46,12 @@ static long svc_cache_ftruncate(int fd, long len)
 }
 static long svc_cache_mmap_shared(int fd, size_t len)
 {
-    return raw_syscall(__NR_mmap, 0, (long)len, PROT_READ | PROT_WRITE, 0x01 /* MAP_SHARED */, fd, 0);
+    return svbox_internal_mmap(len, PROT_READ | PROT_WRITE, 0x01 /* MAP_SHARED */, fd, 0);
 }
 static long svc_cache_munmap(void *addr, size_t len)
 {
-    return raw_syscall(__NR_munmap, (long)addr, (long)len, 0, 0, 0, 0);
+    svbox_internal_munmap(addr, len);
+    return 0;
 }
 static long svc_cache_close(int fd)
 {
@@ -91,6 +92,10 @@ extern char __ehdr_start[], _end[];
 
 static int protected_add(uintptr_t lo, uintptr_t hi)
 {
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize && lo >= (uintptr_t)abase && hi <= (uintptr_t)(abase + asize))
+        return 0;
     unsigned n = __atomic_load_n(&protected_count, __ATOMIC_ACQUIRE);
     do {
         if (n >= PROTECTED_MAX) return -1;
@@ -99,6 +104,148 @@ static int protected_add(uintptr_t lo, uintptr_t hi)
     protected_lo[n] = lo;
     __atomic_store_n(&protected_hi[n], hi, __ATOMIC_RELEASE);
     return 0;
+}
+
+/* ---- High-VA internal runtime allocator (above 4 GiB) ---- */
+#define INTERNAL_ARENA_MAX_PAGES 65536u /* 256 MiB / 4 KiB */
+#define INTERNAL_ARENA_WORDS     (INTERNAL_ARENA_MAX_PAGES / 64u)
+static uint64_t g_arena_bits[INTERNAL_ARENA_WORDS];
+static volatile int g_arena_lock;
+static unsigned g_arena_rover;
+
+static inline void arena_lock(void)
+{
+    while (__atomic_test_and_set(&g_arena_lock, __ATOMIC_ACQUIRE))
+        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+}
+static inline void arena_unlock(void)
+{
+    __atomic_clear(&g_arena_lock, __ATOMIC_RELEASE);
+}
+
+static int arena_bit_get(unsigned p)
+{
+    return (int)((g_arena_bits[p >> 6] >> (p & 63)) & 1ull);
+}
+static void arena_bits_set(unsigned start, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        unsigned p = start + i;
+        g_arena_bits[p >> 6] |= (1ull << (p & 63));
+    }
+}
+static void arena_bits_clear(unsigned start, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        unsigned p = start + i;
+        g_arena_bits[p >> 6] &= ~(1ull << (p & 63));
+    }
+}
+
+static int arena_find_run_locked(unsigned total_pages, unsigned start_at, unsigned limit,
+                                 unsigned need, unsigned *out_start)
+{
+    unsigned run = 0;
+    unsigned run_start = start_at;
+    unsigned p = start_at;
+    while (p < limit) {
+        if (run == 0 && (p & 63u) == 0 && p + 64u <= limit && g_arena_bits[p >> 6] == ~0ull) {
+            p += 64u;
+            run_start = p;
+            continue;
+        }
+        if (arena_bit_get(p)) {
+            p++;
+            run = 0;
+            run_start = p;
+        } else {
+            if (run == 0)
+                run_start = p;
+            run++;
+            p++;
+            if (run == need) {
+                *out_start = run_start;
+                return 1;
+            }
+        }
+    }
+    (void)total_pages;
+    return 0;
+}
+
+long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off)
+{
+    if (!len)
+        return -22; /* -EINVAL */
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize) {
+        unsigned total_pages = (unsigned)(asize >> 12);
+        if (total_pages > INTERNAL_ARENA_MAX_PAGES)
+            total_pages = INTERNAL_ARENA_MAX_PAGES;
+        size_t need_sz = (len + 4095u) & ~(size_t)4095u;
+        unsigned need = (unsigned)(need_sz >> 12);
+        if (need > 0 && need <= total_pages) {
+            unsigned start = 0;
+            int found = 0;
+            arena_lock();
+            unsigned rov = g_arena_rover;
+            if (rov >= total_pages) rov = 0;
+            if (arena_find_run_locked(total_pages, rov, total_pages, need, &start) ||
+                (rov > 0 && arena_find_run_locked(total_pages, 0,
+                                                  (rov + need < total_pages ? rov + need : total_pages),
+                                                  need, &start))) {
+                arena_bits_set(start, need);
+                g_arena_rover = (start + need) % total_pages;
+                found = 1;
+            }
+            arena_unlock();
+            if (found) {
+                uintptr_t target = (uintptr_t)abase + ((uintptr_t)start << 12);
+                long rc = raw_syscall(__NR_mmap, (long)target, (long)need_sz, prot,
+                                      flags | 0x10 /* MAP_FIXED */, fd, off);
+                if (rc == (long)target)
+                    return rc;
+                arena_lock();
+                arena_bits_clear(start, need);
+                arena_unlock();
+                if (rc < 0 && rc > -4096)
+                    return rc;
+            }
+        }
+    }
+    return raw_syscall(__NR_mmap, 0, (long)len, prot, flags, fd, off);
+}
+
+void svbox_internal_munmap(void *addr, size_t len)
+{
+    if (!addr || !len)
+        return;
+    uintptr_t a = (uintptr_t)addr;
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize && a >= (uintptr_t)abase && a < (uintptr_t)(abase + asize)) {
+        size_t sz = (len + 4095u) & ~(size_t)4095u;
+        unsigned start = (unsigned)((a - (uintptr_t)abase) >> 12);
+        unsigned count = (unsigned)(sz >> 12);
+        unsigned total_pages = (unsigned)(asize >> 12);
+        if (total_pages > INTERNAL_ARENA_MAX_PAGES)
+            total_pages = INTERNAL_ARENA_MAX_PAGES;
+        if (start < total_pages) {
+            if (count > total_pages - start)
+                count = total_pages - start;
+            /* Re-park VA slot as PROT_NONE|MAP_NORESERVE so compat32 high-VA
+             * reservations never steal it while physical pages are released. */
+            raw_syscall(__NR_mmap, (long)a, (long)((size_t)count << 12), PROT_NONE,
+                        0x02 /* MAP_PRIVATE */ | 0x20 /* MAP_ANONYMOUS */ |
+                        0x10 /* MAP_FIXED */ | 0x4000 /* MAP_NORESERVE */, -1, 0);
+            arena_lock();
+            arena_bits_clear(start, count);
+            arena_unlock();
+            return;
+        }
+    }
+    raw_syscall(__NR_munmap, (long)a, (long)len, 0, 0, 0, 0);
 }
 
 int island_note(uintptr_t base, size_t len)
