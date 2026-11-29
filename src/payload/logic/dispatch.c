@@ -496,6 +496,11 @@ static long install_wrapped_seccomp(long number, const long a[6], unsigned long 
 
 long dispatch_syscall(long number, long a[6])
 {
+    extern volatile int g_proctab_sync_ticks;
+    if (__builtin_expect(g_proctab_sync_ticks > 0, 0)) {
+        extern void proctab_maybe_sync_live_argv(void);
+        proctab_maybe_sync_live_argv();
+    }
     if (number == __NR_prctl && a[0] == PR_GET_AUXV)
         return proot_get_auxv(a);
     if (number == __NR_prctl && a[0] == SVBOX_PR_GET_GUEST_SECCOMP_TRAPS)
@@ -744,6 +749,13 @@ long dispatch_syscall(long number, long a[6])
             }
             if (a[0] == 39 /* PR_GET_NO_NEW_PRIVS */)
                 return guest_nnp;
+        }
+        if (a[0] == 15 /* PR_SET_NAME */ && g_payload_config.proctab_fd >= 0) {
+            extern void proctab_update_self_from_argv(const char *prctl_name);
+            long rc = passthrough(number, a);
+            if (rc == 0)
+                proctab_update_self_from_argv((const char *)(uintptr_t)a[1]);
+            return rc;
         }
         return passthrough(number, a);
     }

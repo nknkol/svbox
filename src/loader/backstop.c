@@ -76,6 +76,20 @@ static void loader_sigsys_handler(int sig, siginfo_t *si, void *ucontext)
 	unsigned long *regs = (unsigned long *)uc->uc_mcontext.regs;
 	if (si->si_errno == BACKSTOP_TRAP_DATA) {
 		unsigned long nr = (unsigned)regs[8];
+		/* In userspace-exec mode, non-thread CLONE_VFORK is trapped so
+		 * the child gets its own COW address space instead of sharing
+		 * mm_struct with the parent across a userspace self-re-exec. */
+		if (nr == __NR_clone && (regs[0] & 0x4000ul /* CLONE_VFORK */) &&
+		    !(regs[0] & 0x10000ul /* CLONE_THREAD */)) {
+			unsigned long orig_stack = regs[1];
+			unsigned long new_flags = regs[0] & ~(0x100ul /* CLONE_VM */ | 0x4000ul /* CLONE_VFORK */);
+			long ret = z_syscall(__NR_clone, (long)new_flags, 0,
+					     (long)regs[2], (long)regs[3], (long)regs[4], 0);
+			regs[0] = (unsigned long)ret;
+			if (ret == 0 && orig_stack != 0)
+				uc->uc_mcontext.sp = orig_stack;
+			return;
+		}
 		long ret = backstop_call(g_payload_entry, regs);
 		regs[0] = (unsigned long)ret;
 		/* rt_sigreturn restores current->blocked from uc->uc_sigmask,
@@ -113,11 +127,11 @@ static void loader_sigsys_handler(int sig, siginfo_t *si, void *ucontext)
 	die_of_signal(sig);
 }
 
-static int backstop_filter(int fast_io)
+static int backstop_filter(int fast_io, int userspace_exec)
 {
 	unsigned long ranges[2][2] = {{(unsigned long)__ehdr_start, (unsigned long)_end},
 				      {g_payload_lo, g_payload_hi}};
-	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[128];
+	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[160];
 	int n = 0;
 #define BPF(c, t, e, v) (f[n++] = (typeof(f[0])){(c), (t), (e), (v)})
 	/* seccomp_data: nr at 0, arch at 4, instruction_pointer at 8.
@@ -180,8 +194,11 @@ static int backstop_filter(int fast_io)
 		68,  /* pwrite64 */
 	};
 	int allow_start = n;
-	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+		if (userspace_exec && allowed[i] == 220 /* clone */)
+			continue;
 		BPF(0x15, 0, 0, allowed[i]); /* jeq -> allow (patched below) */
+	}
 	if (fast_io) {
 		for (unsigned i = 0; i < sizeof(io_allowed) / sizeof(io_allowed[0]); i++)
 			BPF(0x15, 0, 0, io_allowed[i]); /* jeq -> allow (patched below) */
@@ -229,6 +246,17 @@ static int backstop_filter(int fast_io)
 		f[skip_3f].jt      = (unsigned char)(after - skip_3f - 1);
 	}
 
+	int clone_allow_idx = -1;
+	if (userspace_exec) {
+		BPF(0x20, 0, 0, 0);        /* ld nr */
+		BPF(0x15, 0, 4, 220);      /* jeq __NR_clone, +0, skip 4 */
+		BPF(0x20, 0, 0, 16);       /* ld args[0].lo (clone flags) */
+		BPF(0x45, 0, 1, 0x4000u);  /* jset CLONE_VFORK -> next, else allow */
+		BPF(0x45, 0, 1, 0x10000u); /* jset CLONE_THREAD -> allow, else trap */
+		clone_allow_idx = n;
+		BPF(0x05, 0, 0, 0);        /* jmp allow_idx (patched below) */
+	}
+
 	for (int r = 0; r < 2; r++) {
 		if ((ranges[r][0] >> 32) != ((ranges[r][1] - 1) >> 32))
 			return -1; /* A range across a 4 GiB boundary: unsupported. */
@@ -250,6 +278,8 @@ static int backstop_filter(int fast_io)
 		f[i].jt = (unsigned char)(allow_idx - i - 1);
 	if (mmap_exit_allow_idx >= 0)
 		f[mmap_exit_allow_idx].k = (unsigned)(allow_idx - mmap_exit_allow_idx - 1);
+	if (clone_allow_idx >= 0)
+		f[clone_allow_idx].k = (unsigned)(allow_idx - clone_allow_idx - 1);
 #undef BPF
 	struct { unsigned short len; void *filter; } prog = {(unsigned short)n, f};
 	if (z_syscall(__NR_prctl, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0) < 0)
@@ -260,7 +290,7 @@ static int backstop_filter(int fast_io)
 /* The filter survives exec, so only the initial loader installs it; every
  * loader installs the handler. */
 void backstop_install(unsigned long payload_entry, int with_filter,
-		      int trap_host_sigsys, int fast_io)
+		      int trap_host_sigsys, int fast_io, int userspace_exec)
 {
 	g_payload_entry = payload_entry;
 	g_trap_host_sigsys = trap_host_sigsys;
@@ -270,7 +300,7 @@ void backstop_install(unsigned long payload_entry, int with_filter,
 	 * itself trap, and rt_sigreturn runs from our loader's allowed range. */
 	if (sigsys_install_handler(loader_sigsys_handler) < 0)
 		z_errx(1, "seccomp backstop: cannot install SIGSYS handler");
-	if (with_filter && backstop_filter(fast_io) < 0)
+	if (with_filter && backstop_filter(fast_io, userspace_exec) < 0)
 		z_errx(1, "seccomp backstop: cannot install the filter");
 }
 

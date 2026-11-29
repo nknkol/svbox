@@ -1132,9 +1132,9 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = pb_proc_environ(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
             ret = pb_proc_attr(b, (int)a[2]);
-        if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
+        if (ret == -ENOENT && (g_payload_config.mode == CONFIG_MODE_CONTAINER || g_payload_config.userspace_exec))
             ret = pb_proc_maps(b, (int)a[2]);
-        if (ret == -ENOENT && vdev_compat32_active())
+        if (ret == -ENOENT && (vdev_compat32_active() || g_payload_config.userspace_exec))
             ret = pb_proc_stat(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.cpu_mask)
             ret = pb_proc_cpuinfo(b, (int)a[2]);

@@ -460,13 +460,15 @@ long host_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
  * table and owner database (container_state.h), in every mode. */
 static int container_fds(void)
 {
-    return g_payload_config.mount_table_fd >= 0 || g_payload_config.owner_db_fd >= 0;
+    return g_payload_config.mount_table_fd >= 0 || g_payload_config.owner_db_fd >= 0 ||
+           g_payload_config.proctab_fd >= 0;
 }
 static int reserved(long fd)
 {
     if (fd < 0)
         return 0;
-    if (fd == g_payload_config.mount_table_fd || fd == g_payload_config.owner_db_fd)
+    if (fd == g_payload_config.mount_table_fd || fd == g_payload_config.owner_db_fd ||
+        fd == g_payload_config.proctab_fd)
         return 1;
     if (!g_payload_config.isolate)
         return 0;
@@ -499,11 +501,12 @@ static void close_unreserved(unsigned long fd, unsigned flags)
 /* The kernel call on the stretches between the reserved FDs. */
 static long close_range_between(unsigned first, unsigned last, unsigned flags)
 {
-    int held[CHANNELS + 4], count = 0;
+    int held[CHANNELS + 5], count = 0;
     held[count++] = g_payload_config.isolate ? g_payload_config.isolate_fd : -1;
     held[count++] = g_payload_config.isolate ? g_payload_config.loader_fd : -1;
     held[count++] = g_payload_config.mount_table_fd;
     held[count++] = g_payload_config.owner_db_fd;
+    held[count++] = g_payload_config.proctab_fd;
     for (int i = 0; i < used_channels(); i++) {
         int fd = __atomic_load_n(&channels[i].fd, __ATOMIC_RELAXED);
         if (fd > 0)

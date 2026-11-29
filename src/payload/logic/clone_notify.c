@@ -223,6 +223,22 @@ long clone_notify_prepare(unsigned long saved_x9, unsigned long continuation,
     return (long)t;
 }
 
+__attribute__((weak)) int svbox_userspace_exec_enabled(void)
+{
+    return 0;
+}
+
+struct clone_prepare clone_entry_prepare(unsigned long saved_x9, unsigned long continuation,
+                                         unsigned long flags)
+{
+    if (svbox_userspace_exec_enabled() &&
+        (flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
+        flags &= ~(unsigned long)(CLONE_VM | CLONE_VFORK);
+    }
+    long tx = clone_notify_prepare(saved_x9, continuation, flags);
+    return (struct clone_prepare){tx, flags};
+}
+
 struct clone_return clone_notify_finish(void *transaction, long result)
 {
     struct clone_transaction *t = transaction;

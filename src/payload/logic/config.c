@@ -7,3 +7,8 @@ _Static_assert(offsetof(payload_config_t, guard) == 0,
 
 /* Filled in by the loader (located through the payload header). */
 payload_config_t g_payload_config;
+
+int svbox_userspace_exec_enabled(void)
+{
+    return g_payload_config.userspace_exec != 0;
+}

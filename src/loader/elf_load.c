@@ -13,6 +13,7 @@
 extern unsigned char _binary_payload_payload_bin_start[];
 extern unsigned char _binary_payload_payload_bin_end[];
 int g_loader_no_inline_patch = 0;
+int g_loader_replace_payload = 0;
 
 int platform_is_harmonyos(void)
 {
@@ -249,6 +250,11 @@ static void *map_payload(const unsigned char *blob, size_t blob_size, unsigned l
 	size_t total = ROUND_PG(maxva);
 	unsigned char *base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
 				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	if (base == (void *)-1 && g_loader_replace_payload) {
+		z_munmap((void *)PAYLOAD_FIXED_BASE, total);
+		base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
+			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	}
 	if (base == (void *)-1)
 		return NULL;
 	if (base != (void *)PAYLOAD_FIXED_BASE) {

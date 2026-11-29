@@ -89,6 +89,21 @@ struct init_vma {
 /* Owner metadata (docs/OCI.md, R5): the owner database file, opened by the
  * initial loader (--owner-db PATH) and inherited at this number. */
 #define CONFIG_OWNER_DB_FD 902
+/* Shared container process table (used in userspace-exec mode where kernel
+ * /proc/<pid>/cmdline is not updated by execve). */
+#define CONFIG_PROCTAB_FD 903
+#define CONFIG_PROCTAB_SLOTS 512
+#define CONFIG_PROCTAB_BYTES (CONFIG_PROCTAB_SLOTS * 512)
+
+struct svbox_proc_entry {
+    uint32_t seq;      /* seqlock: odd while updating, even when stable */
+    int32_t  pid;      /* host PID (0 = unused) */
+    uint16_t exe_len;  /* strlen(exe) */
+    uint16_t cmd_len;  /* byte length of NUL-separated guest cmdline */
+    uint32_t _pad;
+    char     exe[128]; /* guest executable path (/proc/<pid>/exe) */
+    char     cmd[368]; /* guest cmdline (/proc/<pid>/cmdline) */
+};
 /* Copy-on-write root (docs/OCI.md, R6): read-only lower directories under
  * the root, topmost first (--lower DIR[:IMAGE], repeated); the root is upper. */
 #define CONFIG_MAX_LOWERS 8
@@ -266,6 +281,15 @@ typedef struct payload_config {
      * when compat32 guests reserve the 64-bit VA space above 4 GiB. */
     uint64_t internal_arena_base;
     uint64_t internal_arena_size;
+    /* Userspace-exec mode: self-re-exec loader in userspace when kernel
+     * execve(2) is unavailable, with shared process table at proctab_fd. */
+    int32_t userspace_exec;
+    int32_t proctab_fd;
+    uint64_t payload_lo;
+    uint64_t payload_hi;
+    uint64_t guest_argv0_addr;
+    uint64_t guest_argv_len;
+    uint64_t main_start_stack;
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
 } payload_config_t;

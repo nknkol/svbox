@@ -244,6 +244,8 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
 	for (int i = 0; i < CONFIG_ISOLATE_DEVICES; i++)
 		dst->device_paths[i] = (uint64_t)g_isolate_page.table.path[i];
 	dst->empty_path = (uint64_t)g_isolate_page.table.empty;
+	dst->payload_lo = (uint64_t)g_payload_lo;
+	dst->payload_hi = (uint64_t)g_payload_hi;
 }
 
 /* argv, envp and auxv are rewritten in place when they fit above auxv;
@@ -338,6 +340,88 @@ static void container_state_open(payload_config_t *cfg, const struct loader_opti
 		}
 		cfg->owner_db_fd = fixed_fd(fd, CONFIG_OWNER_DB_FD, "owner database");
 	}
+	if ((cfg->userspace_exec || opt->proctab) && cfg->proctab_fd < 0) {
+		long fd = opt->proctab ?
+			z_syscall(__NR_openat, AT_FDCWD, (long)opt->proctab,
+				  02 /* O_RDWR */ | 0100 /* O_CREAT */, 0600, 0, 0) :
+			z_syscall(__NR_memfd_create, (long)"svbox-proctab", 0, 0, 0, 0, 0);
+		struct stat st;
+		long size = -1;
+		if (fd >= 0 && opt->proctab && z_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) == 0)
+			size = st.st_size;
+		int ready = (size == CONFIG_PROCTAB_BYTES) ||
+			((size == 0 || !opt->proctab) &&
+			 z_syscall(__NR_ftruncate, fd, CONFIG_PROCTAB_BYTES, 0, 0, 0, 0) == 0);
+		if (fd >= 0 && ready) {
+			cfg->proctab_fd = fixed_fd((int)fd, CONFIG_PROCTAB_FD, "process table");
+		} else if (fd >= 0) {
+			z_close((int)fd);
+		}
+	}
+}
+
+static void proctab_publish_loader(const payload_config_t *cfg, char **gargv, int gargc)
+{
+	if (cfg->proctab_fd < 0)
+		return;
+	struct svbox_proc_entry *tab = z_mmap(NULL, CONFIG_PROCTAB_BYTES,
+					      PROT_READ | PROT_WRITE, MAP_SHARED,
+					      cfg->proctab_fd, 0);
+	if (tab == (void *)-1)
+		return;
+	int32_t my_pid = (int32_t)z_syscall(__NR_getpid);
+	int slot = -1;
+	for (int i = 0; i < CONFIG_PROCTAB_SLOTS; i++) {
+		if (__atomic_load_n(&tab[i].pid, __ATOMIC_ACQUIRE) == my_pid) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		int start = (my_pid >= 0 ? my_pid : -my_pid) % CONFIG_PROCTAB_SLOTS;
+		for (int k = 0; k < CONFIG_PROCTAB_SLOTS; k++) {
+			int i = (start + k) % CONFIG_PROCTAB_SLOTS;
+			int32_t p = __atomic_load_n(&tab[i].pid, __ATOMIC_RELAXED);
+			if (p == 0 || z_syscall(__NR_kill, p, 0, 0, 0, 0, 0) == -3 /* -ESRCH */) {
+				if (__atomic_compare_exchange_n(&tab[i].pid, &p, my_pid, 0,
+								__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+					slot = i;
+					break;
+				}
+			}
+		}
+	}
+	if (slot >= 0) {
+		struct svbox_proc_entry *e = &tab[slot];
+		uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+		if (s & 1u) s++;
+		__atomic_store_n(&e->seq, s + 1u, __ATOMIC_RELEASE);
+		e->pid = my_pid;
+		size_t el = z_strlen(cfg->exec_exe);
+		if (el >= sizeof(e->exe)) el = sizeof(e->exe) - 1;
+		z_memcpy(e->exe, cfg->exec_exe, el);
+		e->exe[el] = '\0';
+		e->exe_len = (uint16_t)el;
+		size_t cl = 0;
+		for (int i = 0; i < gargc && cl + 1 < sizeof(e->cmd); i++) {
+			const char *a = gargv[i] ? gargv[i] : "";
+			size_t al = z_strlen(a);
+			if (cl + al + 1 > sizeof(e->cmd))
+				al = sizeof(e->cmd) - 1 - cl;
+			if (al) z_memcpy(e->cmd + cl, a, al);
+			cl += al;
+			e->cmd[cl++] = '\0';
+		}
+		if (cl == 0 && el > 0) {
+			size_t al = el < sizeof(e->cmd) - 1 ? el : sizeof(e->cmd) - 1;
+			z_memcpy(e->cmd, e->exe, al);
+			e->cmd[al] = '\0';
+			cl = al + 1;
+		}
+		e->cmd_len = (uint16_t)cl;
+		__atomic_store_n(&e->seq, s + 2u, __ATOMIC_RELEASE);
+	}
+	z_munmap(tab, CONFIG_PROCTAB_BYTES);
 }
 
 void z_entry(unsigned long *sp, void (*fini)(void))
@@ -383,8 +467,12 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		if (cfg.loader_fd < 0 || !cfg.loader_path[0] || opt.exec_fd < 0)
 			z_errx(1, "isolated child loader needs its loader and program FDs");
 	} else {
+		int uexec_detected = 0;
 		mark_case_aliases(&cfg);
-		resolve_self_path(cfg.loader_path, CONFIG_MAX_PATH);
+		resolve_self_path(cfg.loader_path, CONFIG_MAX_PATH,
+				  argc > 0 ? argv[0] : NULL, auxv, &uexec_detected);
+		if (uexec_detected)
+			cfg.userspace_exec = 1;
 	}
 
 	/* A guest exec names the program with --exec-target (its argv may be
@@ -595,6 +683,7 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		}
 	}
 
+	g_loader_replace_payload = (opt.child && cfg.userspace_exec);
 	unsigned long payload_entry = payload_load(opt.payload);
 	hook_set_section_scan(cfg.seccomp_backstop);
 	/* Userspace compat32 binary translators maintain static PC tables
@@ -633,6 +722,18 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		 opt.exec_path ? opt.exec_path :
 		 bf_argv ? bf_guest_path :
 		 opt.target < argc ? argv[opt.target] : file);
+	if (!bf_argv && opt.target < argc && argv[opt.target]) {
+		cfg.guest_argv0_addr = (uint64_t)(uintptr_t)argv[opt.target];
+		const char *last = argv[argc - 1];
+		if (last >= argv[opt.target])
+			cfg.guest_argv_len = (uint64_t)((last - argv[opt.target]) + z_strlen(last) + 1);
+		else
+			cfg.guest_argv_len = (uint64_t)(z_strlen(argv[opt.target]) + 1);
+	} else {
+		cfg.guest_argv0_addr = 0;
+		cfg.guest_argv_len = 0;
+	}
+	cfg.main_start_stack = (uint64_t)(uintptr_t)sp;
 	configure_payload(payload_entry, &cfg, guest_auxv);
 
 	if (cfg.log_level != LOG_LEVEL_NONE)
@@ -655,9 +756,9 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		for (int i = 0; i < cfg.lower_count; i++)
 			if (cfg.lower_image[i][0]) { has_lazy_layer = 1; break; }
 		int fast_io = (!cfg.isolate && !has_lazy_layer);
-		backstop_install(payload_entry, !opt.child, cfg.trap_sigsys, fast_io);
+		backstop_install(payload_entry, !opt.child, cfg.trap_sigsys, fast_io, cfg.userspace_exec);
 	} else if (cfg.trap_sigsys)
-		backstop_install(payload_entry, 0, 1, 0);
+		backstop_install(payload_entry, 0, 1, 0, cfg.userspace_exec);
 	/* --cwd: the guest directory, through the root and binds (the program
 	 * and its interpreter are loaded: they were named from the root). */
 	if (opt.cwd && !opt.child) {
@@ -677,6 +778,9 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 			name = c + 1;
 	if (*name)
 		z_prctl(15 /* PR_SET_NAME */, (unsigned long)name, 0);
+	if (cfg.proctab_fd >= 0)
+		proctab_publish_loader(&cfg, opt.target < argc ? &argv[opt.target] : NULL,
+				       opt.target < argc ? argc - opt.target : 0);
 	sp = rebuild_stack(sp, bf_argv ? bf_argv : argv, bf_argv ? bf_argc : argc,
 			   bf_argv ? 0 : opt.target, env, envc, guest_auxv, auxv);
 	z_trampo((void (*)(void))(interp_path ? interp.entry : prog.entry), sp, z_fini);

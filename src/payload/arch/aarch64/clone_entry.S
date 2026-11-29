@@ -143,9 +143,10 @@ clone_entry:
     stp x10, x11, [sp, #128]
     ldr x0, [sp, #72]           /* original x9 */
     ldr x2, [sp, #0]            /* clone flags */
-    call_on_payload_stack clone_notify_prepare
+    call_on_payload_stack clone_entry_prepare
     tbnz x0, #63, prepare_failed
     str x0, [sp, #72]           /* carry transaction in x9 across SVC */
+    str x1, [sp, #0]            /* updated flags (vfork->fork if userspace_exec) */
     restore_gprs
     add sp, sp, #(CLONE_CTX + 32)
     svc #0

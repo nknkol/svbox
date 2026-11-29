@@ -585,6 +585,7 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	cfg->loader_fd = -1;
 	cfg->mount_table_fd = -1;
 	cfg->owner_db_fd = -1;
+	cfg->proctab_fd = -1;
 	cfg->nice_val = 0x7fffffff;
 	cfg->sched_policy = -1;
 
@@ -701,6 +702,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			cfg->seccomp_backstop = 1;
 		} else if (is(arg, "--trap-sigsys")) {
 			cfg->trap_sigsys = 1;
+		} else if (is(arg, "--userspace-exec")) {
+			cfg->userspace_exec = 1;
 		} else if (is(arg, "--no-inline-patch")) {
 			cfg->no_inline_patch_all = 1;
 			cfg->seccomp_backstop = 1;
@@ -770,6 +773,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			copy_cstr(cfg->glue_dir, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--owner-db")) {
 			opt->owner_db = value(argc, argv, &i);
+		} else if (is(arg, "--proctab")) {
+			opt->proctab = value(argc, argv, &i);
 		} else if (is(arg, "--vdev")) {
 			const char *spec = value(argc, argv, &i);
 			const char *c1 = z_strchr(spec, ':');
