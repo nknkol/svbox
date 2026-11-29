@@ -351,6 +351,53 @@ with tempfile.TemporaryDirectory(prefix="binfmt-", dir=build) as tmp:
     assert "PC_MAP:" in flog_text and "PC_INSN:" in flog_text, flog_text
     print("PASS: fault-log content verified:\n" + flog_text.strip(), flush=True)
 
+    # 10b. Async signal handler writing ~0UL into ucontext->uc_sigmask must not
+    # block SIGSYS across rt_sigreturn under --seccomp-backstop --trap-sigsys.
+    sigmask_c = r"""
+    struct k_sigact { unsigned long fn, flags, restorer, mask; };
+    static volatile int got_sig;
+    static inline long sc(long nr, long a0, long a1, long a2, long a3) {
+        register long x8 __asm__("x8") = nr, x0 __asm__("x0") = a0, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+        return x0;
+    }
+    static void handler(int sig, void *info, void *uctx) {
+        (void)info;
+        got_sig = sig;
+        /* Mimic QEMU host_signal_handler: fill uc_sigmask with all 1s. */
+        unsigned long *mask = (unsigned long *)((char *)uctx + 40);
+        *mask = ~0UL;
+    }
+    void _start(void) {
+        struct k_sigact sa = { (unsigned long)handler, 4 /* SA_SIGINFO */, 0, ~0UL };
+        sc(134 /* rt_sigaction */, 10 /* SIGUSR1 */, (long)&sa, 0, 8);
+        long pid = sc(172 /* getpid */, 0, 0, 0, 0);
+        sc(129 /* kill */, pid, 10, 0, 0);
+        /* Trigger intercepted syscall after rt_sigreturn; must survive! */
+        long fd = sc(56 /* openat */, -100, (long)"/real/file", 0, 0);
+        if (got_sig == 10 && fd >= 0) {
+            sc(57 /* close */, fd, 0, 0, 0);
+            const char ok[] = "SIGRETURN_SIGSYS_OK\n";
+            sc(64 /* write */, 1, (long)ok, sizeof(ok) - 1, 0);
+            sc(94 /* exit_group */, 0, 0, 0, 0);
+        }
+        sc(94 /* exit_group */, 1, 0, 0, 0);
+    }
+    """
+    (tdir / "sigmask_test.c").write_text(sigmask_c)
+    subprocess.run(
+        ["clang", "-O2", "-nostdlib", "-static", "-ffreestanding", "-fno-builtin",
+         "-fno-stack-protector", "-Wl,-e,_start", str(tdir / "sigmask_test.c"),
+         "-o", str(root / "bin/sigmask_test")],
+        check=True,
+    )
+    run_check(
+        "async handler filling uc_sigmask keeps SIGSYS unblocked across rt_sigreturn",
+        ["--seccomp-backstop", "--trap-sigsys", "--no-inline-patch"],
+        ["./bin/sigmask_test"],
+        ["SIGRETURN_SIGSYS_OK\n"],
+    )
+
     # 11. Optional live QEMU user-mode multi-arch chain (runs when qemu-arm/qemu-x86_64 are present)
     import shutil
     q_arm = shutil.which("qemu-arm")

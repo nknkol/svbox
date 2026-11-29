@@ -289,6 +289,8 @@ payload_sig_trampoline:
     blr     x22
 
 .Lsig_done:
+    mov     x0, x21
+    bl      integrity_sanitize_sigreturn_mask
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]

@@ -442,6 +442,18 @@ unsigned long integrity_get_sig_handler(int sig)
     return fn;
 }
 
+void integrity_sanitize_sigreturn_mask(void *uctx)
+{
+    if (!uctx)
+        return;
+    if (!g_payload_config.seccomp_backstop && !g_payload_config.trap_sigsys)
+        return;
+    /* Keep SIGSYS unblocked across rt_sigreturn even if the guest signal
+     * handler modified ucontext->uc_sigmask directly (offset 40 on AArch64). */
+    unsigned long *sigmask = (unsigned long *)((char *)uctx + 40);
+    *sigmask &= ~(1ul << (SIGSYS - 1));
+}
+
 static long wrapped_sigaction(const long a[6])
 {
     int sig = (int)a[0];
