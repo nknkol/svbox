@@ -22,6 +22,24 @@
 #define CONFIG_MAX_PATH     256
 #define CONFIG_AUXV_PAIRS   64
 #define CONFIG_MAX_BINDS    64
+#define CONFIG_MAX_VDEVS    32
+
+struct vdev_entry {
+    char guest[CONFIG_MAX_PATH];
+    char sock[CONFIG_MAX_PATH];
+    int32_t type; /* VDEV_TYPE_CHR=0, VDEV_TYPE_BINDER=1 */
+};
+
+#define CONFIG_MAX_INIT_VMAS 16
+struct init_vma {
+    uint64_t start;
+    uint64_t end;
+    uint64_t file_off;
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t is_interp;
+    uint32_t _pad;
+};
 
 /* Internal child-loader exec handoff (not part of the public CLI).
  * --__handoff-fd carries a binary svbox_handoff_t in an unlinked memfd;
@@ -63,6 +81,8 @@ struct passed_fd {
     uint64_t dev, ino;
 };
 
+#define BIND_FLAG_NOMNT 1u
+
 struct bind_entry {
     char src[CONFIG_MAX_PATH];
     char dst[CONFIG_MAX_PATH];
@@ -70,6 +90,8 @@ struct bind_entry {
      * mountpoint regardless of case: 1 + length of the parent's guest
      * prefix (matched exactly); the rest matches ignoring ASCII case. */
     uint32_t fold;
+    /* Optional generic bind flags (e.g. BIND_FLAG_NOMNT: omit from /proc/mounts). */
+    uint32_t flags;
 };
 
 /* What the FD runtime and mount access policy enforce (each level includes
@@ -130,6 +152,8 @@ typedef struct payload_config {
     char kernel_sysname[65];
     /* --hostname: uname nodename; empty keeps the kernel's. */
     char hostname[65];
+    /* --proc-cmdline: virtual /proc/cmdline string; empty falls back to host. */
+    char proc_cmdline[256];
     /* Guarded build only (zero otherwise). */
     int32_t fd_state; /* Internal sealed exec handoff, -1 if absent. */
     /* --fd-capacity: FD records the runtime holds, when below the FD
@@ -159,9 +183,56 @@ typedef struct payload_config {
      * order; 0: sockets as they are) and its peers file. */
     uint32_t net_addr;
     char net_peers[CONFIG_MAX_PATH];
+    /* Generic userspace virtual network daemon socket (--net-sock PATH). */
+    char net_sock[CONFIG_MAX_PATH];
     /* --pass-fd (guarded build). */
     int32_t passed_count;
     struct passed_fd passed[CONFIG_MAX_PASSED_FDS];
+    /* --vdev GUEST:SOCK[:chr|binder]: generic userspace character-device proxies. */
+    int32_t vdev_count;
+    struct vdev_entry vdevs[CONFIG_MAX_VDEVS];
+    /* --cap-add ALL|<hex>: additional Linux capability bits added to default bounding set. */
+    uint64_t extra_caps;
+    /* Generic container resource governance & signal guard:
+     * cpu_mask: allowed host CPU bitmask (0 = unrestricted, up to 64 CPUs).
+     * mem_limit_mb: virtual /proc/meminfo MemTotal cap in MiB (0 = unrestricted).
+     * disk_limit_mb: virtual statfs/fstatfs filesystem capacity cap in MiB (0 = unrestricted).
+     * root_disk_mb: optional virtual statfs/fstatfs capacity cap in MiB for the root filesystem
+     *   and root/lower-backed mounts (reported full; 0 = share disk_limit_mb).
+     * disk_used_mb: optional baseline used MiB deducted from free/available blocks on
+     *   disk_limit_mb-capped volumes.
+     * nice_val: initial setpriority() nice value (0x7fffffff = unset).
+     * sched_policy: initial sched_setscheduler() policy (-1 = unset).
+     * trap_sigsys: install zero-stack SIGSYS(SYS_SECCOMP) -> -ENOSYS guard. */
+    uint64_t cpu_mask;
+    uint32_t mem_limit_mb;
+    uint32_t disk_limit_mb;
+    uint32_t root_disk_mb;
+    uint32_t disk_used_mb;
+    int32_t nice_val;
+    int32_t sched_policy;
+    int32_t trap_sigsys;
+    int32_t emulate_bpf;
+    /* --deny-memfd-prefix PREFIX: return -ENOSYS for memfd_create() names
+     * matching PREFIX (lets runtimes fall back cleanly when host denies
+     * MAP_SHARED|PROT_EXEC on memfd). */
+    char deny_memfd_prefix[32];
+    /* --no-inline-patch / --no-inline-patch-prefix DIR: keep mapped code pages
+     * bit-for-bit unmodified (requiring --seccomp-backstop to intercept svc). */
+    int32_t no_inline_patch_all;
+    uint32_t no_inline_patch_count;
+    char no_inline_patch_prefixes[8][CONFIG_MAX_PATH];
+    /* Initial ELF segments copied into anonymous pages by the loader so
+     * /proc/self/maps can report their guest paths and offsets accurately. */
+    uint32_t init_vma_count;
+    uint32_t _init_vma_pad;
+    struct init_vma init_vmas[CONFIG_MAX_INIT_VMAS];
+    char exec_interp_path[CONFIG_MAX_PATH];
+    /* Packed NUL-separated initial guest environment (container mode, !child)
+     * so /proc/self/environ matches the sanitized container env instead of
+     * the host's execve environment. */
+    uint64_t init_env_addr;
+    uint64_t init_env_size;
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
 } payload_config_t;

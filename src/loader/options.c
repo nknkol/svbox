@@ -4,6 +4,7 @@
  * Every invalid option or malformed handoff is fatal. */
 #include <asm/unistd.h>
 #include "loader.h"
+#include "vdev_proto.h"
 
 static int is(const char *arg, const char *name)
 {
@@ -50,6 +51,63 @@ static int numbers(const char *s, char sep, uint32_t *out, int max, int exact)
 	return exact && count != exact ? -1 : count;
 }
 
+static uint64_t parse_cpuset(const char *s)
+{
+	uint64_t mask = 0;
+	if (!*s)
+		z_errx(1, "invalid --cpuset value");
+	for (;;) {
+		unsigned long lo = 0, hi = 0;
+		const char *start = s;
+		while (*s >= '0' && *s <= '9') {
+			lo = lo * 10 + (unsigned long)(*s++ - '0');
+			if (lo >= 64)
+				z_errx(1, "invalid --cpuset cpu index (expect 0..63)");
+		}
+		if (s == start)
+			z_errx(1, "invalid --cpuset syntax");
+		hi = lo;
+		if (*s == '-') {
+			s++;
+			const char *hstart = s;
+			hi = 0;
+			while (*s >= '0' && *s <= '9') {
+				hi = hi * 10 + (unsigned long)(*s++ - '0');
+				if (hi >= 64)
+					z_errx(1, "invalid --cpuset cpu index (expect 0..63)");
+			}
+			if (s == hstart || hi < lo)
+				z_errx(1, "invalid --cpuset range");
+		}
+		for (unsigned long c = lo; c <= hi; c++)
+			mask |= (1ull << c);
+		if (!*s)
+			break;
+		if (*s != ',')
+			z_errx(1, "invalid --cpuset syntax");
+		s++;
+	}
+	if (!mask)
+		z_errx(1, "empty --cpuset mask");
+	return mask;
+}
+
+static int32_t parse_nice(const char *s)
+{
+	int neg = 0;
+	if (*s == '-') {
+		neg = 1;
+		s++;
+	} else if (*s == '+') {
+		s++;
+	}
+	unsigned long v = number(s, 20ul, "--nice value");
+	int32_t res = neg ? -(int32_t)v : (int32_t)v;
+	if (res < -20 || res > 19)
+		z_errx(1, "invalid --nice value (expect -20..19)");
+	return res;
+}
+
 static char parse_access_mode(const char *s, const char *what)
 {
 	if (is(s, "rw"))
@@ -89,13 +147,31 @@ static void add_bind(payload_config_t *cfg, char *bind_modes, const char *spec)
 		z_errx(1, "too many bind mounts (at most %d)", CONFIG_MAX_BINDS);
 
 	char mode = 'w';
+	uint32_t bflags = 0;
 	const char *guest_start = c1 + 1;
 	size_t guest_len;
 	const char *c2 = z_strchr(guest_start, ':');
 	if (c2) {
 		if (c2 == guest_start || !c2[1] || z_strchr(c2 + 1, ':'))
-			z_errx(1, "invalid --bind specification %s (expect HOST:GUEST[:rw|ro|deny])", spec);
-		mode = parse_access_mode(c2 + 1, "bind mode");
+			z_errx(1, "invalid --bind specification %s (expect HOST:GUEST[:rw|ro|deny][,nomnt])", spec);
+		const char *optp = c2 + 1;
+		int mode_set = 0;
+		while (*optp) {
+			const char *comma = z_strchr(optp, ',');
+			size_t tok_len = comma ? (size_t)(comma - optp) : z_strlen(optp);
+			if (tok_len == 5 && z_strncmp(optp, "nomnt", 5) == 0) {
+				bflags |= BIND_FLAG_NOMNT;
+			} else if (!mode_set && tok_len < 16) {
+				char tok[16];
+				z_memcpy(tok, optp, tok_len);
+				tok[tok_len] = '\0';
+				mode = parse_access_mode(tok, "bind mode");
+				mode_set = 1;
+			} else {
+				z_errx(1, "invalid bind option in %s", spec);
+			}
+			optp = comma ? comma + 1 : optp + tok_len;
+		}
 		guest_len = (size_t)(c2 - guest_start);
 	} else {
 		guest_len = z_strlen(guest_start);
@@ -105,6 +181,7 @@ static void add_bind(payload_config_t *cfg, char *bind_modes, const char *spec)
 	struct bind_entry *b = &cfg->binds[idx];
 	copy_substr(b->dst, CONFIG_MAX_PATH, spec, (size_t)(c1 - spec));
 	copy_substr(b->src, CONFIG_MAX_PATH, guest_start, guest_len);
+	b->flags = bflags;
 	bind_modes[idx] = mode;
 }
 
@@ -195,6 +272,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    hc->lower_count < 0 || hc->lower_count > CONFIG_MAX_LOWERS ||
 	    hc->owner_count < 0 || hc->owner_count > CONFIG_OWNERS ||
 	    hc->passed_count < 0 || hc->passed_count > CONFIG_MAX_PASSED_FDS ||
+	    hc->vdev_count < 0 || hc->vdev_count > CONFIG_MAX_VDEVS ||
 	    hc->fake_group_count < -1 || hc->fake_group_count > 32)
 		z_errx(1, "invalid child handoff bounds");
 
@@ -205,9 +283,11 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->kernel_release, sizeof(hc->kernel_release)) ||
 	    !has_nul(hc->kernel_sysname, sizeof(hc->kernel_sysname)) ||
 	    !has_nul(hc->hostname, sizeof(hc->hostname)) ||
+	    !has_nul(hc->proc_cmdline, sizeof(hc->proc_cmdline)) ||
 	    !has_nul(hc->mount_access_observe, sizeof(hc->mount_access_observe)) ||
 	    !has_nul(hc->mount_scratch, sizeof(hc->mount_scratch)) ||
 	    !has_nul(hc->net_peers, sizeof(hc->net_peers)) ||
+	    !has_nul(hc->net_sock, sizeof(hc->net_sock)) ||
 	    !has_nul(g_handoff.exec_target, sizeof(g_handoff.exec_target)) ||
 	    !has_nul(g_handoff.exec_path, sizeof(g_handoff.exec_path)) ||
 	    !has_nul(g_handoff.exec_exe, sizeof(g_handoff.exec_exe)) ||
@@ -224,6 +304,11 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 		if (!has_nul(hc->lower[i], sizeof(hc->lower[i])) ||
 		    !has_nul(hc->lower_image[i], sizeof(hc->lower_image[i])))
 			z_errx(1, "unterminated lower in child handoff");
+	}
+	for (int i = 0; i < hc->vdev_count; i++) {
+		if (!has_nul(hc->vdevs[i].guest, sizeof(hc->vdevs[i].guest)) ||
+		    !has_nul(hc->vdevs[i].sock, sizeof(hc->vdevs[i].sock)))
+			z_errx(1, "unterminated vdev in child handoff");
 	}
 	if (hc->mount_access_observe[0]) {
 		size_t n = z_strlen(hc->mount_access_observe);
@@ -274,9 +359,13 @@ void options_print_help(int fd)
 		"  --lower DIR[:IMAGE]            Read-only lower layer under --root (optional EROFS image)\n"
 		"  --link-copy                    Copy file when host storage refuses hard links\n"
 		"  --emulate-mounts               Emulate mount(2)/umount2(2) via a private mount table\n"
+		"  --emulate-bpf                  Emulate Linux bpf(2) maps & pinned objects in userspace\n"
+		"  --deny-memfd-prefix PREFIX     Return ENOSYS for memfd_create() names starting with PREFIX\n"
 		"  --mount-table PATH             Join/share an emulated mount table file\n"
 		"  --mount-scratch DIR            Host directory backing emulated tmpfs mounts\n"
+		"  --glue-dir DIR                 Host directory for synthetic bind-mount glue\n"
 		"  --owner-db PATH                Virtual uid/gid/mode ownership database\n"
+		"  --vdev GUEST:SOCK[:TYPE]       Userspace virtual char device proxy (TYPE: chr|binder|tun)\n"
 		"\n"
 		"Security & Policy:\n"
 		"  --guard LEVEL                  Guard level: none (default), track, observe, paths, files, access\n"
@@ -291,16 +380,31 @@ void options_print_help(int fd)
 		"  --revalidate-fds               Re-derive regular-file FD origins instead of trusting snapshots\n"
 		"  --fd-capacity N                Cap tracked FD records (default: hard RLIMIT_NOFILE)\n"
 		"  --seccomp-backstop             Trap unhooked syscalls via seccomp SIGSYS backstop\n"
+		"  --trap-sigsys                  Convert host seccomp SIGSYS traps into -ENOSYS\n"
+		"  --no-inline-patch              Keep all mapped code unmodified (uses seccomp backstop)\n"
+		"  --no-inline-patch-prefix DIR   Skip inline svc patching for guest paths under DIR (repeatable)\n"
+		"\n"
+		"Resources & Scheduling:\n"
+		"  --cpuset LIST                  Pin container to host CPUs (e.g. 0-3 or 4,5,6,7)\n"
+		"  --mem-mb N                     Virtual /proc/meminfo MemTotal cap in MiB\n"
+		"  --disk-mb N                    Virtual statfs/fstatfs capacity cap in MiB\n"
+		"  --root-disk-mb N               Virtual statfs/fstatfs cap in MiB for root/lower mounts (reported full)\n"
+		"  --disk-used-mb N               Baseline used MiB deducted from --disk-mb free space\n"
+		"  --nice N                       Initial process nice value (-20..19)\n"
+		"  --sched POLICY                 Initial scheduler policy: other|batch|idle\n"
 		"\n"
 		"Process & Identity:\n"
 		"  -w, --workdir DIR              Guest working directory (absolute guest path)\n"
 		"  -u, --user UID[:GID]           Initial guest uid and gid\n"
+		"  --cap-add ALL|HEX              Add Linux capability bits to default bounding set\n"
 		"  -e, --env KEY=VALUE            Set environment variable (repeatable)\n"
 		"  --hostname NAME                Override uname nodename\n"
 		"  --kernel-release VER           Override uname release\n"
 		"  --kernel-sysname NAME          Override uname sysname\n"
+		"  --proc-cmdline STR             Virtual /proc/cmdline content\n"
 		"  --net-addr IP                  Virtual container IPv4 address (127.128.0.0/9)\n"
 		"  --net-peers FILE               Peer container mapping file\n"
+		"  --net-sock PATH                Userspace virtual network & TUN daemon socket\n"
 		"\n"
 		"Advanced:\n"
 		"  --payload FILE                 Load an external payload binary instead of the embedded one\n"
@@ -331,6 +435,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	cfg->loader_fd = -1;
 	cfg->mount_table_fd = -1;
 	cfg->owner_db_fd = -1;
+	cfg->nice_val = 0x7fffffff;
+	cfg->sched_policy = -1;
 
 	for (int i = 1; i < argc; i++) {
 		const char *arg = argv[i];
@@ -443,10 +549,63 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 				z_errx(1, "fd capacity must be positive");
 		} else if (is(arg, "--seccomp-backstop")) {
 			cfg->seccomp_backstop = 1;
+		} else if (is(arg, "--trap-sigsys")) {
+			cfg->trap_sigsys = 1;
+		} else if (is(arg, "--no-inline-patch")) {
+			cfg->no_inline_patch_all = 1;
+			cfg->seccomp_backstop = 1;
+		} else if (is(arg, "--no-inline-patch-prefix")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "invalid guest prefix for %s: %s", arg, v);
+			if (cfg->no_inline_patch_count >= 8)
+				z_errx(1, "too many %s options (max 8)", arg);
+			copy_cstr(cfg->no_inline_patch_prefixes[cfg->no_inline_patch_count],
+				  CONFIG_MAX_PATH, v);
+			size_t len = z_strlen(cfg->no_inline_patch_prefixes[cfg->no_inline_patch_count]);
+			while (len > 1 && cfg->no_inline_patch_prefixes[cfg->no_inline_patch_count][len - 1] == '/')
+				cfg->no_inline_patch_prefixes[cfg->no_inline_patch_count][--len] = '\0';
+			cfg->no_inline_patch_count++;
+			cfg->seccomp_backstop = 1;
+		} else if (is(arg, "--cpuset")) {
+			cfg->cpu_mask |= parse_cpuset(value(argc, argv, &i));
+		} else if (is(arg, "--mem-mb")) {
+			cfg->mem_limit_mb = (uint32_t)number(value(argc, argv, &i), 1024ul * 1024ul, "--mem-mb");
+			if (!cfg->mem_limit_mb)
+				z_errx(1, "--mem-mb must be positive");
+		} else if (is(arg, "--disk-mb")) {
+			cfg->disk_limit_mb = (uint32_t)number(value(argc, argv, &i), 1024ul * 1024ul * 16ul, "--disk-mb");
+			if (!cfg->disk_limit_mb)
+				z_errx(1, "--disk-mb must be positive");
+		} else if (is(arg, "--root-disk-mb")) {
+			cfg->root_disk_mb = (uint32_t)number(value(argc, argv, &i), 1024ul * 1024ul * 16ul, "--root-disk-mb");
+			if (!cfg->root_disk_mb)
+				z_errx(1, "--root-disk-mb must be positive");
+		} else if (is(arg, "--disk-used-mb")) {
+			cfg->disk_used_mb = (uint32_t)number(value(argc, argv, &i), 1024ul * 1024ul * 16ul, "--disk-used-mb");
+		} else if (is(arg, "--nice")) {
+			cfg->nice_val = parse_nice(value(argc, argv, &i));
+		} else if (is(arg, "--sched")) {
+			const char *v = value(argc, argv, &i);
+			if (is(v, "other"))
+				cfg->sched_policy = 0; /* SCHED_OTHER */
+			else if (is(v, "batch"))
+				cfg->sched_policy = 3; /* SCHED_BATCH */
+			else if (is(v, "idle"))
+				cfg->sched_policy = 5; /* SCHED_IDLE */
+			else
+				z_errx(1, "invalid --sched %s (expect other|batch|idle)", v);
 		} else if (is(arg, "--link-copy")) {
 			cfg->link_copy = 1;
 		} else if (is(arg, "--emulate-mounts")) {
 			opt->emulate_mounts = 1;
+		} else if (is(arg, "--emulate-bpf")) {
+			cfg->emulate_bpf = 1;
+		} else if (is(arg, "--deny-memfd-prefix")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || z_strlen(v) >= sizeof(cfg->deny_memfd_prefix))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->deny_memfd_prefix, sizeof(cfg->deny_memfd_prefix), v);
 		} else if (is(arg, "--mount-table")) {
 			opt->mount_table = value(argc, argv, &i);
 		} else if (is(arg, "--mount-scratch")) {
@@ -454,8 +613,42 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH - 48)
 				z_errx(1, "invalid value for %s", arg);
 			copy_cstr(cfg->mount_scratch, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--glue-dir")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH - 32)
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->glue_dir, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--owner-db")) {
 			opt->owner_db = value(argc, argv, &i);
+		} else if (is(arg, "--vdev")) {
+			const char *spec = value(argc, argv, &i);
+			const char *c1 = z_strchr(spec, ':');
+			if (!c1 || c1 == spec || !c1[1])
+				z_errx(1, "--vdev needs GUEST:SOCK[:chr|binder]");
+			const char *c2 = z_strchr(c1 + 1, ':');
+			size_t glen = (size_t)(c1 - spec);
+			size_t slen = c2 ? (size_t)(c2 - (c1 + 1)) : z_strlen(c1 + 1);
+			if (spec[0] != '/' || c1[1] != '/' || glen >= CONFIG_MAX_PATH || slen == 0 || slen >= CONFIG_MAX_PATH)
+				z_errx(1, "--vdev needs absolute GUEST and SOCK paths");
+			int32_t vtype = VDEV_TYPE_CHR;
+			if (c2) {
+				if (is(c2 + 1, "chr"))
+					vtype = VDEV_TYPE_CHR;
+				else if (is(c2 + 1, "binder"))
+					vtype = VDEV_TYPE_BINDER;
+				else if (is(c2 + 1, "tun"))
+					vtype = VDEV_TYPE_TUN;
+				else
+					z_errx(1, "invalid --vdev type %s (expect chr|binder|tun)", c2 + 1);
+			}
+			if (cfg->vdev_count >= CONFIG_MAX_VDEVS)
+				z_errx(1, "too many --vdev entries");
+			struct vdev_entry *ve = &cfg->vdevs[cfg->vdev_count++];
+			z_memcpy(ve->guest, spec, glen);
+			ve->guest[glen] = '\0';
+			z_memcpy(ve->sock, c1 + 1, slen);
+			ve->sock[slen] = '\0';
+			ve->type = vtype;
 		} else if (is(arg, "-w") || is(arg, "--workdir")) {
 			const char *v = value(argc, argv, &i);
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
@@ -473,6 +666,27 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			}
 			cfg->fake_group_count = 1;
 			cfg->fake_groups[0] = n > 1 ? ids[1] : 0;
+		} else if (is(arg, "--cap-add")) {
+			const char *v = value(argc, argv, &i);
+			if (is(v, "ALL") || is(v, "all")) {
+				cfg->extra_caps = ~0ull;
+			} else {
+				const char *p = v;
+				if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+					p += 2;
+				uint64_t mask = 0;
+				if (!*p)
+					z_errx(1, "--cap-add expects ALL or a hex capability mask");
+				for (; *p; p++) {
+					uint64_t d;
+					if (*p >= '0' && *p <= '9') d = (uint64_t)(*p - '0');
+					else if (*p >= 'a' && *p <= 'f') d = (uint64_t)(*p - 'a' + 10);
+					else if (*p >= 'A' && *p <= 'F') d = (uint64_t)(*p - 'A' + 10);
+					else z_errx(1, "--cap-add expects ALL or a hex capability mask");
+					mask = (mask << 4) | d;
+				}
+				cfg->extra_caps |= mask;
+			}
 		} else if (is(arg, "-e") || is(arg, "--env")) {
 			const char *kv = value(argc, argv, &i);
 			if (!z_strchr(kv, '='))
@@ -491,6 +705,11 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (z_strlen(v) >= sizeof(cfg->kernel_release))
 				z_errx(1, "invalid value for %s", arg);
 			copy_cstr(field, sizeof(cfg->kernel_release), v);
+		} else if (is(arg, "--proc-cmdline")) {
+			const char *v = value(argc, argv, &i);
+			if (z_strlen(v) >= sizeof(cfg->proc_cmdline))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->proc_cmdline, sizeof(cfg->proc_cmdline), v);
 		} else if (is(arg, "--net-addr")) {
 			const char *v = value(argc, argv, &i);
 			uint32_t ip = 0, part = 0;
@@ -518,6 +737,11 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
 				z_errx(1, "--net-peers needs an absolute host file");
 			copy_cstr(cfg->net_peers, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--net-sock")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--net-sock needs an absolute host socket path");
+			copy_cstr(cfg->net_sock, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--log-level")) {
 			cfg->log_level = (int32_t)number(value(argc, argv, &i), LOG_LEVEL_DEBUG, "log level");
 		} else if (is(arg, "--payload")) {

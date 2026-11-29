@@ -12,6 +12,7 @@
 
 extern unsigned char _binary_payload_payload_bin_start[];
 extern unsigned char _binary_payload_payload_bin_end[];
+int g_loader_no_inline_patch = 0;
 
 int platform_is_harmonyos(void)
 {
@@ -19,25 +20,37 @@ int platform_is_harmonyos(void)
 	if (cached < 0) {
 		char u[6][65];
 		cached = z_syscall(__NR_uname, u) >= 0 &&
-			z_strncmp(u[0], "HarmonyOS", sizeof("HarmonyOS")) == 0;
+			(z_strncmp(u[0], "HarmonyOS", sizeof("HarmonyOS")) == 0 ||
+			 z_strncmp(u[0], "HongMeng", 8) == 0);
 	}
 	return cached;
 }
 
 /* HarmonyOS lets mprotect make anonymous memory executable only inside its
- * JIT window. */
+ * JIT window. Concurrent processes/threads under the same app UID can race on
+ * closing that window, so retry briefly when mprotect fails inside the window. */
 int mprotect_exec(void *addr, size_t len, int prot)
 {
 	int jit = (prot & PROT_EXEC) && platform_is_harmonyos();
-	if (jit)
-		z_prctl(PR_HM_JIT, 0, 0);
-	int rc = z_mprotect(addr, len, prot);
-	if (jit)
-		z_prctl(PR_HM_JIT, 0, 1);
+	int rc = -1;
+	for (int attempt = 0; attempt < (jit ? 32 : 1); attempt++) {
+		if (jit)
+			z_prctl(PR_HM_JIT, 0, 0);
+		rc = z_mprotect(addr, len, prot);
+		if (jit)
+			z_prctl(PR_HM_JIT, 0, 1);
+		if (rc == 0)
+			break;
+		if (jit)
+			z_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	}
 	return rc;
 }
 
 unsigned long g_payload_lo, g_payload_hi;
+struct init_vma g_loader_vmas[CONFIG_MAX_INIT_VMAS];
+unsigned g_loader_vma_count;
+unsigned g_loader_vma_is_interp;
 
 /* The whole layout is checked before anything is mapped: header and
  * program table within the file, each loadable segment's file range within
@@ -125,6 +138,12 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 	if (base == (void *)-1 || (!dyn && base != hint))
 		z_errx(1, "can't load ELF %s: address range unavailable", file);
 	unsigned long bias = dyn ? (unsigned long)base - minva : 0;
+	struct stat img_st;
+	uint64_t img_dev = 0, img_ino = 0;
+	if (z_syscall(__NR_fstat, fd, &img_st) == 0) {
+		img_dev = (uint64_t)img_st.st_dev;
+		img_ino = (uint64_t)img_st.st_ino;
+	}
 
 	for (int i = 0; i < ehdr->e_phnum; i++) {
 		const Elf_Phdr *ph = &phdr[i];
@@ -144,12 +163,22 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 		if (p == (void *)-1 || z_lseek(fd, (off_t)ph->p_offset, SEEK_SET) < 0 ||
 		    z_read(fd, p + off, ph->p_filesz) != (ssize_t)ph->p_filesz)
 			z_errx(1, "can't load ELF %s", file);
-		if ((prot & PROT_EXEC) &&
+		if (!g_loader_no_inline_patch && (prot & PROT_EXEC) &&
 		    install_hook_file(p + off, ph->p_filesz, (void *)payload_entry,
 				      PROT_READ | PROT_WRITE, fd, ph->p_offset) < 0)
 			z_errx(1, "cannot place syscall stubs within branch range");
 		if (mprotect_exec(p, size, prot) < 0)
 			z_errx(1, "can't protect a segment of %s", file);
+		if (g_loader_vma_count < CONFIG_MAX_INIT_VMAS) {
+			struct init_vma *iv = &g_loader_vmas[g_loader_vma_count++];
+			iv->start = (uint64_t)(uintptr_t)p;
+			iv->end = (uint64_t)(uintptr_t)p + (uint64_t)size;
+			iv->file_off = (uint64_t)TRUNC_PG(ph->p_offset);
+			iv->dev = img_dev;
+			iv->ino = img_ino;
+			iv->is_interp = g_loader_vma_is_interp;
+			iv->_pad = 0;
+		}
 	}
 	return bias;
 }
@@ -233,7 +262,8 @@ static void *map_payload(const unsigned char *blob, size_t blob_size, unsigned l
 		unsigned long off = phdr[i].p_vaddr & (PAGE_SIZE - 1);
 		void *p = base + TRUNC_PG(phdr[i].p_vaddr);
 		size_t size = ROUND_PG(phdr[i].p_memsz + off);
-		z_mprotect(p, size, PFLAGS(phdr[i].p_flags));
+		if (mprotect_exec(p, size, PFLAGS(phdr[i].p_flags)) < 0)
+			z_errx(1, "can't protect payload segment");
 		if (phdr[i].p_flags & PF_X)
 			arch_flush_cache(p, size);
 	}

@@ -49,12 +49,14 @@ check: build
 	$(PYTHON) test/vfs/test_union.py
 	$(PYTHON) test/vfs/test_loop.py
 	$(PYTHON) test/vfs/test_net.py
+	$(PYTHON) test/vfs/test_tun_netstack.py
 	$(PYTHON) test/vfs/test_caps.py
 	$(PYTHON) test/vfs/test_go_abi.py
 	$(PYTHON) test/vfs/test_many_blocked.py
 	$(PYTHON) test/vfs/test_go.py
 	$(PYTHON) test/vfs/test_async_io.py
 	$(PYTHON) test/vfs/test_auxv.py
+	$(PYTHON) test/vfs/test_resource_limits.py
 	$(PYTHON) test/vfs/test_jit.py
 	$(PYTHON) test/syscalls/check_dispatch.py
 	$(PYTHON) test/syscalls/newer_paths.py

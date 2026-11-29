@@ -12,6 +12,7 @@
 #include "config.h"
 #include "container_state.h"
 #include "fake_ids.h"
+#include "hook_runtime.h"
 #include "host_syscall.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -45,6 +46,8 @@ static void *map_shared(int fd, size_t size, int *state, void **slot)
     if (!__atomic_compare_exchange_n(slot, &expected, (void *)p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         raw_syscall(__NR_munmap, p, (long)size, 0, 0, 0, 0); /* a racing thread won */
         p = (long)expected;
+    } else {
+        hook_note_internal((uintptr_t)p, size);
     }
     __atomic_store_n(state, 2, __ATOMIC_RELEASE);
     return (void *)p;
@@ -79,12 +82,20 @@ static void write_end(uint32_t *lock, uint32_t *version)
     __atomic_store_n(version, (*version | 1) + 1, __ATOMIC_RELEASE);
     spin_unlock(lock);
 }
-static uint32_t read_begin(const uint32_t *version)
+static uint32_t read_begin(uint32_t *lock, uint32_t *version)
 {
-    for (;;) {
+    for (unsigned long spins = 0;; spins++) {
         uint32_t v = __atomic_load_n(version, __ATOMIC_ACQUIRE);
         if (!(v & 1))
             return v;
+        if (spins > 200000) {
+            /* A writer died holding the seqlock: advance past the odd version
+             * and release the writer lock so readers never hang forever. */
+            if (__atomic_compare_exchange_n(version, &v, v + 1, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+            return v + 1;
+        }
         raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
     }
 }
@@ -107,6 +118,7 @@ static int path_under(const char *prefix, const char *path, int strict)
 /* ---------------------------------------------------------------- mounts */
 static int table_state;
 static void *table_slot;
+static uint32_t g_mounts_unshare_gen = 0;
 
 static struct mount_table *table(void)
 {
@@ -117,13 +129,63 @@ static struct mount_table *table(void)
 
 int mounts_enabled(void) { return g_payload_config.mount_table_fd >= 0; }
 
+uint64_t mounts_version(void)
+{
+    uint64_t ug = (uint64_t)__atomic_load_n(&g_mounts_unshare_gen, __ATOMIC_ACQUIRE);
+    struct mount_table *t = table();
+    if (!t)
+        return ug << 32;
+    return (ug << 32) | (uint64_t)__atomic_load_n(&t->version, __ATOMIC_ACQUIRE);
+}
+
+int mounts_unshare(void)
+{
+    int old_fd = g_payload_config.mount_table_fd;
+    if (old_fd < 0)
+        return 0;
+    struct mount_table *old_t = table();
+    long mfd = raw_syscall(__NR_memfd_create, (long)"mounts-ns", 0, 0, 0, 0, 0);
+    if (mfd < 0)
+        return (int)mfd;
+    if (raw_syscall(__NR_ftruncate, mfd, (long)MOUNT_TABLE_SIZE, 0, 0, 0, 0) < 0) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return -ENOMEM;
+    }
+    long mapped = raw_syscall(__NR_mmap, 0, (long)MOUNT_TABLE_SIZE,
+                              PROT_READ_ | PROT_WRITE_, MAP_SHARED_, mfd, 0);
+    if (mapped < 0 && mapped > -4096) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return (int)mapped;
+    }
+    struct mount_table *new_t = (struct mount_table *)mapped;
+    if (old_t) {
+        memcpy(new_t, old_t, MOUNT_TABLE_SIZE);
+        new_t->lock = 0;
+    }
+    if (raw_syscall(__NR_dup3, mfd, old_fd, 0, 0, 0, 0) < 0) {
+        raw_syscall(__NR_munmap, mapped, (long)MOUNT_TABLE_SIZE, 0, 0, 0, 0);
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return -EIO;
+    }
+    raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+    hook_note_internal((uintptr_t)new_t, MOUNT_TABLE_SIZE);
+    void *prev = __atomic_exchange_n(&table_slot, new_t, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&table_state, 2, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_mounts_unshare_gen, 1u, __ATOMIC_RELEASE);
+    if (prev) {
+        hook_unnote_internal((uintptr_t)prev, MOUNT_TABLE_SIZE);
+        raw_syscall(__NR_munmap, (long)prev, (long)MOUNT_TABLE_SIZE, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
 int mounts_snapshot(struct mount_entry *out, int max)
 {
     struct mount_table *t = table();
     if (!t)
         return 0;
     for (;;) {
-        uint32_t v = read_begin(&t->version);
+        uint32_t v = read_begin(&t->lock, &t->version);
         uint32_t count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
         if (count > MOUNT_TABLE_MAX) count = MOUNT_TABLE_MAX;
         int n = (int)count < max ? (int)count : max;
@@ -148,7 +210,7 @@ int mounts_access(char *out, int max)
     if (!t)
         return 0;
     for (;;) {
-        uint32_t v = read_begin(&t->version);
+        uint32_t v = read_begin(&t->lock, &t->version);
         uint32_t count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
         int n = (int)(count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : count);
         if (n > max) n = max;
@@ -270,7 +332,7 @@ int mounts_overlay_lowers(uint32_t id, char (*out)[CONFIG_MAX_PATH], int max, ch
     if (!t || !id)
         return 0;
     for (;;) {
-        uint32_t v = read_begin(&t->version);
+        uint32_t v = read_begin(&t->lock, &t->version);
         int n = 0;
         for (int i = 0; i < MOUNT_OVERLAYS; i++) {
             if (t->overlay[i].id != id) continue;
@@ -294,7 +356,7 @@ long mounts_loop_get(int n, struct mount_loop *out)
     if (!t) return -ENODEV;
     if (n < 0 || n >= MOUNT_LOOPS) return -ENXIO;
     for (;;) {
-        uint32_t v = read_begin(&t->version);
+        uint32_t v = read_begin(&t->lock, &t->version);
         memcpy(out, &t->loop[n], sizeof(*out));
         if (read_retry(&t->version, v)) continue;
         out->file[CONFIG_MAX_PATH - 1] = 0;
@@ -487,6 +549,7 @@ const char *mounts_fs_name(const char *host)
         {0x73636673, "securityfs"}, {0x64626720, "debugfs"}, {0x74726163, "tracefs"},
         {0xe0f5e1e2, "erofs"}, {0x6e736673, "nsfs"}, {0x5346414f, "afs"}, {0x2011bab0, "exfat"},
         {0x4d44, "vfat"}, {0x794c7630, "overlay"}, {0x58465342, "xfs"}, {0x9123683e, "btrfs"},
+        {0xcafe4a11, "bpf"}, {0xf97cff8c, "selinuxfs"},
     };
     unsigned long buffer[16];
     if (host_syscall(__NR_statfs, (long)host, (long)buffer, 0, 0, 0, 0) < 0)
@@ -494,7 +557,7 @@ const char *mounts_fs_name(const char *host)
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if ((buffer[0] & 0xffffffffu) == names[i].magic)
             return names[i].name;
-    return "none";
+    return "fuse";
 }
 
 /* One line: what every format needs of a mount. */
@@ -546,13 +609,76 @@ static void put_row(struct out *o, const struct row *r, int info)
     put(o, r->flags & MS_RDONLY_ ? " ro\n" : " rw\n");
 }
 
-#define ROWS (1 + CONFIG_MAX_BINDS + MOUNT_TABLE_MAX)
+#define ROWS (3 + CONFIG_MAX_BINDS + MOUNT_TABLE_MAX)
 struct render_scratch {
     struct mount_entry entries[MOUNT_TABLE_MAX];
     struct row rows[ROWS];
-    char fstypes[1 + CONFIG_MAX_BINDS][16];
     struct out out;
 };
+
+static int bind_meta_ready;
+static uint8_t bind_meta_is_dir[CONFIG_MAX_BINDS];
+static char bind_meta_fstype[CONFIG_MAX_BINDS][16];
+
+static void ensure_bind_meta(const payload_config_t *cfg)
+{
+    if (__atomic_load_n(&bind_meta_ready, __ATOMIC_ACQUIRE))
+        return;
+    for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+        const char *host = cfg->binds[i].dst;
+        struct stat st;
+        int is_dir = 1;
+        if (host_syscall(__NR_newfstatat, AT_FDCWD_, (long)host, (long)&st, 0, 0, 0) == 0)
+            is_dir = ((st.st_mode & S_IFMT_) == S_IFDIR_) ? 1 : 0;
+        bind_meta_is_dir[i] = (uint8_t)is_dir;
+        const char *fs = is_dir ? mounts_fs_name(host) : "none";
+        size_t n = strlen(fs);
+        if (n >= sizeof(bind_meta_fstype[i]))
+            n = sizeof(bind_meta_fstype[i]) - 1;
+        memcpy(bind_meta_fstype[i], fs, n);
+        bind_meta_fstype[i][n] = '\0';
+    }
+    __atomic_store_n(&bind_meta_ready, 1, __ATOMIC_RELEASE);
+}
+
+static int normalize_virtual_mount(const char *guest, const char **src_out,
+                                   const char **fs_out, uint32_t *flags_io)
+{
+    if (!strcmp(guest, "/proc")) {
+        *src_out = "proc"; *fs_out = "proc"; return 1;
+    }
+    if (!strcmp(guest, "/dev")) {
+        *src_out = "tmpfs"; *fs_out = "tmpfs"; *flags_io |= MS_NOSUID_; return 1;
+    }
+    if (!strcmp(guest, "/dev/pts")) {
+        *src_out = "devpts"; *fs_out = "devpts"; return 1;
+    }
+    if (!strcmp(guest, "/dev/mqueue")) {
+        *src_out = "mqueue"; *fs_out = "mqueue"; return 1;
+    }
+    if (!strcmp(guest, "/dev/shm")) {
+        *src_out = "tmpfs"; *fs_out = "tmpfs"; return 1;
+    }
+    if (!strcmp(guest, "/sys")) {
+        *src_out = "sysfs"; *fs_out = "sysfs";
+        *flags_io |= MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_;
+        return 1;
+    }
+    if (!strcmp(guest, "/sys/fs/cgroup")) {
+        *src_out = "cgroup"; *fs_out = "cgroup";
+        *flags_io |= MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_;
+        return 1;
+    }
+    if (!strcmp(guest, "/sys/fs/bpf")) {
+        *src_out = "bpf"; *fs_out = "bpf";
+        *flags_io |= MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_;
+        return 1;
+    }
+    if (!strcmp(guest, "/sys/fs/selinux")) {
+        *src_out = "selinuxfs"; *fs_out = "selinuxfs"; return 1;
+    }
+    return 0;
+}
 
 long mounts_render(int fd, int info)
 {
@@ -561,23 +687,68 @@ long mounts_render(int fd, int info)
         return mem;
     struct render_scratch *s = (void *)mem;
     payload_config_t *cfg = &g_payload_config;
+    ensure_bind_meta(cfg);
     int count = mounts_snapshot(s->entries, MOUNT_TABLE_MAX), rows = 0;
     const char *root = cfg->root[0] ? cfg->root : "/";
     uint32_t root_flags = 0;
     if (cfg->mount_access_observe[0] == 'r' && cfg->guard >= GUARD_PATHS)
         root_flags = MS_RDONLY_;
     s->rows[rows++] = (struct row){"/", root, "overlay", "overlay", root_flags, 20, 1};
+
+    int is_ctr = (cfg->mode == CONFIG_MODE_CONTAINER);
+    int have_dev = 0, have_sys = 0, want_dev = 0, want_sys = 0;
+    if (is_ctr) {
+        for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+            const char *g = cfg->binds[i].src;
+            if (!strcmp(g, "/dev")) have_dev = 1;
+            else if (!strncmp(g, "/dev/", 5)) want_dev = 1;
+            if (!strcmp(g, "/sys")) have_sys = 1;
+            else if (!strncmp(g, "/sys/", 5)) want_sys = 1;
+        }
+        for (int i = 0; i < count; i++) {
+            const char *g = s->entries[i].guest;
+            if (!g[0]) continue;
+            if (!strcmp(g, "/dev")) have_dev = 1;
+            if (!strcmp(g, "/sys")) have_sys = 1;
+        }
+        if (!have_dev && want_dev)
+            s->rows[rows++] = (struct row){"/dev", root, "tmpfs", "tmpfs", MS_NOSUID_, 18, 20};
+        if (!have_sys && want_sys)
+            s->rows[rows++] = (struct row){"/sys", root, "sysfs", "sysfs",
+                                           MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_, 19, 20};
+    }
+
     for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+        const char *guest = cfg->binds[i].src;
         const char *host = cfg->binds[i].dst;
-        strcpy(s->fstypes[i], mounts_fs_name(host));
+        if (cfg->binds[i].flags & BIND_FLAG_NOMNT)
+            continue;
+        if (is_ctr) {
+            if (!bind_meta_is_dir[i])
+                continue;
+            if (!strncmp(guest, "/dev/", 5) &&
+                strcmp(guest, "/dev/pts") != 0 &&
+                strcmp(guest, "/dev/mqueue") != 0 &&
+                strcmp(guest, "/dev/shm") != 0)
+                continue;
+            if (!strncmp(guest, "/sys/", 5) &&
+                strcmp(guest, "/sys/fs/cgroup") != 0 &&
+                strcmp(guest, "/sys/fs/bpf") != 0 &&
+                strcmp(guest, "/sys/fs/selinux") != 0)
+                continue;
+        }
         uint32_t flags = 0;
         if (cfg->mount_access_observe[i + 1] == 'r' && cfg->guard >= GUARD_PATHS)
             flags = MS_RDONLY_;
-        const char *fstype = s->fstypes[i];
-        s->rows[rows++] = (struct row){cfg->binds[i].src, host,
-                                       !strcmp(fstype, "proc") || !strcmp(fstype, "sysfs") ||
-                                       !strcmp(fstype, "devpts") || !strcmp(fstype, "tmpfs") ?
-                                       fstype : "/dev/root", fstype, flags, 21 + i, 0};
+        const char *source = NULL;
+        const char *fstype = bind_meta_fstype[i];
+        if (!is_ctr || !normalize_virtual_mount(guest, &source, &fstype, &flags)) {
+            source = (!strcmp(fstype, "proc") || !strcmp(fstype, "sysfs") ||
+                      !strcmp(fstype, "devpts") || !strcmp(fstype, "tmpfs") ||
+                      !strcmp(fstype, "cgroup") || !strcmp(fstype, "bpf") ||
+                      !strcmp(fstype, "selinuxfs")) ? fstype : "/dev/root";
+        }
+        s->rows[rows++] = (struct row){guest, host, source, fstype, flags, 21 + i, 0};
     }
     /* Emulated mounts in creation order. */
     for (uint32_t last = 0;;) {
@@ -684,7 +855,7 @@ static int find(const struct stat *st, struct owner_record *out)
     if (!h)
         return 0;
     for (;;) {
-        uint32_t v = read_begin(&h->version);
+        uint32_t v = read_begin(&h->lock, &h->version);
         struct owner_record *r = probe(h, st->st_dev, st->st_ino, NULL);
         int hit = r != NULL;
         if (hit) memcpy(out, r, sizeof(*out));
@@ -719,12 +890,18 @@ static long update(const struct stat *st, uint32_t set, uint32_t clear,
         }
     }
     if (r) {
+        int was_sym = (r->flags & OWNER_SYMLINK) != 0;
         r->flags &= ~clear;
         if (set & OWNER_IDS) { r->uid = uid; r->gid = gid; }
         if (set & OWNER_MODE) r->mode = mode & 07777;
         r->flags |= set;
-        if (!(r->flags & (OWNER_IDS | OWNER_MODE)))
+        if (!(r->flags & (OWNER_IDS | OWNER_MODE | OWNER_SYMLINK)))
             r->flags = OWNER_DEAD;
+        int is_sym = (r->flags & OWNER_SYMLINK) != 0;
+        if (!was_sym && is_sym)
+            h->symlinks++;
+        else if (was_sym && !is_sym && h->symlinks > 0)
+            h->symlinks--;
     }
     write_end(&h->lock, &h->version);
     return rc;
@@ -769,11 +946,20 @@ void owners_stat(long number, const long *a)
         uint16_t m;
         memcpy(&m, buffer + 28, 2);
         if (r.flags & OWNER_IDS) { memcpy(buffer + 20, &r.uid, 4); memcpy(buffer + 24, &r.gid, 4); }
-        if (r.flags & OWNER_MODE) { m = (uint16_t)((m & S_IFMT_) | (r.mode & 07777)); memcpy(buffer + 28, &m, 2); }
+        if (r.flags & OWNER_SYMLINK) {
+            m = (uint16_t)(0120777u);
+            memcpy(buffer + 28, &m, 2);
+        } else if (r.flags & OWNER_MODE) {
+            m = (uint16_t)((m & S_IFMT_) | (r.mode & 07777));
+            memcpy(buffer + 28, &m, 2);
+        }
     } else {
         struct stat *out = (struct stat *)buffer;
         if (r.flags & OWNER_IDS) { out->st_uid = r.uid; out->st_gid = r.gid; }
-        if (r.flags & OWNER_MODE) out->st_mode = (out->st_mode & S_IFMT_) | (r.mode & 07777);
+        if (r.flags & OWNER_SYMLINK)
+            out->st_mode = (out->st_mode & ~0177777u) | 0120777u;
+        else if (r.flags & OWNER_MODE)
+            out->st_mode = (out->st_mode & S_IFMT_) | (r.mode & 07777);
     }
 }
 
@@ -834,13 +1020,13 @@ void owners_created(const struct stat *st)
         return;
     uint32_t uid = fake_ids_fs(0), gid = fake_ids_fs(1);
     /* A reused inode number must not keep a deleted file's record. */
-    update(st, uid || gid ? OWNER_IDS : 0, OWNER_IDS | OWNER_MODE, uid, gid, 0);
+    update(st, uid || gid ? OWNER_IDS : 0, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, uid, gid, 0);
 }
 
 void owners_forget(const struct stat *st)
 {
     if (db())
-        update(st, 0, OWNER_IDS | OWNER_MODE, 0, 0, 0);
+        update(st, 0, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, 0, 0, 0);
 }
 
 void owners_copied(const struct stat *from, const struct stat *to)
@@ -848,8 +1034,106 @@ void owners_copied(const struct stat *from, const struct stat *to)
     struct owner_record r;
     if (!db())
         return;
-    if (find(from, &r) && (r.flags & (OWNER_IDS | OWNER_MODE)))
-        update(to, r.flags & (OWNER_IDS | OWNER_MODE), OWNER_IDS | OWNER_MODE, r.uid, r.gid, r.mode);
+    if (find(from, &r) && (r.flags & (OWNER_IDS | OWNER_MODE | OWNER_SYMLINK)))
+        update(to, r.flags & (OWNER_IDS | OWNER_MODE | OWNER_SYMLINK),
+               OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, r.uid, r.gid, r.mode);
     else
-        update(to, 0, OWNER_IDS | OWNER_MODE, 0, 0, 0);
+        update(to, 0, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, 0, 0, 0);
+}
+
+int owners_has_symlinks(void)
+{
+    if (!owners_enabled())
+        return 0;
+    struct owner_db_header *h = db();
+    return h && __atomic_load_n(&h->symlinks, __ATOMIC_RELAXED) > 0;
+}
+
+int owners_is_symlink(const struct stat *st)
+{
+    if (!owners_has_symlinks())
+        return 0;
+    struct owner_record r;
+    return find(st, &r) && (r.flags & OWNER_SYMLINK) != 0;
+}
+
+long owners_mark_symlink(const struct stat *st)
+{
+    if (!db())
+        return -EIO;
+    uint32_t uid = fake_ids_fs(0), gid = fake_ids_fs(1);
+    uint32_t set = OWNER_SYMLINK | (uid || gid ? OWNER_IDS : 0);
+    return update(st, set, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, uid, gid, 0);
+}
+
+void owners_fix_getdents(int dirfd, void *buf, long len)
+{
+    if (dirfd < 0 || !buf || len <= 0 || !owners_has_symlinks())
+        return;
+    struct stat dst;
+    if (raw_syscall(__NR_fstat, dirfd, (long)&dst, 0, 0, 0, 0) < 0)
+        return;
+    unsigned char *p = (unsigned char *)buf;
+    long off = 0;
+    while (off + 19 <= len) {
+        uint64_t d_ino;
+        uint16_t reclen;
+        memcpy(&d_ino, p + off, 8);
+        memcpy(&reclen, p + off + 16, 2);
+        if (reclen < 19 || off + reclen > len)
+            break;
+        unsigned char d_type = p[off + 18];
+        if (d_type == 8 /* DT_REG */ || d_type == 0 /* DT_UNKNOWN */) {
+            struct stat qst;
+            qst.st_dev = dst.st_dev;
+            qst.st_ino = d_ino;
+            struct owner_record r;
+            if (find(&qst, &r) && (r.flags & OWNER_SYMLINK))
+                p[off + 18] = 10; /* DT_LNK */
+        }
+        off += reclen;
+    }
+}
+
+long owners_check_access(const struct stat *st, unsigned mode, int use_effective)
+{
+    unsigned req = mode & 7u; /* R_OK=4, W_OK=2, X_OK=1 */
+    if (!req)
+        return 0;
+    struct owner_record rec;
+    int hit = find(st, &rec);
+    int mode_from_db = hit && (rec.flags & OWNER_MODE);
+    uint32_t fuid = (hit && (rec.flags & OWNER_IDS)) ? rec.uid
+                  : (fake_ids_host_owned(st->st_uid, 0) ? 0u : (uint32_t)st->st_uid);
+    uint32_t fgid = (hit && (rec.flags & OWNER_IDS)) ? rec.gid
+                  : (fake_ids_host_owned(st->st_gid, 1) ? 0u : (uint32_t)st->st_gid);
+    uint32_t fmode = mode_from_db ? rec.mode : (uint32_t)(st->st_mode & 07777u);
+
+    uint32_t ids[8];
+    fake_ids_current(ids);
+    uint32_t cuid = use_effective ? ids[1] : ids[0];
+    uint32_t cgid = use_effective ? ids[5] : ids[4];
+
+    if (cuid == 0 || fake_ids_capable(1 /* CAP_DAC_OVERRIDE */)) {
+        /* Linux: root/CAP_DAC_OVERRIDE bypasses R_OK/W_OK; X_OK on a regular
+         * file still requires at least one execute bit. */
+        if ((req & 1u) && (st->st_mode & S_IFMT_) != S_IFDIR_ && !(fmode & 0111u))
+            return -EACCES;
+        return 0;
+    }
+
+    unsigned perm;
+    if (cuid == fuid) {
+        perm = (fmode >> 6) & 7u;
+    } else if (cgid == fgid || in_groups(fgid)) {
+        perm = (fmode >> 3) & 7u;
+    } else {
+        perm = fmode & 7u;
+        /* Unrecorded files on host filesystems whose mount masks 'other' bits
+         * (e.g. 0660/0771 shared mounts): preserve read/exec visibility from
+         * the owner bits while still strictly denying unprivileged W_OK. */
+        if (!mode_from_db)
+            perm |= ((fmode >> 6) & 5u);
+    }
+    return ((req & ~perm) == 0) ? 0 : -EACCES;
 }

@@ -43,8 +43,12 @@ struct island_code { size_t start, end; };
 
 /* Code ranges of the file bytes [file_off, file_off + len) of an ELF64
  * AArch64 file, from its SHF_EXECINSTR sections, so literal data that
- * happens to encode `svc #0` is never rewritten. Returns the count, or 0
- * when the file has no usable section headers (scan everything then). */
+ * happens to encode `svc #0` is never rewritten.
+ * Returns:
+ *   > 0: number of overlapping SHF_EXECINSTR ranges written to `out`.
+ *    -1: valid ELF with SHF_EXECINSTR sections elsewhere, 0 overlap here
+ *        (non-code mapping; safe to skip scanning under seccomp backstop).
+ *     0: no usable section headers / too fragmented (scan everything). */
 static inline int island_code_ranges(int fd, unsigned long file_off, size_t len,
                                      struct island_code *out)
 {
@@ -58,26 +62,36 @@ static inline int island_code_ranges(int fd, unsigned long file_off, size_t len,
     __builtin_memcpy(&shnum, eh + 0x3c, 2);
     if (!shoff || shentsize != 64 || !shnum || shnum > 4096) return 0;
     int count = 0;
-    for (uint16_t i = 0; i < shnum; i++) {
-        unsigned char sh[64];
-        if (island_pread(fd, sh, sizeof(sh), (long)(shoff + (uint64_t)i * 64)) != (long)sizeof(sh))
+    int any_exec = 0;
+    /* Read up to 64 section headers (4 KiB) per pread64 syscall. */
+    unsigned char batch[64 * 64];
+    uint16_t idx = 0;
+    while (idx < shnum) {
+        uint16_t chunk = (shnum - idx > 64u) ? 64u : (uint16_t)(shnum - idx);
+        size_t bytes = (size_t)chunk * 64u;
+        if (island_pread(fd, batch, bytes, (long)(shoff + (uint64_t)idx * 64u)) != (long)bytes)
             return 0;
-        uint32_t type;
-        uint64_t flags, offset, size;
-        __builtin_memcpy(&type, sh + 4, 4);
-        __builtin_memcpy(&flags, sh + 8, 8);
-        __builtin_memcpy(&offset, sh + 24, 8);
-        __builtin_memcpy(&size, sh + 32, 8);
-        if (type != 1 /* PROGBITS */ || !(flags & 4 /* SHF_EXECINSTR */) || !size) continue;
-        if (offset + size <= file_off || offset >= file_off + len) continue;
-        if (count == ISLAND_CODE_MAX) return 0; /* Too fragmented: scan everything. */
-        size_t start = offset > file_off ? offset - file_off : 0;
-        size_t end = offset + size - file_off;
-        out[count++] = (struct island_code){start, end > len ? len : end};
+        for (uint16_t j = 0; j < chunk; j++) {
+            const unsigned char *sh = batch + (size_t)j * 64u;
+            uint32_t type;
+            uint64_t flags, offset, size;
+            __builtin_memcpy(&type, sh + 4, 4);
+            __builtin_memcpy(&flags, sh + 8, 8);
+            __builtin_memcpy(&offset, sh + 24, 8);
+            __builtin_memcpy(&size, sh + 32, 8);
+            if (type != 1 /* PROGBITS */ || !(flags & 4 /* SHF_EXECINSTR */) || !size) continue;
+            any_exec = 1;
+            if (offset + size <= file_off || offset >= file_off + len) continue;
+            if (count == ISLAND_CODE_MAX) return 0; /* Too fragmented: scan everything. */
+            size_t start = offset > file_off ? offset - file_off : 0;
+            size_t end = offset + size - file_off;
+            out[count++] = (struct island_code){start, end > len ? len : end};
+        }
+        idx += chunk;
     }
-    /* Section headers that place no code here (e.g. a non-text executable
-     * segment) are not trusted: scan everything. */
-    return count;
+    if (count > 0) return count;
+    /* Valid ELF with executable sections elsewhere, none overlapping this range. */
+    return any_exec ? -1 : 0;
 }
 long island_mprotect(uintptr_t addr, size_t len, int prot);
 
@@ -93,38 +107,66 @@ static inline int island_branch_ok(uintptr_t from, uintptr_t to)
 static inline int island_slot_ok(uintptr_t site, uintptr_t slot)
 {
     return island_branch_ok(site, slot) && island_branch_ok(slot + 15 * 4, site + 4) &&
-           island_branch_ok(slot + 17 * 4, site + 4) && island_branch_ok(slot + 27 * 4, site + 4);
+           island_branch_ok(slot + 17 * 4, site + 4) && island_branch_ok(slot + 27 * 4, site + 4) &&
+           island_branch_ok(slot + 31 * 4, site + 4);
 }
 
 /* An island of len bytes at exactly `want`, or 0. Kernels that treat
  * MAP_FIXED_NOREPLACE as a hint return another address: refused too. */
-static inline uintptr_t island_map_at(uintptr_t want, size_t len)
+static inline uintptr_t island_map_at_prot(uintptr_t want, size_t len, int prot)
 {
-    long r = island_mmap(want, len, ISLAND_PROT_READ | ISLAND_PROT_WRITE,
+    long r = island_mmap(want, len, prot,
                          ISLAND_MAP_PRIVATE | ISLAND_MAP_ANONYMOUS | ISLAND_MAP_FIXED_NOREPLACE);
     if (r < 0 && r > -4096) return 0;
     if ((uintptr_t)r != want) { island_munmap((uintptr_t)r, len); return 0; }
     return want;
 }
 
-/* Search outward from the code: after its end (dir > 0) or before its start. */
-static inline int island_place(struct island *is, uintptr_t lo, uintptr_t hi, size_t len, int dir)
+static inline uintptr_t island_map_at(uintptr_t want, size_t len)
 {
-    for (uintptr_t step = 0; step < (uintptr_t)ISLAND_REACH - ISLAND_STEP; step += ISLAND_STEP) {
+    return island_map_at_prot(want, len, ISLAND_PROT_READ | ISLAND_PROT_WRITE);
+}
+
+/* Search outward from the code with a given stride: after end (dir > 0) or before start. */
+static inline int island_place_stride(struct island *is, uintptr_t lo, uintptr_t hi, size_t len,
+                                      int dir, uintptr_t stride, uintptr_t max_dist, int prot)
+{
+    uintptr_t limit = (uintptr_t)ISLAND_REACH;
+    if (len >= limit) return 0;
+    limit -= len;
+    if (max_dist && max_dist < limit) limit = max_dist;
+    for (uintptr_t step = 0; step <= limit; step += stride) {
         uintptr_t want;
         if (dir > 0) {
             want = ((hi + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1)) + step;
         } else {
-            uintptr_t top = (lo & ~(ISLAND_PAGE - 1)) - step;
-            if (top < len + ISLAND_PAGE) return 0;
-            want = top - len;
+            uintptr_t base_lo = lo & ~(ISLAND_PAGE - 1);
+            if (base_lo <= step + len + ISLAND_PAGE) return 0;
+            want = base_lo - step - len;
         }
-        if (island_map_at(want, len)) {
+        if (island_map_at_prot(want, len, prot)) {
             *is = (struct island){want, len, 0};
             return 1;
         }
     }
     return 0;
+}
+
+/* Three-stage outward hole search: fast 1 MiB coarse scan, then 64 KiB fine scan,
+ * then 4 KiB ultra-fine edge scan so even tight gaps in crowded VA spaces work. */
+static inline int island_place_prot(struct island *is, uintptr_t lo, uintptr_t hi, size_t len,
+                                    int dir, int prot)
+{
+    if (island_place_stride(is, lo, hi, len, dir, ISLAND_STEP, 0, prot))
+        return 1;
+    if (island_place_stride(is, lo, hi, len, dir, 65536ul, 0, prot))
+        return 1;
+    return island_place_stride(is, lo, hi, len, dir, ISLAND_PAGE, 2ul << 20, prot);
+}
+
+static inline int island_place(struct island *is, uintptr_t lo, uintptr_t hi, size_t len, int dir)
+{
+    return island_place_prot(is, lo, hi, len, dir, ISLAND_PROT_READ | ISLAND_PROT_WRITE);
 }
 
 static inline uintptr_t island_take(struct island *is, uintptr_t site)
@@ -146,40 +188,89 @@ static inline void island_flush(uintptr_t start, size_t len)
     __asm__ volatile("dsb ish\n isb" ::: "memory");
 }
 
-/* Hooks every svc #0 in [base, base + size). writable_prot is the protection
- * used while patching (RW for code nothing executes yet, RWX when other
- * threads may run it); final_prot is restored afterwards. Returns the
- * number of hooked sites, or a negative errno when any site could not be
- * covered (then nothing in the range is patched). */
-static inline int island_in_code(const struct island_code *code_ranges, int ranges, size_t byte)
+typedef uint32_t island_u32x4 __attribute__((vector_size(16)));
+
+static inline int island_list_push(uint32_t **list_io, size_t *cap_io, size_t *sites_io,
+                                   size_t *list_len_io, uint32_t word_idx)
 {
-    if (!ranges) return 1;
-    for (int r = 0; r < ranges; r++)
-        if (byte >= code_ranges[r].start && byte < code_ranges[r].end) return 1;
+    if (*sites_io >= *cap_io) {
+        size_t new_cap = (*cap_io) * 2u;
+        size_t new_len = (new_cap * sizeof(uint32_t) + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
+        new_cap = new_len / sizeof(uint32_t);
+        long mem = island_mmap(0, new_len, ISLAND_PROT_READ | ISLAND_PROT_WRITE,
+                               ISLAND_MAP_PRIVATE | ISLAND_MAP_ANONYMOUS);
+        if (mem < 0 && mem > -4096) return -12;
+        uint32_t *nl = (uint32_t *)mem;
+        __builtin_memcpy(nl, *list_io, (*sites_io) * sizeof(uint32_t));
+        if (*list_len_io)
+            island_munmap((uintptr_t)(*list_io), *list_len_io);
+        *list_io = nl;
+        *cap_io = new_cap;
+        *list_len_io = new_len;
+    }
+    (*list_io)[(*sites_io)++] = word_idx;
     return 0;
 }
-#define ISLAND_SITE(i) (code[i] == ISLAND_SVC0 && island_in_code(code_ranges, ranges, (i) * 4))
 
-static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t payload_entry,
-                                    int writable_prot, int final_prot,
-                                    const struct island_code *code_ranges, int ranges)
+/* Single-pass SIMD (4x128-bit = 64B/iter) svc #0 scanner over [start_w, end_w). */
+static inline int island_scan_word_range(const uint32_t *code, size_t start_w, size_t end_w,
+                                         uint32_t **list_io, size_t *cap_io, size_t *sites_io,
+                                         size_t *list_len_io)
 {
-    uint32_t *code = (uint32_t *)base;
-    size_t words = size / 4, sites = 0;
-    for (size_t i = 0; i < words; i++)
-        sites += ISLAND_SITE(i);
+    size_t i = start_w;
+    const island_u32x4 needle = { ISLAND_SVC0, ISLAND_SVC0, ISLAND_SVC0, ISLAND_SVC0 };
+    while (i + 16u <= end_w) {
+        island_u32x4 v0, v1, v2, v3;
+        __builtin_memcpy(&v0, code + i + 0, 16);
+        __builtin_memcpy(&v1, code + i + 4, 16);
+        __builtin_memcpy(&v2, code + i + 8, 16);
+        __builtin_memcpy(&v3, code + i + 12, 16);
+        island_u32x4 m = (v0 == needle) | (v1 == needle) | (v2 == needle) | (v3 == needle);
+        uint64_t lo, hi;
+        __builtin_memcpy(&lo, (const char *)&m, 8);
+        __builtin_memcpy(&hi, (const char *)&m + 8, 8);
+        if (__builtin_expect((lo | hi) != 0, 0)) {
+            for (size_t j = 0; j < 16u; j++) {
+                if (code[i + j] == ISLAND_SVC0) {
+                    if (island_list_push(list_io, cap_io, sites_io, list_len_io,
+                                         (uint32_t)(i + j)) < 0)
+                        return -12;
+                }
+            }
+        }
+        i += 16u;
+    }
+    while (i < end_w) {
+        if (__builtin_expect(code[i] == ISLAND_SVC0, 0)) {
+            if (island_list_push(list_io, cap_io, sites_io, list_len_io, (uint32_t)i) < 0)
+                return -12;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Patch a pre-scanned list of svc #0 word indices inside [base, base + size). */
+static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                     int writable_prot, int final_prot,
+                                     const uint32_t *list, size_t sites)
+{
     if (!sites) return 0;
-    /* The sites' word indexes, so later passes do not rescan the code. */
-    size_t list_len = (sites * sizeof(uint32_t) + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
-    long list_mem = island_mmap(0, list_len, ISLAND_PROT_READ | ISLAND_PROT_WRITE,
-                                ISLAND_MAP_PRIVATE | ISLAND_MAP_ANONYMOUS);
-    if (list_mem < 0 && list_mem > -4096) return list_mem;
-    uint32_t *list = (uint32_t *)list_mem;
-    for (size_t i = 0, n = 0; i < words && n < sites; i++)
-        if (ISLAND_SITE(i)) list[n++] = (uint32_t)i;
+    uint32_t *code = (uint32_t *)base;
     size_t len = (sites * STUB_SIZE + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
     struct island after = {0, 0, 0}, before = {0, 0, 0};
-    island_place(&after, base, base + size, len, 1);
+    int after_pooled = 0, before_pooled = 0;
+#ifdef ISLAND_HAS_POOL
+    if (size <= (120ul << 20)) {
+        uintptr_t pbase = island_pool_alloc(base, base + size, len);
+        if (pbase) {
+            after = (struct island){pbase, len, 0};
+            after_pooled = 1;
+        }
+    }
+#endif
+    if (!after.base)
+        island_place(&after, base, base + size, len, 1);
     /* Sites the after-island cannot reach (segments over 128 MiB). */
     size_t far = 0;
     for (size_t k = 0; k < sites; k++) {
@@ -190,7 +281,17 @@ static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t paylo
     }
     if (far) {
         size_t far_len = (far * STUB_SIZE + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
-        island_place(&before, base, base + size, far_len, -1);
+#ifdef ISLAND_HAS_POOL
+        if (size <= (120ul << 20)) {
+            uintptr_t pbase = island_pool_alloc(base, base + size, far_len);
+            if (pbase) {
+                before = (struct island){pbase, far_len, 0};
+                before_pooled = 1;
+            }
+        }
+#endif
+        if (!before.base)
+            island_place(&before, base, base + size, far_len, -1);
     }
     /* Assign every site before touching the code: all or nothing. */
     long rc = 0;
@@ -202,28 +303,55 @@ static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t paylo
         stub_emit((void *)slot, payload_entry, site + 4);
     }
     struct island *islands[2] = {&after, &before};
+    int pooled[2] = {after_pooled, before_pooled};
     for (int k = 0; k < 2; k++) {
         struct island *is = islands[k];
         if (!is->base) continue;
-        if (rc || !is->used) { island_munmap(is->base, is->size); is->base = 0; continue; }
+        if (rc || !is->used) {
+#ifdef ISLAND_HAS_POOL
+            if (pooled[k]) island_pool_free(is->base, is->size);
+            else
+#endif
+            island_munmap(is->base, is->size);
+            is->base = 0;
+            continue;
+        }
         size_t used = (is->used + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
-        if (used < is->size) island_munmap(is->base + used, is->size - used);
+        if (used < is->size) {
+#ifdef ISLAND_HAS_POOL
+            if (pooled[k]) island_pool_free(is->base + used, is->size - used);
+            else
+#endif
+            island_munmap(is->base + used, is->size - used);
+            is->size = used;
+        }
         island_flush(is->base, is->used);
         long p = island_mprotect(is->base, used, ISLAND_PROT_READ | ISLAND_PROT_EXEC);
         if (p < 0 && !rc) rc = p;
-        /* An island that cannot be protected is not used at all. */
-        if (p >= 0 && island_note(is->base, used) && !rc) rc = -12;
+        /* Non-pooled islands register individually; pooled regions are already protected. */
+        if (p >= 0 && !pooled[k] && island_note(is->base, used) && !rc) rc = -12;
     }
     for (int k = 0; rc && k < 2; k++) {
         struct island *is = islands[k];
-        if (is->base) { island_munmap(is->base, is->size); is->base = 0; }
+        if (is->base) {
+#ifdef ISLAND_HAS_POOL
+            if (pooled[k]) island_pool_free(is->base, is->size);
+            else
+#endif
+            island_munmap(is->base, is->size);
+            is->base = 0;
+        }
     }
     long hooked = 0;
     if (!rc) {
-        /* Patch: the stubs exist; each branch is one aligned 4-byte store. */
+        /* Patch: the stubs exist; each branch is one aligned 4-byte store.
+         * When caller already holds a pure RW mapping (writable_prot == final_prot
+         * without PROT_EXEC, e.g. map_exec_copy), skip both redundant mprotect calls. */
         uintptr_t page_lo = base & ~(ISLAND_PAGE - 1);
         size_t span = ((base + size + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1)) - page_lo;
-        rc = island_mprotect(page_lo, span, writable_prot);
+        int need_prot = !(writable_prot == final_prot && !(final_prot & ISLAND_PROT_EXEC));
+        if (need_prot)
+            rc = island_mprotect(page_lo, span, writable_prot);
         if (!rc) {
             /* Same assignment order as above, so the same slots: after-island
              * first, then before (unused tails were unmapped beyond the last). */
@@ -255,13 +383,73 @@ static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t paylo
                 }
             }
             __asm__ volatile("dsb ish\n isb" ::: "memory");
-            rc = island_mprotect(page_lo, span, final_prot);
+            if (need_prot)
+                rc = island_mprotect(page_lo, span, final_prot);
+#ifdef ISLAND_HAS_POOL
+            if (!rc) {
+                for (int k = 0; k < 2; k++) {
+                    if (pooled[k] && islands[k]->base)
+                        island_pool_record(page_lo, span, islands[k]->base, islands[k]->size);
+                }
+            }
+#endif
         }
     }
-    island_munmap((uintptr_t)list, list_len);
     return rc < 0 ? rc : hooked;
 }
-#undef ISLAND_SITE
+
+/* Hooks every svc #0 in [base, base + size). writable_prot is the protection
+ * used while patching (RW for code nothing executes yet, RWX when other
+ * threads may run it); final_prot is restored afterwards. If out_buf/out_cap
+ * are non-NULL and sites <= out_cap, copies discovered word indices for caching. */
+static inline long island_hook_code_ex(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                       int writable_prot, int final_prot,
+                                       const struct island_code *code_ranges, int ranges,
+                                       uint32_t *out_buf, size_t out_cap, size_t *out_sites)
+{
+    if (out_sites) *out_sites = 0;
+    const uint32_t *code = (const uint32_t *)base;
+    size_t words = size / 4u;
+    uint32_t small_list[256];
+    uint32_t *list = small_list;
+    size_t cap = 256u, sites = 0, list_len = 0;
+    int scan_rc = 0;
+
+    if (ranges > 0 && code_ranges) {
+        /* Scan each SHF_EXECINSTR sub-range directly (skip non-code gaps). */
+        for (int r = 0; r < ranges && !scan_rc; r++) {
+            size_t s = (code_ranges[r].start + 3u) >> 2;
+            size_t e = code_ranges[r].end >> 2;
+            if (e > words) e = words;
+            if (s < e)
+                scan_rc = island_scan_word_range(code, s, e, &list, &cap, &sites, &list_len);
+        }
+    } else {
+        scan_rc = island_scan_word_range(code, 0, words, &list, &cap, &sites, &list_len);
+    }
+
+    if (scan_rc < 0) {
+        if (list_len) island_munmap((uintptr_t)list, list_len);
+        return scan_rc;
+    }
+
+    if (out_sites) *out_sites = sites;
+    if (out_buf && sites > 0 && sites <= out_cap)
+        __builtin_memcpy(out_buf, list, sites * sizeof(uint32_t));
+
+    long rc = sites ? island_hook_sites(base, size, payload_entry, writable_prot, final_prot, list, sites) : 0;
+    if (list_len)
+        island_munmap((uintptr_t)list, list_len);
+    return rc;
+}
+
+static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                    int writable_prot, int final_prot,
+                                    const struct island_code *code_ranges, int ranges)
+{
+    return island_hook_code_ex(base, size, payload_entry, writable_prot, final_prot,
+                               code_ranges, ranges, NULL, 0, NULL);
+}
 
 static inline long island_hook_range(uintptr_t base, size_t size, uintptr_t payload_entry,
                                      int writable_prot, int final_prot)

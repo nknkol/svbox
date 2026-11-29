@@ -5,7 +5,7 @@
 
 /* Layout of payload_config_t and the stub contract; the loader refuses a
  * payload with another version. */
-#define PAYLOAD_ABI_VERSION 30
+#define PAYLOAD_ABI_VERSION 32
 
 /* Fixed addresses: the seccomp backstop allows syscalls by address. */
 #define LOADER_FIXED_BASE  0x3f00000000ul
@@ -22,7 +22,14 @@
 #define PR_HM_JIT 0x6a6974
 
 /* SECCOMP_RET_TRAP data of the backstop filter (si_errno), telling its
- * traps from those of the host sandbox's own filter. */
-#define BACKSTOP_TRAP_DATA 0x0e1f
+ * traps from those of the host sandbox's or guest's own filters. Using 0xffff
+ * gives every guest SECCOMP_RET_TRAP | (0..0xfffe) higher seccomp precedence
+ * than the backstop filter. */
+#define BACKSTOP_TRAP_DATA 0xffff
+
+/* Private prctl queried by loader/backstop.c to distinguish guest-installed
+ * SECCOMP_RET_TRAP | 0 filters from host-sandbox traps: bit 0 = data==0,
+ * bit 1 = data!=0. */
+#define SVBOX_PR_GET_GUEST_SECCOMP_TRAPS 0x53564258
 
 #endif

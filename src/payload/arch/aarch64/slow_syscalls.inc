@@ -9,6 +9,30 @@ SLOW_SYSCALL(__NR_getcwd)
 #ifdef __NR_rt_sigaction
 SLOW_SYSCALL(__NR_rt_sigaction)
 #endif
+#ifdef __NR_rt_sigprocmask
+SLOW_SYSCALL(__NR_rt_sigprocmask)
+#endif
+#ifdef __NR_sched_setaffinity
+SLOW_SYSCALL(__NR_sched_setaffinity)
+#endif
+#ifdef __NR_sched_getaffinity
+SLOW_SYSCALL(__NR_sched_getaffinity)
+#endif
+#ifdef __NR_sched_setscheduler
+SLOW_SYSCALL(__NR_sched_setscheduler)
+#endif
+#ifdef __NR_sched_setparam
+SLOW_SYSCALL(__NR_sched_setparam)
+#endif
+#ifdef __NR_sched_setattr
+SLOW_SYSCALL(__NR_sched_setattr)
+#endif
+#ifdef __NR_memfd_create
+SLOW_SYSCALL(__NR_memfd_create)
+#endif
+#ifdef __NR_sysinfo
+SLOW_SYSCALL(__NR_sysinfo)
+#endif
 #ifdef __NR_mknodat
 SLOW_SYSCALL(__NR_mknodat)
 #endif
@@ -149,6 +173,9 @@ SLOW_SYSCALL(__NR_membarrier)
 #endif
 #ifdef __NR_prctl
 SLOW_SYSCALL(__NR_prctl)
+#endif
+#ifdef __NR_seccomp
+SLOW_SYSCALL(__NR_seccomp)
 #endif
 #ifdef __NR_faccessat2
 SLOW_SYSCALL(__NR_faccessat2)
@@ -294,6 +321,9 @@ SLOW_SYSCALL(__NR_io_uring_setup)
 #ifdef __NR_io_uring_enter
 SLOW_SYSCALL(__NR_io_uring_enter)
 #endif
+#ifdef __NR_bpf
+SLOW_SYSCALL(__NR_bpf)
+#endif
 #ifdef __NR_io_uring_register
 SLOW_SYSCALL(__NR_io_uring_register)
 #endif
@@ -344,9 +374,18 @@ SLOW_SYSCALL(__NR_getsockname)
 #ifdef __NR_getpeername
 SLOW_SYSCALL(__NR_getpeername)
 #endif
+#ifdef __NR_setsockopt
+SLOW_SYSCALL(__NR_setsockopt)
+#endif
+#ifdef __NR_getsockopt
+SLOW_SYSCALL(__NR_getsockopt)
+#endif
 #ifdef __NR_sendto
 /* Pathname AF_UNIX destinations need guest translation. */
 SLOW_SYSCALL(__NR_sendto)
+#endif
+#ifdef __NR_recvfrom
+SLOW_SYSCALL(__NR_recvfrom)
 #endif
 #ifdef __NR_sendmsg
 SLOW_SYSCALL(__NR_sendmsg)
@@ -455,4 +494,31 @@ SLOW_SYSCALL(__NR_capget)
 #endif
 #ifdef __NR_capset
 SLOW_SYSCALL(__NR_capset)
+#endif
+#ifdef __NR_settimeofday
+SLOW_SYSCALL(__NR_settimeofday)
+#endif
+#ifdef __NR_clock_settime
+SLOW_SYSCALL(__NR_clock_settime)
+#endif
+#ifdef __NR_adjtimex
+SLOW_SYSCALL(__NR_adjtimex)
+#endif
+#ifdef __NR_clock_adjtime
+SLOW_SYSCALL(__NR_clock_adjtime)
+#endif
+#ifdef __NR_sethostname
+SLOW_SYSCALL(__NR_sethostname)
+#endif
+#ifdef __NR_setdomainname
+SLOW_SYSCALL(__NR_setdomainname)
+#endif
+#ifdef __NR_acct
+SLOW_SYSCALL(__NR_acct)
+#endif
+#ifdef __NR_reboot
+SLOW_SYSCALL(__NR_reboot)
+#endif
+#ifdef __NR_syslog
+SLOW_SYSCALL(__NR_syslog)
 #endif

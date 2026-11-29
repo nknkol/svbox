@@ -6,6 +6,7 @@
  * the same values), fork copies it and the exec chain passes it on. */
 #include <asm/unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "config.h"
@@ -38,12 +39,15 @@ static int keepcaps;
 
 static void caps_from_ids(void)
 {
-    cap_bnd = DOCKER_CAPS;
+    uint64_t all_caps = (1ull << (CAP_LAST_ + 1)) - 1;
+    cap_bnd = (DOCKER_CAPS | g_payload_config.extra_caps) & all_caps;
     cap_prm = ids[0][REAL] == 0 || ids[0][EFFECTIVE] == 0 ? cap_bnd : 0;
     cap_eff = ids[0][EFFECTIVE] == 0 ? cap_prm : 0;
     cap_inh = cap_amb = 0;
     keepcaps = 0;
 }
+
+static void publish_pid_ids(void);
 
 static uint32_t *set_of(int group)
 {
@@ -55,6 +59,7 @@ static uint32_t *set_of(int group)
         for (int i = 0; i < group_count; i++) groups[i] = g_payload_config.fake_groups[i];
         caps_from_ids();
         __atomic_store_n(&loaded, 1, __ATOMIC_RELEASE);
+        publish_pid_ids();
     }
     return ids[group];
 }
@@ -252,6 +257,41 @@ static int cap_prctl(long a[6], long *result)
     return 0;
 }
 
+static void publish_pid_ids(void)
+{
+    const char *base = g_payload_config.mount_scratch;
+    if (!base[0]) return;
+    char dir[CONFIG_MAX_PATH + 16];
+    char path[CONFIG_MAX_PATH + 32];
+    size_t n = 0;
+    while (base[n] && n < CONFIG_MAX_PATH - 1) { dir[n] = base[n]; n++; }
+    const char *sub = "/.pid_ids";
+    for (size_t i = 0; sub[i]; i++) dir[n++] = sub[i];
+    dir[n] = '\0';
+    raw_syscall(__NR_mkdirat, AT_FDCWD, (long)dir, 0755, 0, 0, 0);
+    for (size_t i = 0; i < n; i++) path[i] = dir[i];
+    path[n++] = '/';
+    long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid <= 0) return;
+    char digits[24];
+    int d = 0;
+    unsigned long v = (unsigned long)pid;
+    do { digits[d++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+    while (d > 0) path[n++] = digits[--d];
+    path[n] = '\0';
+    long fd = raw_syscall(__NR_openat, AT_FDCWD, (long)path,
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (fd >= 0) {
+        uint32_t out[8];
+        for (int i = 0; i < 4; i++) {
+            out[i] = ids[0][i];
+            out[4 + i] = ids[1][i];
+        }
+        raw_syscall(__NR_write, fd, (long)out, sizeof(out), 0, 0, 0);
+        raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+    }
+}
+
 int fake_ids_syscall(long number, long a[6], long *result)
 {
     uint32_t x = (uint32_t)a[0], y = (uint32_t)a[1], z = (uint32_t)a[2];
@@ -266,6 +306,7 @@ int fake_ids_syscall(long number, long a[6], long *result)
         *result = number == __NR_setuid ? set_one(0, x) : number == __NR_setreuid ? set_re(0, x, y) :
                   number == __NR_setresuid ? set_res(0, x, y, z) : set_fs(0, x);
         caps_after_uids(old);
+        if (*result == 0) publish_pid_ids();
         return 1;
     }
     }
@@ -276,10 +317,10 @@ int fake_ids_syscall(long number, long a[6], long *result)
     case __NR_getegid: *result = set_of(1)[EFFECTIVE]; break;
     case __NR_getresuid: *result = get_res(0, a); break;
     case __NR_getresgid: *result = get_res(1, a); break;
-    case __NR_setgid: *result = set_one(1, x); break;
-    case __NR_setregid: *result = set_re(1, x, y); break;
-    case __NR_setresgid: *result = set_res(1, x, y, z); break;
-    case __NR_setfsgid: *result = set_fs(1, x); break;
+    case __NR_setgid: *result = set_one(1, x); if (*result == 0) publish_pid_ids(); break;
+    case __NR_setregid: *result = set_re(1, x, y); if (*result == 0) publish_pid_ids(); break;
+    case __NR_setresgid: *result = set_res(1, x, y, z); if (*result == 0) publish_pid_ids(); break;
+    case __NR_setfsgid: *result = set_fs(1, x); if (*result == 0) publish_pid_ids(); break;
     case __NR_setgroups: {
         size_t size = (size_t)(int)a[0];
         if (!privileged_for(1)) { *result = -EPERM; break; }
@@ -418,5 +459,44 @@ void fake_ids_stat_owner(long sys_no, const long *a)
     /* The caller's own files belong to its fake saved ids, as in PRoot. */
     if (uid_hit) owner[0] = own_files_owner(0);
     if (gid_hit) owner[1] = own_files_owner(1);
+}
+
+void fake_ids_peercred(const long *a)
+{
+    /* Linux AArch64: SOL_SOCKET = 1, SO_PEERCRED = 17, struct ucred { int32 pid; uint32 uid, gid; }. */
+    if (a[1] != 1 || a[2] != 17 || !a[3] || !a[4]) return;
+    if (*(const uint32_t *)a[4] < 12u) return;
+    struct {
+        int32_t pid;
+        uint32_t uid;
+        uint32_t gid;
+    } *cred = (void *)a[3];
+    if (cred->pid > 0 && g_payload_config.mount_scratch[0]) {
+        const char *base = g_payload_config.mount_scratch;
+        char path[CONFIG_MAX_PATH + 32];
+        size_t n = 0;
+        while (base[n] && n < CONFIG_MAX_PATH - 1) { path[n] = base[n]; n++; }
+        const char *sub = "/.pid_ids/";
+        for (size_t i = 0; sub[i]; i++) path[n++] = sub[i];
+        char digits[24];
+        int d = 0;
+        unsigned long v = (unsigned long)cred->pid;
+        do { digits[d++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+        while (d > 0) path[n++] = digits[--d];
+        path[n] = '\0';
+        long fd = raw_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+        if (fd >= 0) {
+            uint32_t peer_ids[8];
+            long r = raw_syscall(__NR_read, fd, (long)peer_ids, sizeof(peer_ids), 0, 0, 0);
+            raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+            if (r == (long)sizeof(peer_ids)) {
+                cred->uid = peer_ids[1];
+                cred->gid = peer_ids[5];
+                return;
+            }
+        }
+    }
+    if (fake_ids_host_owned(cred->uid, 0)) cred->uid = g_payload_config.fake_ids[1];
+    if (fake_ids_host_owned(cred->gid, 1)) cred->gid = g_payload_config.fake_ids[5];
 }
 

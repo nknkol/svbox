@@ -92,6 +92,10 @@ int is_elf_file_at(int dirfd, const char *path);
 /* elf_load.c */
 #define ELF_MAX_PHNUM 256
 extern unsigned long g_payload_lo, g_payload_hi;
+extern struct init_vma g_loader_vmas[CONFIG_MAX_INIT_VMAS];
+extern unsigned g_loader_vma_count;
+extern unsigned g_loader_vma_is_interp;
+extern int g_loader_no_inline_patch;
 void elf_read_headers(int fd, Elf_Ehdr *ehdr, Elf_Phdr *phdr, const char *file);
 unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 			     unsigned long payload_entry, const char *file);
@@ -100,6 +104,8 @@ payload_config_t *payload_config_of(unsigned long entry);
 
 /* hook.c */
 void hook_set_section_scan(int enabled);
+void hook_set_scratch(const char *scratch_dir);
+void hook_release_cache(void);
 long install_hook_file(void *target_base, size_t target_size, void *payload_entry, int prot,
 		       int fd, unsigned long file_off);
 extern uint64_t g_loader_islands[64][2];
@@ -110,6 +116,8 @@ typedef void (*signal_handler_t)(int, siginfo_t *, void *);
 int signal_install(int sig, signal_handler_t handler, unsigned long flags);
 void die_of_signal(int sig);
 void debugger_install(void);
+void sigsys_trap_install(void);
+int sigsys_install_handler(signal_handler_t handler);
 
 /* broker.c (isolation mode) */
 void broker_start(payload_config_t *cfg);
@@ -119,7 +127,8 @@ void guest_filter_install(uint32_t device_mask);
 void guest_filter_dump(uint32_t device_mask);
 
 /* backstop.c */
-void backstop_install(unsigned long payload_entry, int with_filter);
+void backstop_install(unsigned long payload_entry, int with_filter,
+		      int trap_host_sigsys, int fast_io);
 
 int platform_is_harmonyos(void);
 int mprotect_exec(void *addr, size_t len, int prot);

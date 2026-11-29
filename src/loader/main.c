@@ -188,7 +188,14 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
 		dst->protected_ranges[n][0] = g_loader_islands[i][0];
 		dst->protected_ranges[n][1] = g_loader_islands[i][1];
 	}
+	if (cfg->init_env_addr > 1 && cfg->init_env_size > 0 && n < 64) {
+		dst->protected_ranges[n][0] = cfg->init_env_addr;
+		dst->protected_ranges[n++][1] = ROUND_PG(cfg->init_env_addr + cfg->init_env_size);
+	}
 	dst->protected_count = n;
+	dst->init_vma_count = g_loader_vma_count;
+	for (unsigned i = 0; i < g_loader_vma_count && i < CONFIG_MAX_INIT_VMAS; i++)
+		dst->init_vmas[i] = g_loader_vmas[i];
 	for (int i = 0; i < CONFIG_ISOLATE_DEVICES; i++)
 		dst->device_paths[i] = (uint64_t)g_isolate_page.table.path[i];
 	dst->empty_path = (uint64_t)g_isolate_page.table.empty;
@@ -379,16 +386,51 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	}
 	int envc;
 	char **env = environment(&cfg, &opt, host_env, &envc);
+	if (!opt.child && cfg.mode == CONFIG_MODE_CONTAINER) {
+		size_t total = 0;
+		for (int i = 0; i < envc; i++)
+			total += z_strlen(env[i]) + 1;
+		if (total > 0) {
+			char *buf = z_mmap(NULL, ROUND_PG(total), PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (buf != (void *)-1) {
+				size_t off = 0;
+				for (int i = 0; i < envc; i++) {
+					size_t l = z_strlen(env[i]) + 1;
+					z_memcpy(buf + off, env[i], l);
+					off += l;
+				}
+				z_mprotect(buf, ROUND_PG(total), PROT_READ);
+				cfg.init_env_addr = (uint64_t)(uintptr_t)buf;
+				cfg.init_env_size = (uint64_t)total;
+			}
+		} else {
+			/* Sentinel: empty container environment (0 bytes). */
+			cfg.init_env_addr = 1;
+			cfg.init_env_size = 0;
+		}
+	}
 
 	unsigned long payload_entry = payload_load(opt.payload);
+	hook_set_section_scan(cfg.seccomp_backstop);
+	g_loader_no_inline_patch = (cfg.seccomp_backstop && cfg.no_inline_patch_all);
+	hook_set_scratch(cfg.isolate ? NULL : cfg.mount_scratch);
 	/* An isolated child reads the program and interpreter from the FDs the
 	 * broker opened (and closes them); otherwise they are opened here. */
+	g_loader_vma_is_interp = 0;
 	load(&prog, file, isolated_child ? opt.exec_fd : -1, payload_entry);
 	const char *interp_path = interpreter(&prog, file, &cfg, &opt, interp_buf, sizeof(interp_buf));
-	if (interp_path)
+	if (interp_path) {
+		g_loader_vma_is_interp = 1;
+		size_t il = z_strlen(interp_path);
+		if (il >= sizeof(cfg.exec_interp_path))
+			il = sizeof(cfg.exec_interp_path) - 1;
+		z_memcpy(cfg.exec_interp_path, interp_path, il);
+		cfg.exec_interp_path[il] = '\0';
 		load(&interp, interp_path, isolated_child ? opt.exec_interp_fd : -1, payload_entry);
-	else if (opt.exec_interp_fd > 2)
+	} else if (opt.exec_interp_fd > 2)
 		z_close(opt.exec_interp_fd);
+	hook_release_cache();
 	/* fexecve: the program is loaded; this descriptor copy is not the guest's. */
 	if (!isolated_child && opt.exec_fd > 2)
 		z_close(opt.exec_fd);
@@ -400,8 +442,27 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 
 	if (cfg.log_level != LOG_LEVEL_NONE)
 		debugger_install();
-	if (cfg.seccomp_backstop)
-		backstop_install(payload_entry, !opt.child);
+	if (!opt.child) {
+		if (cfg.cpu_mask) {
+			unsigned long mask[2] = { (unsigned long)cfg.cpu_mask, 0ul };
+			z_syscall(__NR_sched_setaffinity, 0, sizeof(mask), mask, 0, 0, 0);
+		}
+		if (cfg.nice_val != 0x7fffffff) {
+			z_syscall(__NR_setpriority, 0 /* PRIO_PROCESS */, 0, cfg.nice_val, 0, 0, 0);
+		}
+		if (cfg.sched_policy >= 0) {
+			int sp[1] = { 0 };
+			z_syscall(__NR_sched_setscheduler, 0, cfg.sched_policy, sp, 0, 0, 0);
+		}
+	}
+	if (cfg.seccomp_backstop) {
+		int has_lazy_layer = 0;
+		for (int i = 0; i < cfg.lower_count; i++)
+			if (cfg.lower_image[i][0]) { has_lazy_layer = 1; break; }
+		int fast_io = (!cfg.isolate && !has_lazy_layer);
+		backstop_install(payload_entry, !opt.child, cfg.trap_sigsys, fast_io);
+	} else if (cfg.trap_sigsys)
+		backstop_install(payload_entry, 0, 1, 0);
 	/* --cwd: the guest directory, through the root and binds (the program
 	 * and its interpreter are loaded: they were named from the root). */
 	if (opt.cwd && !opt.child) {
