@@ -36,6 +36,8 @@ struct vma_info {
     char      path[256];
 };
 void vma_track_add(uintptr_t start, size_t len, uint64_t file_off, int fd);
+void vma_track_add_host(uintptr_t start, size_t len, uint64_t file_off,
+                        uint64_t dev, uint64_t ino, const char *host_path);
 void vma_track_add_guest(uintptr_t start, size_t len, uint64_t file_off,
                          uint64_t dev, uint64_t ino, const char *guest_path);
 void vma_track_remove(uintptr_t start, size_t len);

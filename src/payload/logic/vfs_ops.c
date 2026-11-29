@@ -1004,6 +1004,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         struct stat probe;
         fresh = (a[2] & O_EXCL) || (a[2] & O_TMPFILE) == O_TMPFILE || host_stat(b->host, true, &probe) == -ENOENT;
     }
+    bool is_vfd = false;
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
         b->guest[0] == '/' && (b->guest[1] == 'p' || b->guest[1] == 's')) {
         ret = pb_proc_cmdline(b, (int)a[2]);
@@ -1027,8 +1028,10 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = pb_proc_meminfo(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
             ret = pb_proc_fallback(b, (int)a[2]);
-        if (ret >= 0)
+        if (ret >= 0) {
             pb_vfd_record((int)ret, b->guest);
+            is_vfd = true;
+        }
     } else ret = -ENOENT;
 
     if (ret == -ENOENT && number == __NR_newfstatat && follow && b->final_match) {
@@ -1081,6 +1084,8 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = pb_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
     }
  opened:
+    if (number == __NR_openat && ret >= 0 && !is_vfd)
+        proot_vfd_close((int)ret);
     if (ret >= 0 && b->union_on && b->mutation)
         vfs_upper_note_mutation();
     if (ret >= 0 && observed_open)

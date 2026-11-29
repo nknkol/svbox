@@ -1602,9 +1602,11 @@ int vdev_fd_call(long number, long a[6], long *out)
         uint64_t len = (uint64_t)a[1];
         if (slot->memfd_size && len > slot->memfd_size)
             len = slot->memfd_size;
-        /* Map the daemon-backed memfd MAP_SHARED so daemon writes are visible immediately. */
+        /* Map the daemon-backed memfd MAP_SHARED so daemon writes are visible immediately,
+         * while preserving caller's MAP_FIXED / MAP_FIXED_NOREPLACE placement flags. */
+        long mflags = MAP_SHARED_ | (a[3] & (0x10L /* MAP_FIXED */ | 0x100000L /* MAP_FIXED_NOREPLACE */));
         long addr = raw_syscall(__NR_mmap, a[0], (long)len, a[2] & (PROT_READ_ | PROT_WRITE_),
-                                MAP_SHARED_, slot->memfd, a[5]);
+                                mflags, slot->memfd, a[5]);
         if (addr < 0) {
             *out = addr;
             return 1;

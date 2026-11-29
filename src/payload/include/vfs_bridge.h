@@ -63,6 +63,7 @@ long proot_syscall(long number, long args[6]);
 int proot_loop_ioctl(long fd, unsigned long cmd, long arg, long *result);
 /* Virtualized procfs/sysfs memfd tracking for /proc/self/fd readlink & fstat. */
 void proot_vfd_close(int fd);
+void proot_vfd_close_range(unsigned first, unsigned last);
 void proot_vfd_dup(int oldfd, int newfd);
 void proot_vfd_fix_fstat(int fd, void *stat_buf);
 int proot_vfd_is_procfs(int fd);

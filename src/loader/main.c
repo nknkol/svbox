@@ -6,6 +6,7 @@
 #include <asm/unistd.h>
 #include "loader.h"
 #include "elf_abi.h"
+#include "binfmt_match.h"
 
 static void z_fini(void)
 {
@@ -134,7 +135,7 @@ static const char *interpreter(const struct image *prog, const char *file,
 			z_errx(1, "interpreter not opened by the payload");
 		/* A target swapped after the payload's check must not fall back to
 		 * lexical mapping and bypass the read policy. */
-		if (opt->child && cfg->guard == GUARD_READS)
+		if (opt->child && cfg->guard == GUARD_READS && !opt->exec_host_interp)
 			z_errx(1, "interpreter not authorized by payload");
 		char name[CONFIG_MAX_PATH + 1];
 		int fd = z_openat(AT_FDCWD, file, O_RDONLY);
@@ -143,6 +144,11 @@ static const char *interpreter(const struct image *prog, const char *file,
 		    name[p->p_filesz - 1] != '\0')
 			z_errx(1, "bogus interp segment %s", file);
 		z_close(fd);
+		if (opt->exec_host_interp) {
+			copy_cstr(out, cap, name);
+			z_printf("[loader] host interp \"%s\"\n", out);
+			return out;
+		}
 		const char *host = resolve_interp_path(cfg, name, out, cap);
 		z_printf("[loader] interp \"%s\" -> \"%s\"\n", name, host);
 		return host;
@@ -201,28 +207,40 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
 	dst->empty_path = (uint64_t)g_isolate_page.table.empty;
 }
 
-/* argv, envp and auxv are rewritten in place: the program's arguments
- * (argv[target..]) move down over the loader's own, so everything fits. */
-static void rebuild_stack(unsigned long *sp, char **argv, int argc, int target,
-			  char **env, int envc, const Elf_auxv_t *auxv)
+/* argv, envp and auxv are rewritten in place when they fit above auxv;
+ * if extra arguments (e.g. --binfmt rewrite) or -e entries expand the
+ * vector, place the rebuilt vector safely below the current stack frame. */
+static unsigned long *rebuild_stack(unsigned long *sp, char **argv, int argc, int target,
+				    char **env, int envc, const Elf_auxv_t *auxv)
 {
 	int new_argc = target < argc ? argc - target : 0;
+	int auxc = 1;
+	while (auxv[auxc - 1].a_type != AT_NULL)
+		auxc++;
 	char **dst = (char **)(sp + 1);
+	char **dst_env = dst + new_argc + 1;
+	Elf_auxv_t *dst_aux = (Elf_auxv_t *)(dst_env + envc + 1);
+	unsigned long *out_sp = sp;
+	if ((const void *)dst_aux > (const void *)auxv) {
+		volatile unsigned long frame_anchor = 0;
+		size_t need = (size_t)(1 + new_argc + 1 + envc + 1) * sizeof(unsigned long) +
+			      (size_t)auxc * sizeof(Elf_auxv_t);
+		uintptr_t base = ((uintptr_t)&frame_anchor - 1024ul - need) & ~(uintptr_t)15ul;
+		out_sp = (unsigned long *)base;
+		dst = (char **)(out_sp + 1);
+		dst_env = dst + new_argc + 1;
+		dst_aux = (Elf_auxv_t *)(dst_env + envc + 1);
+	}
 	for (int i = 0; i < new_argc; i++)
 		dst[i] = argv[target + i];
 	dst[new_argc] = NULL;
-	char **dst_env = dst + new_argc + 1;
-	Elf_auxv_t *dst_aux = (Elf_auxv_t *)(dst_env + envc + 1);
-	if ((const void *)dst_aux > (const void *)auxv)
-		z_errx(1, "environment does not fit the initial stack");
 	for (int i = 0; i < envc; i++)
 		dst_env[i] = env[i];
 	dst_env[envc] = NULL;
-	int i = 0;
-	do
+	for (int i = 0; i < auxc; i++)
 		dst_aux[i] = auxv[i];
-	while (auxv[i++].a_type != AT_NULL);
-	*sp = (unsigned long)new_argc;
+	*out_sp = (unsigned long)new_argc;
+	return out_sp;
 }
 
 /* An FD at exactly the number every process of the view inherits. */
@@ -285,6 +303,7 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	static struct image prog, interp;
 	static char interp_buf[CONFIG_MAX_PATH];
 	static char lower_file[CONFIG_MAX_PATH], lower_host[CONFIG_MAX_PATH];
+	static char bf_guest_path[CONFIG_MAX_PATH], bf_interp_host[CONFIG_MAX_PATH];
 	struct loader_options opt;
 	(void)fini;
 
@@ -331,6 +350,8 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		z_errx(1, "no program to run");
 	const char *file = opt.exec_target ? opt.exec_target : argv[opt.target];
 	const char *named = file;
+	char **bf_argv = NULL;
+	int bf_argc = 0;
 	if (!opt.child) {
 		/* The initial program is named relative to the root. */
 		if (cfg.root[0] && file[0] == '/')
@@ -346,6 +367,67 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		}
 		if (!cfg.glue_dir[0])
 			choose_glue_dir(&cfg, host_env);
+		/* --binfmt: dispatch foreign-architecture initial binaries through the
+		 * configured interpreter while keeping guest exec_exe / comm semantics. */
+		if (cfg.binfmt_count > 0) {
+			int bfd = z_openat(AT_FDCWD, file, O_RDONLY);
+			if (bfd >= 0) {
+				uint8_t hdr[256];
+				ssize_t hn = z_read(bfd, hdr, 255);
+				z_close(bfd);
+				if (hn > 0 && !binfmt_is_native_aarch64_elf(hdr, (int)hn)) {
+					const struct binfmt_entry *bf = binfmt_find_match(&cfg, hdr, (int)hn);
+					if (bf) {
+						if (opt.isolate && !(bf->flags & BINFMT_FLAG_GUEST))
+							z_errx(1, "binfmt host interpreter not allowed with --isolate; use :G");
+						const char *f = named;
+						while (f[0] == '.' && f[1] == '/')
+							for (f += 2; *f == '/'; f++)
+								;
+						if (f[0] == '/') {
+							copy_cstr(bf_guest_path, sizeof(bf_guest_path), f);
+						} else if (cfg.root[0]) {
+							bf_guest_path[0] = '/';
+							copy_cstr(bf_guest_path + 1, sizeof(bf_guest_path) - 1, f);
+						} else if (z_getcwd(bf_guest_path, sizeof(bf_guest_path))) {
+							join_paths(bf_guest_path, sizeof(bf_guest_path),
+								   bf_guest_path, z_strlen(bf_guest_path), f);
+						} else {
+							copy_cstr(bf_guest_path, sizeof(bf_guest_path), named);
+						}
+						if (bf->flags & BINFMT_FLAG_GUEST) {
+							file = resolve_interp_path(&cfg, bf->interp,
+										   bf_interp_host,
+										   sizeof(bf_interp_host));
+						} else {
+							file = bf->interp;
+							opt.exec_host_interp = 1;
+						}
+						int rem = argc - opt.target;
+						size_t bytes = (size_t)(rem + 5) * sizeof(char *);
+						bf_argv = z_mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+								 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+						if (bf_argv == (void *)-1)
+							z_errx(1, "out of memory");
+						char *orig0 = argv[opt.target];
+						bf_argv[bf_argc++] = (char *)bf->interp;
+						if (bf->flags & BINFMT_FLAG_ARGV0) {
+							bf_argv[bf_argc++] = "-0";
+							bf_argv[bf_argc++] = orig0;
+							bf_argv[bf_argc++] = bf_guest_path;
+						} else if (bf->flags & BINFMT_FLAG_PRESERVE) {
+							bf_argv[bf_argc++] = bf_guest_path;
+							bf_argv[bf_argc++] = orig0;
+						} else {
+							bf_argv[bf_argc++] = bf_guest_path;
+						}
+						for (int i = opt.target + 1; i < argc; i++)
+							bf_argv[bf_argc++] = argv[i];
+						bf_argv[bf_argc] = NULL;
+					}
+				}
+			}
+		}
 	} else if (!isolated_child && !is_elf_file_at(AT_FDCWD, file)) {
 		z_errx(1, "target is not ELF: %s", file);
 	}
@@ -436,9 +518,10 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		z_close(opt.exec_fd);
 
 	set_auxv(auxv, &prog, interp_path ? &interp : NULL,
-		 opt.exec_path ? opt.exec_path : opt.target < argc ? argv[opt.target] : file);
+		 opt.exec_path ? opt.exec_path :
+		 bf_argv ? bf_guest_path :
+		 opt.target < argc ? argv[opt.target] : file);
 	configure_payload(payload_entry, &cfg, auxv);
-	rebuild_stack(sp, argv, argc, opt.target, env, envc, auxv);
 
 	if (cfg.log_level != LOG_LEVEL_NONE)
 		debugger_install();
@@ -482,6 +565,8 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 			name = c + 1;
 	if (*name)
 		z_prctl(15 /* PR_SET_NAME */, (unsigned long)name, 0);
+	sp = rebuild_stack(sp, bf_argv ? bf_argv : argv, bf_argv ? bf_argc : argc,
+			   bf_argv ? 0 : opt.target, env, envc, auxv);
 	z_trampo((void (*)(void))(interp_path ? interp.entry : prog.entry), sp, z_fini);
 	z_exit(0);
 }

@@ -272,6 +272,10 @@ long pb_proc_readlink(Bridge *b, long a[6])
                             return count;
                         }
                         if (pb_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
+                            if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
+                                proot_vfd_close(fdn);
+                                return -ENOENT;
+                            }
                             count = (long)strlen(b->cwd);
                             if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
                             memcpy((void *)a[2], b->cwd, (size_t)count);
@@ -1742,6 +1746,22 @@ void proot_vfd_close(int fd)
             g_vfds[i].fd = -1;
             __atomic_fetch_sub(&g_vfd_active, 1u, __ATOMIC_RELEASE);
             break;
+        }
+    }
+    vfd_unlock();
+}
+
+void proot_vfd_close_range(unsigned first, unsigned last)
+{
+    if (first > last || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd >= 0 &&
+            (unsigned)g_vfds[i].fd >= first && (unsigned)g_vfds[i].fd <= last) {
+            g_vfds[i].path[0] = '\0';
+            g_vfds[i].fd = -1;
+            __atomic_fetch_sub(&g_vfd_active, 1u, __ATOMIC_RELEASE);
         }
     }
     vfd_unlock();

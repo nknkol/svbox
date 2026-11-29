@@ -14,6 +14,7 @@
 #include "host_syscall.h"
 #include "platform.h"
 #include "fd_runtime.h"
+#include "vfs_bridge.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
@@ -488,8 +489,11 @@ static void close_unreserved(unsigned long fd, unsigned flags)
     long a[6] = {(long)fd, 2 /* F_SETFD */, 1 /* FD_CLOEXEC */, 0, 0, 0};
     if (g_payload_config.guard != GUARD_NONE)
         fd_runtime_dispatch(nr, a); /* The FD runtime keeps its records. */
-    else
+    else {
+        if (nr == __NR_close)
+            proot_vfd_close((int)fd);
         raw_syscall(nr, a[0], a[1], a[2], 0, 0, 0);
+    }
 }
 
 /* The kernel call on the stretches between the reserved FDs. */
@@ -517,13 +521,20 @@ static long close_range_between(unsigned first, unsigned last, unsigned flags)
             continue;
         if ((unsigned long)held[i] > from) {
             unsigned long to = (unsigned long)held[i] - 1 < last ? (unsigned long)held[i] - 1 : last;
+            if (!(flags & CLOSE_RANGE_CLOEXEC_))
+                proot_vfd_close_range((unsigned)from, (unsigned)to);
             long rc = raw_syscall(__NR_close_range, (long)from, (long)to, flags, 0, 0, 0);
             if (rc < 0)
                 return rc;
         }
         from = (unsigned long)held[i] + 1;
     }
-    return from <= last ? raw_syscall(__NR_close_range, (long)from, (long)last, flags, 0, 0, 0) : 0;
+    if (from <= last) {
+        if (!(flags & CLOSE_RANGE_CLOEXEC_))
+            proot_vfd_close_range((unsigned)from, last);
+        return raw_syscall(__NR_close_range, (long)from, (long)last, flags, 0, 0, 0);
+    }
+    return 0;
 }
 
 /* Without the kernel call (HarmonyOS refuses it): the open FDs from a

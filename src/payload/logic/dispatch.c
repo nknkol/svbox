@@ -152,6 +152,22 @@ static int parse_maps_hex(const char **pp, const char *end, uintptr_t *out)
     return 1;
 }
 
+static int parse_maps_dec(const char **pp, const char *end, uint64_t *out)
+{
+    const char *p = *pp;
+    uint64_t v = 0;
+    int digits = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (uint64_t)(*p - '0');
+        digits++;
+        p++;
+    }
+    if (!digits) return 0;
+    *pp = p;
+    *out = v;
+    return 1;
+}
+
 static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
 {
     if (!len)
@@ -170,7 +186,14 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     if (mfd < 0)
         return -EACCES;
 
-    struct { uintptr_t lo, hi; int readable; } subs[16];
+    struct {
+        uintptr_t lo, hi;
+        int readable;
+        int has_meta;
+        int is_guest_path;
+        uint64_t file_off, dev, ino;
+        char path[256];
+    } subs[16];
     int nsubs = 0;
     uintptr_t covered = lo;
     int ok = 1;
@@ -212,6 +235,51 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                         subs[nsubs].lo = ov_lo;
                         subs[nsubs].hi = ov_hi;
                         subs[nsubs].readable = (perms[0] == 'r');
+                        subs[nsubs].has_meta = 0;
+                        subs[nsubs].is_guest_path = 0;
+                        subs[nsubs].file_off = 0;
+                        subs[nsubs].dev = 0;
+                        subs[nsubs].ino = 0;
+                        subs[nsubs].path[0] = '\0';
+                        /* Preserve original file backing metadata across anonymous copy. */
+                        const char *q = perms + 4;
+                        uintptr_t foff = 0, dmaj = 0, dmin = 0;
+                        uint64_t ino = 0;
+                        if (q < lend && *q == ' ' && (++q, parse_maps_hex(&q, lend, &foff)) &&
+                            q < lend && *q == ' ' && (++q, parse_maps_hex(&q, lend, &dmaj)) &&
+                            q < lend && *q == ':' && (++q, parse_maps_hex(&q, lend, &dmin)) &&
+                            q < lend && *q == ' ' && (++q, parse_maps_dec(&q, lend, &ino))) {
+                            while (q < lend && (*q == ' ' || *q == '\t')) q++;
+                            const char *pe = lend;
+                            while (pe > q && (pe[-1] == '\n' || pe[-1] == '\r')) pe--;
+                            size_t pl = (size_t)(pe - q);
+                            if (pl > 0 && q[0] == '/' && pl < sizeof(subs[nsubs].path) &&
+                                !(pl >= 7 && q[1] == 'm' && q[2] == 'e' && q[3] == 'm' &&
+                                  q[4] == 'f' && q[5] == 'd' && q[6] == ':')) {
+                                subs[nsubs].has_meta = 1;
+                                subs[nsubs].is_guest_path = 0;
+                                subs[nsubs].file_off = (uint64_t)foff + (uint64_t)(ov_lo - vlo);
+                                subs[nsubs].dev =
+                                    (((uint64_t)(dmaj & 0xfffu)) << 8) |
+                                    (((uint64_t)(dmaj & ~0xfffu)) << 32) |
+                                    ((uint64_t)(dmin & 0xffu)) |
+                                    (((uint64_t)(dmin & ~0xffu)) << 12);
+                                subs[nsubs].ino = ino;
+                                memcpy(subs[nsubs].path, q, pl);
+                                subs[nsubs].path[pl] = '\0';
+                            } else if (pl == 0) {
+                                struct vma_info existing;
+                                if (vma_track_lookup(ov_lo, ov_hi, &existing) && existing.path[0]) {
+                                    subs[nsubs].has_meta = 1;
+                                    subs[nsubs].is_guest_path = existing.is_guest_path;
+                                    subs[nsubs].file_off =
+                                        existing.file_off + (uint64_t)(ov_lo - existing.start);
+                                    subs[nsubs].dev = existing.dev;
+                                    subs[nsubs].ino = existing.ino;
+                                    memcpy(subs[nsubs].path, existing.path, sizeof(subs[nsubs].path));
+                                }
+                            }
+                        }
                         nsubs++;
                         covered = ov_hi;
                     }
@@ -252,8 +320,19 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     memcpy((void *)lo, (const void *)tmp, plen);
     raw_syscall(__NR_munmap, tmp, (long)plen, 0, 0, 0, 0);
     long rc = platform_mprotect_exec(lo, plen, prot);
-    if (rc == 0)
+    if (rc == 0) {
         vma_track_remove(lo, plen);
+        for (int i = 0; i < nsubs; i++) {
+            if (!subs[i].has_meta)
+                continue;
+            if (subs[i].is_guest_path)
+                vma_track_add_guest(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                                    subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
+            else
+                vma_track_add_host(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                                   subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
+        }
+    }
     return rc;
 }
 
@@ -693,9 +772,15 @@ long dispatch_syscall(long number, long a[6])
         return passthrough(number, a);
     /* The HarmonyOS sandbox kills these with SIGSYS: report them as not
      * implemented instead. Other kernels serve them natively. */
+    case __NR_close_range:
+        if (platform_is_harmonyos())
+            return -ENOSYS;
+        if (!(a[2] & 4 /* CLOSE_RANGE_CLOEXEC */))
+            proot_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
+        return passthrough(number, a);
     case __NR_mount: case __NR_umount2: case __NR_pivot_root: case __NR_chroot:
     case __NR_setns: case __NR_kcmp: case __NR_fchmodat2:
-    case __NR_close_range: case __NR_openat2: case __NR_open_by_handle_at:
+    case __NR_openat2: case __NR_open_by_handle_at:
     case __NR_io_uring_enter: case __NR_io_uring_register:
 #ifdef __NR_bpf
     case __NR_bpf:

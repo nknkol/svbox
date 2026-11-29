@@ -8,6 +8,7 @@
 #include <elf.h>
 #include <string.h>
 #include "config.h"
+#include "binfmt_match.h"
 #include "fake_ids.h"
 #include "container_state.h"
 #include "reentry_guard.h"
@@ -23,7 +24,7 @@
 /* Script levels the kernel follows (exec_binprm allows five rewrites
  * before ELOOP): the script plus four script interpreters. */
 #define SCRIPT_DEPTH 5
-#define CHAIN_EXTRA (16 + SCRIPT_DEPTH * 2)
+#define CHAIN_EXTRA (20 + SCRIPT_DEPTH * 2)
 #define CHAIN_ARGS (EXEC_ARGS + CHAIN_EXTRA)
 #define S_IFMT 0170000
 #define S_IFREG 0100000
@@ -44,6 +45,7 @@ typedef struct {
      * (file access guard, isolation mode). */
     char elf_interp[CONFIG_MAX_PATH];
     char elf_interp_guest[CONFIG_MAX_PATH], elf_interp_host[CONFIG_MAX_PATH];
+    char binfmt_interp_guest[CONFIG_MAX_PATH], binfmt_interp_host[CONFIG_MAX_PATH];
     Elf64_Phdr phdrs[64];
     svbox_handoff_t handoff;
 } ExecScratch;
@@ -307,7 +309,11 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
      * interpreter and optional argument are names[i] and options[i]. */
     char *names[SCRIPT_DEPTH], *options[SCRIPT_DEPTH];
     int depth = 0;
+    const struct binfmt_entry *bf = NULL;
     while (!elf_magic(s->header[depth], n)) {
+        bf = binfmt_find_match(cfg, (const uint8_t *)s->header[depth], n);
+        if (bf)
+            break;
         char *header = s->header[depth];
         if (n < 3 || header[0] != '#' || header[1] != '!') {
             ret = -ENOEXEC;
@@ -358,8 +364,47 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         target = s->interpreter_host;
     }
     int script = depth > 0;
+    int exec_host_interp = 0;
+    if (bf) {
+        if (target_fd >= 0) {
+            raw_syscall(__NR_close, target_fd, 0, 0, 0, 0, 0);
+            target_fd = -1;
+        }
+        if (bf->flags & BINFMT_FLAG_GUEST) {
+            if (cfg->isolate) {
+                ret = target_fd = proot_open_exec_path(AT_FDCWD, bf->interp, true,
+                                                       s->binfmt_interp_guest,
+                                                       s->binfmt_interp_host,
+                                                       sizeof(s->binfmt_interp_host),
+                                                       context);
+                if (ret >= 0) ret = 0;
+            } else {
+                ret = proot_resolve_exec_path(AT_FDCWD, bf->interp, true,
+                                              s->binfmt_interp_guest,
+                                              s->binfmt_interp_host,
+                                              sizeof(s->binfmt_interp_host),
+                                              context);
+            }
+            if (ret < 0) { target_fd = -1; goto done; }
+            target = s->binfmt_interp_host;
+        } else {
+            if (cfg->isolate) {
+                ret = -EPERM;
+                goto done;
+            }
+            if ((ret = copy_bounded(s->binfmt_interp_host, sizeof(s->binfmt_interp_host),
+                                    bf->interp)) < 0)
+                goto done;
+            target = s->binfmt_interp_host;
+            exec_host_interp = 1;
+        }
+        char bf_hdr[256];
+        int bfn = read_executable(target, 0, bf_hdr, &target_fd);
+        if (bfn < 0) { ret = bfn; goto done; }
+        if (!elf_magic(bf_hdr, bfn)) { ret = -ELIBBAD; goto done; }
+    }
     int dynamic = 0;
-    int resolve_interp = cfg->isolate | (cfg->guard == GUARD_READS);
+    int resolve_interp = (cfg->isolate | (cfg->guard == GUARD_READS)) && !exec_host_interp;
     if (resolve_interp) {
         /* The dynamic linker is loaded content too: resolve it with guest
          * symlinks and the read policy instead of lexical host mapping (an
@@ -416,8 +461,9 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     }
 
     s->handoff.exec_fd = cfg->isolate ? (int32_t)target_fd :
-                         (exec_fd >= 0 ? (int32_t)fd_copy : -1);
+                         (!bf && exec_fd >= 0 ? (int32_t)fd_copy : -1);
     s->handoff.exec_interp_fd = (cfg->isolate && interp_fd >= 0) ? (int32_t)interp_fd : -1;
+    s->handoff.exec_host_interp = exec_host_interp ? 1 : 0;
 
     uint32_t ids[8];
     fake_ids_current(ids);
@@ -489,7 +535,33 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         s->argv[pos++] = s->handoff.exec_exe;
     }
     s->argv[pos++] = "--";
-    if (script) {
+    if (bf) {
+        char *bf_prog = script ? s->interpreter_guest : s->guest;
+        char *orig_argv0 = script ? names[depth - 1] : (argc ? argv[0] : bf_prog);
+        s->argv[pos++] = (char *)bf->interp;
+        if (bf->flags & BINFMT_FLAG_ARGV0) {
+            s->argv[pos++] = "-0";
+            s->argv[pos++] = orig_argv0;
+            s->argv[pos++] = bf_prog;
+        } else if (bf->flags & BINFMT_FLAG_PRESERVE) {
+            s->argv[pos++] = bf_prog;
+            s->argv[pos++] = orig_argv0;
+        } else {
+            s->argv[pos++] = bf_prog;
+        }
+        if (script) {
+            if (options[depth - 1])
+                s->argv[pos++] = options[depth - 1];
+            for (int level = depth - 2; level >= 0; level--) {
+                s->argv[pos++] = names[level];
+                if (options[level]) s->argv[pos++] = options[level];
+            }
+            s->argv[pos++] = exec_fd >= 0 ? fd_guest : s->guest;
+            for (size_t i = 1; i < argc; i++) s->argv[pos++] = argv[i];
+        } else {
+            for (size_t i = 1; i < argc; i++) s->argv[pos++] = argv[i];
+        }
+    } else if (script) {
         /* Innermost interpreter first; each level's file is the name the
          * previous level's line gave, the outermost one the script itself. */
         for (int level = depth - 1; level >= 0; level--) {

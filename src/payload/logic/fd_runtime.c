@@ -831,6 +831,7 @@ static long close_descriptor(struct fd_runtime *s,struct fd_table *t,int fd)
     /* No free tracking slot: concurrent closes of this number stay announced. */
     else if(generation) { announce_close(s,fd,0);s->untracked++; }
     unlock(s);
+    proot_vfd_close(fd);
     long result=raw_syscall(__NR_close,fd,0,0,0,0,0);
     if(!generation)return result;
     lock(s);

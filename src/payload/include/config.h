@@ -23,6 +23,29 @@
 #define CONFIG_AUXV_PAIRS   64
 #define CONFIG_MAX_BINDS    64
 #define CONFIG_MAX_VDEVS    32
+#define CONFIG_MAX_BINFMTS  8
+#define BINFMT_MAX_MAGIC    32
+
+#define BINFMT_KIND_ELF     0
+#define BINFMT_KIND_MAGIC   1
+
+#define BINFMT_FLAG_HOST     1u /* H (default): host filesystem interpreter */
+#define BINFMT_FLAG_GUEST    2u /* G: guest VFS interpreter */
+#define BINFMT_FLAG_PRESERVE 4u /* P: [interp, path, orig_argv0, argv1...] */
+#define BINFMT_FLAG_ARGV0    8u /* 0: [interp, "-0", orig_argv0, path, argv1...] */
+
+struct binfmt_entry {
+    uint8_t  kind;
+    uint8_t  elf_class;
+    uint8_t  elf_data;
+    uint8_t  magic_len;
+    uint16_t elf_machine;
+    uint16_t magic_off;
+    uint32_t flags;
+    uint8_t  magic[BINFMT_MAX_MAGIC];
+    uint8_t  mask[BINFMT_MAX_MAGIC];
+    char     interp[CONFIG_MAX_PATH];
+};
 
 struct vdev_entry {
     char guest[CONFIG_MAX_PATH];
@@ -191,6 +214,11 @@ typedef struct payload_config {
     /* --vdev GUEST:SOCK[:chr|binder]: generic userspace character-device proxies. */
     int32_t vdev_count;
     struct vdev_entry vdevs[CONFIG_MAX_VDEVS];
+    /* --binfmt MATCH:INTERP[:FLAGS]: generic userspace binfmt_misc cross-arch dispatch. */
+    int32_t binfmt_count;
+    struct binfmt_entry binfmts[CONFIG_MAX_BINFMTS];
+    /* --fault-log PATH: optional host file for synchronous fault diagnostics (empty = off). */
+    char fault_log[CONFIG_MAX_PATH];
     /* --cap-add ALL|<hex>: additional Linux capability bits added to default bounding set. */
     uint64_t extra_caps;
     /* Generic container resource governance & signal guard:
@@ -252,6 +280,7 @@ typedef struct svbox_handoff {
     char exec_name[CONFIG_MAX_PATH];
     int32_t exec_fd;
     int32_t exec_interp_fd;
+    int32_t exec_host_interp;
 } svbox_handoff_t;
 
 #endif /* PAYLOAD_CONFIG_H */

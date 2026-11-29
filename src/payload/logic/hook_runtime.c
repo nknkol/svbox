@@ -256,6 +256,41 @@ void vma_track_add(uintptr_t start, size_t len, uint64_t file_off, int fd)
     vma_unlock();
 }
 
+void vma_track_add_host(uintptr_t start, size_t len, uint64_t file_off,
+                        uint64_t dev, uint64_t ino, const char *host_path)
+{
+    if (!len || !host_path || !host_path[0])
+        return;
+    uintptr_t u_lo = start & ~(ISLAND_PAGE - 1);
+    uintptr_t u_hi = (start + len + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
+    if (u_hi <= u_lo)
+        return;
+    size_t plen = 0;
+    while (host_path[plen] && plen + 1 < sizeof(g_vmas[0].host_path))
+        plen++;
+
+    vma_lock();
+    vma_remove_locked(u_lo, u_hi);
+    unsigned slot = VMA_TRACK_MAX;
+    for (unsigned i = 0; i < g_vma_hi; i++) {
+        if (!g_vmas[i].end) { slot = i; break; }
+    }
+    if (slot == VMA_TRACK_MAX && g_vma_hi < VMA_TRACK_MAX)
+        slot = g_vma_hi++;
+    if (slot < VMA_TRACK_MAX) {
+        g_vmas[slot].start = u_lo;
+        g_vmas[slot].end = u_hi;
+        g_vmas[slot].file_off = file_off;
+        g_vmas[slot].dev = dev;
+        g_vmas[slot].ino = ino;
+        g_vmas[slot].is_guest_path = 0;
+        g_vmas[slot].is_exec_copy = 1;
+        __builtin_memcpy(g_vmas[slot].host_path, host_path, plen);
+        g_vmas[slot].host_path[plen] = '\0';
+    }
+    vma_unlock();
+}
+
 void vma_track_add_guest(uintptr_t start, size_t len, uint64_t file_off,
                          uint64_t dev, uint64_t ino, const char *guest_path)
 {
