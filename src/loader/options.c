@@ -427,6 +427,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->net_peers, sizeof(hc->net_peers)) ||
 	    !has_nul(hc->net_sock, sizeof(hc->net_sock)) ||
 	    !has_nul(hc->fault_log, sizeof(hc->fault_log)) ||
+	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
 	    !has_nul(g_handoff.exec_target, sizeof(g_handoff.exec_target)) ||
 	    !has_nul(g_handoff.exec_path, sizeof(g_handoff.exec_path)) ||
 	    !has_nul(g_handoff.exec_exe, sizeof(g_handoff.exec_exe)) ||
@@ -775,6 +776,11 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			opt->owner_db = value(argc, argv, &i);
 		} else if (is(arg, "--proctab")) {
 			opt->proctab = value(argc, argv, &i);
+		} else if (is(arg, "--abstract-ns")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || z_strlen(v) >= sizeof(cfg->abstract_ns))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->abstract_ns, sizeof(cfg->abstract_ns), v);
 		} else if (is(arg, "--vdev")) {
 			const char *spec = value(argc, argv, &i);
 			const char *c1 = z_strchr(spec, ':');

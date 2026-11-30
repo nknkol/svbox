@@ -687,8 +687,34 @@ static long socket_address(Bridge *b, long number, long a[6])
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
     memset(&b->address, 0, sizeof(b->address));
     memcpy(&b->address, name, length);
-    if (b->address.sun_family != AF_UNIX || !b->address.sun_path[0])
+    if (b->address.sun_family != AF_UNIX)
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (!b->address.sun_path[0]) {
+        /* Abstract AF_UNIX socket: namespace with "\0<abstract_ns>:" when configured. */
+        const char *ns = g_payload_config.abstract_ns;
+        if (!ns[0] || length <= prefix + 1)
+            return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+        size_t ns_len = strlen(ns);
+        size_t orig_len = length - prefix - 1;
+        size_t max_orig = sizeof(b->address.sun_path) - 1 - ns_len - 1;
+        if (orig_len > max_orig) orig_len = max_orig;
+        char orig_name[sizeof(b->address.sun_path)];
+        memcpy(orig_name, b->address.sun_path + 1, orig_len);
+        memset(b->address.sun_path, 0, sizeof(b->address.sun_path));
+        b->address.sun_path[0] = '\0';
+        memcpy(b->address.sun_path + 1, ns, ns_len);
+        b->address.sun_path[1 + ns_len] = ':';
+        memcpy(b->address.sun_path + 2 + ns_len, orig_name, orig_len);
+        long ns_addr_len = (long)(prefix + 2 + ns_len + orig_len);
+        if (message) {
+            b->message.name = &b->address;
+            b->message.name_length = (int)ns_addr_len;
+            return raw_syscall(number, a[0], (long)&b->message, a[2], 0, 0, 0);
+        }
+        if (sending)
+            return raw_syscall(number, a[0], a[1], a[2], a[3], (long)&b->address, ns_addr_len);
+        return raw_syscall(number, a[0], (long)&b->address, ns_addr_len, 0, 0, 0);
+    }
     char path[sizeof(b->address.sun_path) + 1];
     size_t size = strnlen(b->address.sun_path, length - prefix);
     memcpy(path, b->address.sun_path, size);

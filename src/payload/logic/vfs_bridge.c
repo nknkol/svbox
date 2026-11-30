@@ -217,7 +217,20 @@ void proot_socket_name(long number, long fd, void *address, unsigned *length,
             return;
         }
     } else memcpy(&b->address, address, *length);
-    if (b->address.sun_family == AF_UNIX && b->address.sun_path[0]) {
+    if (b->address.sun_family == AF_UNIX && !b->address.sun_path[0] &&
+        g_payload_config.abstract_ns[0]) {
+        const char *ns = g_payload_config.abstract_ns;
+        size_t ns_len = strlen(ns);
+        size_t body_len = *length - prefix - 1;
+        if (body_len > ns_len + 1 && !strncmp(b->address.sun_path + 1, ns, ns_len) &&
+            b->address.sun_path[1 + ns_len] == ':') {
+            size_t stripped_len = body_len - (ns_len + 1);
+            memmove(b->address.sun_path + 1, b->address.sun_path + 2 + ns_len, stripped_len);
+            unsigned full = (unsigned)(prefix + 1 + stripped_len);
+            memcpy(address, &b->address, full < capacity ? full : capacity);
+            *length = full;
+        }
+    } else if (b->address.sun_family == AF_UNIX && b->address.sun_path[0]) {
         size_t size = strnlen(b->address.sun_path, *length - prefix);
         memcpy(b->proc_host, b->address.sun_path, size);
         b->proc_host[size] = 0;

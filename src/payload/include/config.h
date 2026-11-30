@@ -290,6 +290,9 @@ typedef struct payload_config {
     uint64_t guest_argv0_addr;
     uint64_t guest_argv_len;
     uint64_t main_start_stack;
+    /* --abstract-ns TAG: prefix abstract AF_UNIX socket names ("\0<TAG>:")
+     * to isolate abstract sockets across concurrent containers on one host. */
+    char abstract_ns[24];
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
 } payload_config_t;
