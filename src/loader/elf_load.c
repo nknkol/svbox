@@ -27,23 +27,24 @@ int platform_is_harmonyos(void)
 	return cached;
 }
 
-/* HarmonyOS lets mprotect make anonymous memory executable only inside its
- * JIT window. Concurrent processes/threads under the same app UID can race on
- * closing that window, so retry briefly when mprotect fails inside the window. */
+/* Try direct mprotect first: with HarmonyOS ALLOW_WRITABLE_CODE_MEMORY granted,
+ * anonymous RX transitions succeed directly with zero PR_HM_JIT syscalls and
+ * zero cross-process contention. Fall back to the PR_HM_JIT window + retry loop
+ * only if the kernel denies direct PROT_EXEC (e.g. without ACL permission). */
 int mprotect_exec(void *addr, size_t len, int prot)
 {
-	int jit = (prot & PROT_EXEC) && platform_is_harmonyos();
-	int rc = -1;
-	for (int attempt = 0; attempt < (jit ? 32 : 1); attempt++) {
-		if (jit)
-			z_prctl(PR_HM_JIT, 0, 0);
+	int rc = z_mprotect(addr, len, prot);
+	if (rc == 0)
+		return 0;
+	if (!(prot & PROT_EXEC) || !platform_is_harmonyos())
+		return rc;
+	for (int attempt = 0; attempt < 32; attempt++) {
+		z_prctl(PR_HM_JIT, 0, 0);
 		rc = z_mprotect(addr, len, prot);
-		if (jit)
-			z_prctl(PR_HM_JIT, 0, 1);
+		z_prctl(PR_HM_JIT, 0, 1);
 		if (rc == 0)
 			break;
-		if (jit)
-			z_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+		z_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
 	}
 	return rc;
 }

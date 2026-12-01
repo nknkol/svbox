@@ -507,19 +507,22 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
 
     for (size_t i = 0; i < plan->prot_count; i++) {
         int is_exec = (plan->prots[i].prot & 4 /* PROT_EXEC */) != 0;
-        long rc = -1;
-        for (int attempt = 0; attempt < (is_exec ? 32 : 1); attempt++) {
-            if (is_exec)
+        /* Fast path: try direct mprotect first (succeeds directly with
+         * ALLOW_WRITABLE_CODE_MEMORY without touching PR_HM_JIT). */
+        long rc = uexec_syscall(__NR_mprotect, (long)plan->prots[i].addr,
+                                (long)plan->prots[i].len,
+                                (long)plan->prots[i].prot, 0, 0, 0);
+        if (rc != 0 && is_exec) {
+            for (int attempt = 0; attempt < 32; attempt++) {
                 uexec_syscall(__NR_prctl, 0x6a6974 /* PR_HM_JIT */, 0, 0, 0, 0, 0);
-            rc = uexec_syscall(__NR_mprotect, (long)plan->prots[i].addr,
-                               (long)plan->prots[i].len,
-                               (long)plan->prots[i].prot, 0, 0, 0);
-            if (is_exec)
+                rc = uexec_syscall(__NR_mprotect, (long)plan->prots[i].addr,
+                                   (long)plan->prots[i].len,
+                                   (long)plan->prots[i].prot, 0, 0, 0);
                 uexec_syscall(__NR_prctl, 0x6a6974 /* PR_HM_JIT */, 0, 1, 0, 0, 0);
-            if (rc == 0)
-                break;
-            if (is_exec)
+                if (rc == 0)
+                    break;
                 uexec_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+            }
         }
         if (rc != 0)
             uexec_syscall(__NR_exit_group, 124, 0, 0, 0, 0, 0);

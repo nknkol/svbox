@@ -76,17 +76,22 @@ long platform_hm_jit_release(void)
 
 long platform_mprotect_exec(unsigned long addr, size_t len, int prot)
 {
-    int jit = (prot & 4 /* PROT_EXEC */) && platform_is_harmonyos();
-    if (!jit)
-        return raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
-
-    platform_hm_jit_acquire();
+    /* Fast path: try direct mprotect first. When HarmonyOS grants
+     * ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY, anonymous PROT_EXEC
+     * transitions succeed directly with zero PR_HM_JIT syscalls and zero
+     * cross-process contention across sibling container processes. */
     long rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+    if (rc == 0)
+        return 0;
+    if (!(prot & 4 /* PROT_EXEC */) || !platform_is_harmonyos() ||
+        (rc != -13 /* -EACCES */ && rc != -22 /* -EINVAL */))
+        return rc;
+
+    /* Fallback when ALLOW_WRITABLE_CODE_MEMORY is unavailable: wrap in
+     * reference-counted PR_HM_JIT window with 32-attempt yield retry. */
+    platform_hm_jit_acquire();
+    rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
     for (int attempt = 1; (rc == -13 /* -EACCES */ || rc == -22 /* -EINVAL */) && attempt < 32; attempt++) {
-        /* HongMeng Kernel's PR_HM_JIT / XPM gate can be contended across sibling
-         * processes in the same app UID (on MatePad TGR-W10 concurrent
-         * mprotect(PROT_EXEC) returns -EINVAL or -EACCES during parallel boot).
-         * Yield and re-assert PR_HM_JIT unlock up to 32 times before giving up. */
         raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
         raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
         rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);

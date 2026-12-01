@@ -357,7 +357,11 @@ static long map_exec(long number, long a[6])
         return map_exec_copy(a);
     long ret;
     if (number == __NR_mmap) {
-        if ((a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) && platform_is_harmonyos()) {
+        ret = passthrough(number, a);
+        if ((ret == -EACCES || ret == -EINVAL) &&
+            (a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) && platform_is_harmonyos()) {
+            /* Fallback when direct anonymous mmap(..., PROT_EXEC) is denied:
+             * map RW first then promote via platform_mprotect_exec(). */
             long rw_a[6] = { a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ | PROT_WRITE, a[3], a[4], a[5] };
             ret = passthrough(number, rw_a);
             if (ret >= 0) {
@@ -367,8 +371,6 @@ static long map_exec(long number, long a[6])
                     return prc;
                 }
             }
-        } else {
-            ret = passthrough(number, a);
         }
         /* Fresh MAP_ANONYMOUS pages are kernel-zeroed (0 svc #0 instructions);
          * skipping the scan avoids faulting in multi-MiB JIT arenas prematurely. */
