@@ -28,16 +28,66 @@ int platform_is_harmonyos(void)
     return cached;
 }
 
+/* PR_HM_JIT is a process-wide kernel switch on HongMeng Kernel.
+ * Without reference counting, concurrent threads calling prctl(0,0)/prctl(0,1)
+ * around mprotect(PROT_EXEC) close the JIT window under each other, causing
+ * -EACCES storms and sched_yield retry loops. */
+static volatile int g_hm_jit_lock = 0;
+static unsigned int g_hm_jit_refs = 0;
+
+static inline void hm_jit_lock(void)
+{
+    while (__atomic_test_and_set(&g_hm_jit_lock, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield" ::: "memory");
+}
+
+static inline void hm_jit_unlock(void)
+{
+    __atomic_clear(&g_hm_jit_lock, __ATOMIC_RELEASE);
+}
+
+long platform_hm_jit_acquire(void)
+{
+    long rc = 0;
+    hm_jit_lock();
+    if (g_hm_jit_refs == 0) {
+        rc = raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
+        if (rc >= 0)
+            g_hm_jit_refs = 1;
+    } else {
+        g_hm_jit_refs++;
+    }
+    hm_jit_unlock();
+    return rc;
+}
+
+long platform_hm_jit_release(void)
+{
+    long rc = 0;
+    hm_jit_lock();
+    if (g_hm_jit_refs > 0) {
+        g_hm_jit_refs--;
+        if (g_hm_jit_refs == 0)
+            rc = raw_syscall(__NR_prctl, PR_HM_JIT, 0, 1, 0, 0, 0);
+    }
+    hm_jit_unlock();
+    return rc;
+}
+
 long platform_mprotect_exec(unsigned long addr, size_t len, int prot)
 {
     int jit = (prot & 4 /* PROT_EXEC */) && platform_is_harmonyos();
-    long rc = -1;
-    for (int attempt = 0; attempt < (jit ? 32 : 1); attempt++) {
-        if (jit) raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
+    if (!jit)
+        return raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+
+    platform_hm_jit_acquire();
+    long rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+    if (rc == -13 /* -EACCES */) {
+        /* External host code or post-fork reset may have re-locked PR_HM_JIT;
+         * re-assert unlock once before giving up to mprotect_private_exec_copy. */
+        raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
         rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
-        if (jit) raw_syscall(__NR_prctl, PR_HM_JIT, 0, 1, 0, 0, 0);
-        if (rc >= 0) break;
-        if (jit) raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
     }
+    platform_hm_jit_release();
     return rc;
 }

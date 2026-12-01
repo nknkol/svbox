@@ -131,7 +131,7 @@ static int backstop_filter(int fast_io, int userspace_exec)
 {
 	unsigned long ranges[2][2] = {{(unsigned long)__ehdr_start, (unsigned long)_end},
 				      {g_payload_lo, g_payload_hi}};
-	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[160];
+	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[220];
 	int n = 0;
 #define BPF(c, t, e, v) (f[n++] = (typeof(f[0])){(c), (t), (e), (v)})
 	/* seccomp_data: nr at 0, arch at 4, instruction_pointer at 8.
@@ -246,6 +246,59 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		f[skip_3f].jt      = (unsigned char)(after - skip_3f - 1);
 	}
 
+	int mmap_anon_allow_idx = -1;
+	if (fast_io) {
+		/* Fast-path plain non-exec anonymous mmap(NULL, len < 256 MiB, !PROT_EXEC,
+		 * MAP_PRIVATE|MAP_ANONYMOUS [| MAP_NORESERVE], -1, 0): cannot overlap
+		 * protected ranges, never maps a file, never adds PROT_EXEC, and does not
+		 * need the >=256 MiB high-VA arena hint. Eliminates SIGSYS traps on heap
+		 * and JIT-staging allocations in unpatched (/data) code and backstop mode. */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int ma_nr = n;
+		BPF(0x15, 0, 0, 222);         /* jeq __NR_mmap -> next, else after */
+		BPF(0x20, 0, 0, 16);          /* ld args[0].lo (addr) */
+		int ma_a0l = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 20);          /* ld args[0].hi */
+		int ma_a0h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len) */
+		int ma_a1h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 24);          /* ld args[1].lo (len) */
+		int ma_a1l = n;
+		BPF(0x35, 0, 0, 0x10000000u); /* jge 256 MiB -> after */
+		BPF(0x20, 0, 0, 36);          /* ld args[2].hi (prot) */
+		int ma_a2h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
+		int ma_a2l = n;
+		BPF(0x45, 0, 0, 4u);          /* jset PROT_EXEC -> after */
+		BPF(0x20, 0, 0, 44);          /* ld args[3].hi (flags) */
+		int ma_a3h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
+		BPF(0x15, 1, 0, 0x22u);       /* jeq MAP_PRIVATE|MAP_ANONYMOUS -> skip next */
+		int ma_a3l2 = n;
+		BPF(0x15, 0, 0, 0x4022u);     /* jeq MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE */
+		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
+		int ma_a4l = n;
+		BPF(0x15, 0, 0, 0xffffffffu); /* jeq -1 */
+		mmap_anon_allow_idx = n;
+		BPF(0x05, 0, 0, 0);           /* jmp allow_idx */
+		int ma_after = n;
+		f[ma_nr].jf   = (unsigned char)(ma_after - ma_nr - 1);
+		f[ma_a0l].jf  = (unsigned char)(ma_after - ma_a0l - 1);
+		f[ma_a0h].jf  = (unsigned char)(ma_after - ma_a0h - 1);
+		f[ma_a1h].jf  = (unsigned char)(ma_after - ma_a1h - 1);
+		f[ma_a1l].jt  = (unsigned char)(ma_after - ma_a1l - 1);
+		f[ma_a2h].jf  = (unsigned char)(ma_after - ma_a2h - 1);
+		f[ma_a2l].jt  = (unsigned char)(ma_after - ma_a2l - 1);
+		f[ma_a3h].jf  = (unsigned char)(ma_after - ma_a3h - 1);
+		f[ma_a3l2].jf = (unsigned char)(ma_after - ma_a3l2 - 1);
+		f[ma_a4l].jf  = (unsigned char)(ma_after - ma_a4l - 1);
+	}
+
 	int clone_allow_idx = -1;
 	if (userspace_exec) {
 		BPF(0x20, 0, 0, 0);        /* ld nr */
@@ -278,6 +331,8 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		f[i].jt = (unsigned char)(allow_idx - i - 1);
 	if (mmap_exit_allow_idx >= 0)
 		f[mmap_exit_allow_idx].k = (unsigned)(allow_idx - mmap_exit_allow_idx - 1);
+	if (mmap_anon_allow_idx >= 0)
+		f[mmap_anon_allow_idx].k = (unsigned)(allow_idx - mmap_anon_allow_idx - 1);
 	if (clone_allow_idx >= 0)
 		f[clone_allow_idx].k = (unsigned)(allow_idx - clone_allow_idx - 1);
 #undef BPF

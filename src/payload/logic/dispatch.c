@@ -610,12 +610,14 @@ long dispatch_syscall(long number, long a[6])
          * it with -EINVAL. Strip it so standard Linux ELF loaders work. */
         if (platform_is_harmonyos())
             a[3] &= ~0x1000L;
-        /* On HarmonyOS, a large unhinted mmap(NULL, ...) (e.g. Android Bionic
-         * Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
+        /* On HarmonyOS, a large unhinted anonymous mmap(NULL, ...) (e.g. Android
+         * Bionic Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
          * exhausting the low 4 GiB space required by Android ART's 32-bit
-         * compressed heap and boot image. Hint it above 4 GiB when unfixed. */
+         * compressed heap and boot image. Hint anonymous mappings above 4 GiB;
+         * NEVER alter file/device mappings (e.g. /dev/hvgr0 GPU VA apertures
+         * require addr==0 and reject non-zero hints with -EINVAL). */
         if (platform_is_harmonyos() && a[0] == 0 && (unsigned long)a[1] >= (1UL << 28) &&
-            !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+            (a[3] & MAP_ANONYMOUS) && !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
             a[0] = 0x1000000000L;
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
@@ -733,6 +735,9 @@ long dispatch_syscall(long number, long a[6])
      * /proc/self/status when svbox's own seccomp backstop is active. */
     case __NR_prctl: {
         static int guest_nnp = 0;
+        if (platform_is_harmonyos() && a[0] == PR_HM_JIT && a[1] == 0 &&
+            (a[2] == 0 || a[2] == 1))
+            return a[2] == 0 ? platform_hm_jit_acquire() : platform_hm_jit_release();
         if (platform_is_harmonyos() && (a[0] == 55 /* PR_SET_TAGGED_ADDR_CTRL */ ||
                                         a[0] == 56 /* PR_GET_TAGGED_ADDR_CTRL */))
             return -EINVAL;
