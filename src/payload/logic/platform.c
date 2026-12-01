@@ -82,9 +82,12 @@ long platform_mprotect_exec(unsigned long addr, size_t len, int prot)
 
     platform_hm_jit_acquire();
     long rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
-    if (rc == -13 /* -EACCES */) {
-        /* External host code or post-fork reset may have re-locked PR_HM_JIT;
-         * re-assert unlock once before giving up to mprotect_private_exec_copy. */
+    for (int attempt = 1; (rc == -13 /* -EACCES */ || rc == -22 /* -EINVAL */) && attempt < 32; attempt++) {
+        /* HongMeng Kernel's PR_HM_JIT / XPM gate can be contended across sibling
+         * processes in the same app UID (on MatePad TGR-W10 concurrent
+         * mprotect(PROT_EXEC) returns -EINVAL or -EACCES during parallel boot).
+         * Yield and re-assert PR_HM_JIT unlock up to 32 times before giving up. */
+        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
         raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
         rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
     }
