@@ -628,6 +628,7 @@ static int union_prepare(Bridge *b)
 
 int pb_union_fd(Bridge *b, int fd)
 {
+    if (fd < 0) return -EBADF;
     char link[32] = "/proc/self/fd/", digits[12];
     size_t at = strlen(link);
     int count = 0;
@@ -639,8 +640,9 @@ int pb_union_fd(Bridge *b, int fd)
     if (n < 0) return n == -ENOENT ? -EBADF : n;
     b->fd_host[n] = 0;
     const char *rel;
-    int layer = -1;
+    int layer = 0;
     b->uv = bridge_view(b, b->fd_host, &layer, &rel);
+    if (!b->uv) return 0;
     if (layer > 0) strcpy(b->union_rel, rel);
     return layer;
 }
