@@ -131,128 +131,111 @@ static int backstop_filter(int fast_io, int userspace_exec)
 {
 	unsigned long ranges[2][2] = {{(unsigned long)__ehdr_start, (unsigned long)_end},
 				      {g_payload_lo, g_payload_hi}};
-	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[220];
+	struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[300];
 	int n = 0;
 #define BPF(c, t, e, v) (f[n++] = (typeof(f[0])){(c), (t), (e), (v)})
-	/* seccomp_data: nr at 0, arch at 4, instruction_pointer at 8.
-	 * Fast-path pure passthrough syscalls directly in BPF so unpatched
-	 * libraries avoid SIGSYS trap overhead on hot sync/time/poll/I/O paths,
-	 * and return -ENOSYS directly for rseq/clone3 so libc falls back cleanly. */
+	/* seccomp_data: nr at 0, arch at 4, instruction_pointer at 8,
+	 * args[k].lo at 16+8*k, args[k].hi at 20+8*k (little-endian aarch64).
+	 * Hotspot-ordered fast-paths minimize per-syscall BPF evaluation cost
+	 * and eliminate SIGSYS traps on pure passthrough hot paths. */
 	BPF(0x20, 0, 0, 0); /* ld nr */
-	static const unsigned enosys_nrs[] = {
-		293, /* rseq */
-		435, /* clone3 */
-	};
-	int enosys_start = n;
-	for (unsigned i = 0; i < sizeof(enosys_nrs) / sizeof(enosys_nrs[0]); i++)
-		BPF(0x15, 0, 0, enosys_nrs[i]); /* jeq -> enosys (patched below) */
-	int enosys_end = n;
 
-	static const unsigned allowed[] = {
-		139, /* rt_sigreturn */
-		93,  /* exit */
-		94,  /* exit_group */
-		128, /* restart_syscall */
-		220, /* clone */
-		98,  /* futex */
-		101, /* nanosleep */
-		113, /* clock_gettime */
-		114, /* clock_getres */
-		115, /* clock_nanosleep */
-		120, /* sched_getparam */
-		121, /* sched_getscheduler */
-		124, /* sched_yield */
-		130, /* tkill */
-		131, /* tgkill */
-		132, /* sigaltstack */
-		133, /* rt_sigsuspend */
-		136, /* rt_sigpending */
-		137, /* rt_sigtimedwait */
-		140, /* setpriority */
-		141, /* getpriority */
-		165, /* getrusage */
-		169, /* gettimeofday */
-		172, /* getpid */
-		173, /* getppid */
-		178, /* gettid */
-		21,  /* epoll_ctl */
-		22,  /* epoll_pwait */
-		72,  /* pselect6 */
-		73,  /* ppoll */
-		95,  /* waitid */
-		214, /* brk */
-		260, /* wait4 */
-		278, /* getrandom */
-	};
-	static const unsigned io_allowed[] = {
-		62,  /* lseek */
+	/* Tier 1: Top-frequency unconditional ALLOW (checked first). */
+	static const unsigned hot_io[] = {
 		63,  /* read */
 		64,  /* write */
-		65,  /* readv */
-		66,  /* writev */
 		67,  /* pread64 */
 		68,  /* pwrite64 */
+		65,  /* readv */
+		66,  /* writev */
+		62,  /* lseek */
 	};
-	int allow_start = n;
-	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
-		if (userspace_exec && allowed[i] == 220 /* clone */)
-			continue;
-		BPF(0x15, 0, 0, allowed[i]); /* jeq -> allow (patched below) */
-	}
+	static const unsigned hot_allowed[] = {
+		98,  /* futex */
+		113, /* clock_gettime */
+		22,  /* epoll_pwait */
+		21,  /* epoll_ctl */
+		139, /* rt_sigreturn */
+		172, /* getpid */
+		178, /* gettid */
+		124, /* sched_yield */
+		101, /* nanosleep */
+		115, /* clock_nanosleep */
+		86,  /* timerfd_settime */
+		283, /* membarrier */
+		73,  /* ppoll */
+		278, /* getrandom */
+		441, /* epoll_pwait2 */
+		72,  /* pselect6 */
+	};
+	int hot_start = n;
 	if (fast_io) {
-		for (unsigned i = 0; i < sizeof(io_allowed) / sizeof(io_allowed[0]); i++)
-			BPF(0x15, 0, 0, io_allowed[i]); /* jeq -> allow (patched below) */
+		for (unsigned i = 0; i < sizeof(hot_io) / sizeof(hot_io[0]); i++)
+			BPF(0x15, 0, 0, hot_io[i]);
 	}
-	int allow_end = n;
+	for (unsigned i = 0; i < sizeof(hot_allowed) / sizeof(hot_allowed[0]); i++)
+		BPF(0x15, 0, 0, hot_allowed[i]);
+	int hot_end = n;
+	BPF(0x05, 0, 0, 1); /* skip inline ret ALLOW */
+	int hot_allow_idx = n;
+	BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+	for (int i = hot_start; i < hot_end; i++)
+		f[i].jt = (unsigned char)(hot_allow_idx - i - 1);
 
-	/* Stackless thread-exit teardown (e.g. Tango/compat32 re-parking a thread's
-	 * own stack via mmap(addr, len, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|
-	 * MAP_FIXED|MAP_NORESERVE, -1, 0) immediately before exit(2)) cannot trap
-	 * via SIGSYS onto the stack being unmapped. In non-isolated mode, allow
-	 * that exact PROT_NONE anonymous teardown when strictly outside the
-	 * 0x3e00000000..0x3fffffffff loader/arena/payload window. */
-	int mmap_exit_allow_idx = -1;
+	/* Tier 2: Hot conditional fast-paths (non-isolated mode only). */
 	if (fast_io) {
-		BPF(0x15, 0, 14, 222);        /* jeq __NR_mmap, +0, skip 14 */
+		/* P0-1: sendto(206) / recvfrom(207) with addr == NULL (connected
+		 * sockets: GPU command stream pipes, audio, TCP/TLS, seqpacket). */
+		int sr_nr1 = n;
+		BPF(0x15, 1, 0, 206);         /* jeq __NR_sendto -> check addr */
+		int sr_nr2 = n;
+		BPF(0x15, 0, 0, 207);         /* jeq __NR_recvfrom -> check addr */
+		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (addr) */
+		int sr_a4l = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 52);          /* ld args[4].hi */
+		int sr_a4h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int sr_after = n;
+		(void)sr_nr1;
+		f[sr_nr2].jf = (unsigned char)(sr_after - sr_nr2 - 1);
+		f[sr_a4l].jf = (unsigned char)(sr_after - sr_a4l - 1);
+		f[sr_a4h].jf = (unsigned char)(sr_after - sr_a4h - 1);
+
+		/* P0-2a: mprotect(226) without PROT_EXEC and outside 0x3d..0x3f
+		 * loader/arena/payload window (ART GC read-barrier, Scudo, Unity). */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int mp_nr = n;
+		BPF(0x15, 0, 0, 226);         /* jeq __NR_mprotect */
+		BPF(0x20, 0, 0, 36);          /* ld args[2].hi (prot) */
+		int mp_a2h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
 		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
-		BPF(0x15, 0, 12, 0);          /* jeq PROT_NONE */
-		BPF(0x20, 0, 0, 36);          /* ld args[2].hi */
-		BPF(0x15, 0, 10, 0);          /* jeq 0 */
-		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
-		BPF(0x15, 0, 8, 0x4032u);     /* jeq MAP_PRIV|ANON|FIXED|NORESERVE */
-		BPF(0x20, 0, 0, 44);          /* ld args[3].hi */
-		BPF(0x15, 0, 6, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
-		BPF(0x15, 0, 4, 0xffffffffu); /* jeq -1 */
+		int mp_a2l = n;
+		BPF(0x45, 0, 0, 4u);          /* jset PROT_EXEC -> skip */
 		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len < 4 GiB) */
-		BPF(0x15, 0, 2, 0);           /* jeq 0 */
+		int mp_a1h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
 		BPF(0x20, 0, 0, 20);          /* ld args[0].hi (addr >> 32) */
-		BPF(0x15, 0, 0, 0x3eu);       /* placeholder: patched below -> skip if 0x3e */
-		int skip_3e = n - 1;
-		BPF(0x15, 0, 0, 0x3fu);       /* placeholder: patched below -> skip if 0x3f */
-		int skip_3f = n - 1;
-		mmap_exit_allow_idx = n;
-		BPF(0x05, 0, 0, 0);           /* jmp allow_idx (patched below) */
-		/* Fix up jump offsets now that we know exact block end = n. */
-		int after = n;
-		f[skip_3e - 14].jf = (unsigned char)(after - (skip_3e - 14) - 1);
-		f[skip_3e - 12].jf = (unsigned char)(after - (skip_3e - 12) - 1);
-		f[skip_3e - 10].jf = (unsigned char)(after - (skip_3e - 10) - 1);
-		f[skip_3e - 8].jf  = (unsigned char)(after - (skip_3e - 8) - 1);
-		f[skip_3e - 6].jf  = (unsigned char)(after - (skip_3e - 6) - 1);
-		f[skip_3e - 4].jf  = (unsigned char)(after - (skip_3e - 4) - 1);
-		f[skip_3e - 2].jf  = (unsigned char)(after - (skip_3e - 2) - 1);
-		f[skip_3e].jt      = (unsigned char)(after - skip_3e - 1);
-		f[skip_3f].jt      = (unsigned char)(after - skip_3f - 1);
-	}
+		int mp_3d = n;
+		BPF(0x15, 0, 0, 0x3du);       /* jeq 0x3d -> skip */
+		int mp_3e = n;
+		BPF(0x15, 0, 0, 0x3eu);       /* jeq 0x3e -> skip */
+		int mp_3f = n;
+		BPF(0x15, 0, 0, 0x3fu);       /* jeq 0x3f -> skip */
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int mp_after = n;
+		f[mp_nr].jf  = (unsigned char)(mp_after - mp_nr - 1);
+		f[mp_a2h].jf = (unsigned char)(mp_after - mp_a2h - 1);
+		f[mp_a2l].jt = (unsigned char)(mp_after - mp_a2l - 1);
+		f[mp_a1h].jf = (unsigned char)(mp_after - mp_a1h - 1);
+		f[mp_3d].jt  = (unsigned char)(mp_after - mp_3d - 1);
+		f[mp_3e].jt  = (unsigned char)(mp_after - mp_3e - 1);
+		f[mp_3f].jt  = (unsigned char)(mp_after - mp_3f - 1);
 
-	int mmap_anon_allow_idx = -1;
-	if (fast_io) {
-		/* Fast-path plain non-exec anonymous mmap(NULL, len < 256 MiB, !PROT_EXEC,
-		 * MAP_PRIVATE|MAP_ANONYMOUS [| MAP_NORESERVE], -1, 0): cannot overlap
-		 * protected ranges, never maps a file, never adds PROT_EXEC, and does not
-		 * need the >=256 MiB high-VA arena hint. Eliminates SIGSYS traps on heap
-		 * and JIT-staging allocations in unpatched (/data) code and backstop mode. */
+		/* P0-2b: plain non-exec anonymous mmap(NULL, len < 256 MiB, !PROT_EXEC,
+		 * MAP_PRIVATE|MAP_ANONYMOUS [| MAP_NORESERVE], -1, 0). */
 		BPF(0x20, 0, 0, 0);           /* ld nr */
 		int ma_nr = n;
 		BPF(0x15, 0, 0, 222);         /* jeq __NR_mmap -> next, else after */
@@ -284,8 +267,7 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
 		int ma_a4l = n;
 		BPF(0x15, 0, 0, 0xffffffffu); /* jeq -1 */
-		mmap_anon_allow_idx = n;
-		BPF(0x05, 0, 0, 0);           /* jmp allow_idx */
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
 		int ma_after = n;
 		f[ma_nr].jf   = (unsigned char)(ma_after - ma_nr - 1);
 		f[ma_a0l].jf  = (unsigned char)(ma_after - ma_a0l - 1);
@@ -297,7 +279,172 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		f[ma_a3h].jf  = (unsigned char)(ma_after - ma_a3h - 1);
 		f[ma_a3l2].jf = (unsigned char)(ma_after - ma_a3l2 - 1);
 		f[ma_a4l].jf  = (unsigned char)(ma_after - ma_a4l - 1);
+
+		/* Stackless thread-exit teardown: mmap(addr, len, PROT_NONE,
+		 * MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_NORESERVE, -1, 0) outside
+		 * the 0x3e..0x3f loader/arena/payload window. */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int me_nr = n;
+		BPF(0x15, 0, 0, 222);         /* jeq __NR_mmap */
+		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
+		int me_a2l = n;
+		BPF(0x15, 0, 0, 0);           /* jeq PROT_NONE */
+		BPF(0x20, 0, 0, 36);          /* ld args[2].hi */
+		int me_a2h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
+		int me_a3l = n;
+		BPF(0x15, 0, 0, 0x4032u);     /* jeq MAP_PRIV|ANON|FIXED|NORESERVE */
+		BPF(0x20, 0, 0, 44);          /* ld args[3].hi */
+		int me_a3h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
+		int me_a4l = n;
+		BPF(0x15, 0, 0, 0xffffffffu); /* jeq -1 */
+		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len < 4 GiB) */
+		int me_a1h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 20);          /* ld args[0].hi (addr >> 32) */
+		int me_3e = n;
+		BPF(0x15, 0, 0, 0x3eu);       /* jeq 0x3e -> skip */
+		int me_3f = n;
+		BPF(0x15, 0, 0, 0x3fu);       /* jeq 0x3f -> skip */
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int me_after = n;
+		f[me_nr].jf  = (unsigned char)(me_after - me_nr - 1);
+		f[me_a2l].jf = (unsigned char)(me_after - me_a2l - 1);
+		f[me_a2h].jf = (unsigned char)(me_after - me_a2h - 1);
+		f[me_a3l].jf = (unsigned char)(me_after - me_a3l - 1);
+		f[me_a3h].jf = (unsigned char)(me_after - me_a3h - 1);
+		f[me_a4l].jf = (unsigned char)(me_after - me_a4l - 1);
+		f[me_a1h].jf = (unsigned char)(me_after - me_a1h - 1);
+		f[me_3e].jt  = (unsigned char)(me_after - me_3e - 1);
+		f[me_3f].jt  = (unsigned char)(me_after - me_3f - 1);
+
+		/* P0-2c: madvise(233) non-destructive advice (skip DONTNEED=4, FREE=8,
+		 * REMOVE=9, DONTFORK=10, WIPEONFORK=18, DONTNEED_LOCKED=24). */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int md_nr = n;
+		BPF(0x15, 0, 0, 233);         /* jeq __NR_madvise */
+		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (advice) */
+		static const unsigned destructive_adv[] = { 4, 8, 9, 10, 18, 24 };
+		int md_adv_start = n;
+		for (unsigned i = 0; i < sizeof(destructive_adv) / sizeof(destructive_adv[0]); i++)
+			BPF(0x15, 0, 0, destructive_adv[i]); /* jeq destructive -> skip */
+		int md_adv_end = n;
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int md_after = n;
+		f[md_nr].jf = (unsigned char)(md_after - md_nr - 1);
+		for (int i = md_adv_start; i < md_adv_end; i++)
+			f[i].jt = (unsigned char)(md_after - i - 1);
+
+		/* P0-3a: fcntl(25) for fd-flag and POSIX/OFD file lock commands (SQLite
+		 * transactions & F_GETFD/F_SETFD). Excludes F_DUPFD*, F_GETFL/F_SETFL,
+		 * and F_SETOWN/F_SETSIG handled by vfd/net_stack/async_io. */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int fc_nr = n;
+		BPF(0x15, 0, 0, 25);          /* jeq __NR_fcntl */
+		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (cmd) */
+		int fc_a1h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 24);          /* ld args[1].lo (cmd) */
+		static const unsigned fcntl_allow[] = {
+			1,  /* F_GETFD */
+			2,  /* F_SETFD */
+			5,  /* F_GETLK */
+			6,  /* F_SETLK */
+			7,  /* F_SETLKW */
+			36, /* F_OFD_GETLK */
+			37, /* F_OFD_SETLK */
+			38, /* F_OFD_SETLKW */
+		};
+		int fc_start = n;
+		for (unsigned i = 0; i < sizeof(fcntl_allow) / sizeof(fcntl_allow[0]); i++)
+			BPF(0x15, 0, 0, fcntl_allow[i]);
+		int fc_end = n;
+		BPF(0x05, 0, 0, 1);           /* none matched -> skip ret ALLOW */
+		int fc_allow = n;
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int fc_after = n;
+		f[fc_nr].jf  = (unsigned char)(fc_after - fc_nr - 1);
+		f[fc_a1h].jf = (unsigned char)(fc_after - fc_a1h - 1);
+		for (int i = fc_start; i < fc_end; i++)
+			f[i].jt = (unsigned char)(fc_allow - i - 1);
+
+		/* P0-3b: mremap(216) when neither MREMAP_FIXED(2) nor MREMAP_DONTUNMAP(4)
+		 * is set and old_addr is outside 0x3d..0x3f protected window. */
+		BPF(0x20, 0, 0, 0);           /* ld nr */
+		int mr_nr = n;
+		BPF(0x15, 0, 0, 216);         /* jeq __NR_mremap */
+		BPF(0x20, 0, 0, 44);          /* ld args[3].hi (flags) */
+		int mr_a3h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
+		int mr_a3l = n;
+		BPF(0x45, 0, 0, 6u);          /* jset MREMAP_FIXED|MREMAP_DONTUNMAP -> skip */
+		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (old_len < 4 GiB) */
+		int mr_a1h = n;
+		BPF(0x15, 0, 0, 0);           /* jeq 0 */
+		BPF(0x20, 0, 0, 20);          /* ld args[0].hi (old_addr >> 32) */
+		int mr_3d = n;
+		BPF(0x15, 0, 0, 0x3du);       /* jeq 0x3d -> skip */
+		int mr_3e = n;
+		BPF(0x15, 0, 0, 0x3eu);       /* jeq 0x3e -> skip */
+		int mr_3f = n;
+		BPF(0x15, 0, 0, 0x3fu);       /* jeq 0x3f -> skip */
+		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+		int mr_after = n;
+		f[mr_nr].jf  = (unsigned char)(mr_after - mr_nr - 1);
+		f[mr_a3h].jf = (unsigned char)(mr_after - mr_a3h - 1);
+		f[mr_a3l].jt = (unsigned char)(mr_after - mr_a3l - 1);
+		f[mr_a1h].jf = (unsigned char)(mr_after - mr_a1h - 1);
+		f[mr_3d].jt  = (unsigned char)(mr_after - mr_3d - 1);
+		f[mr_3e].jt  = (unsigned char)(mr_after - mr_3e - 1);
+		f[mr_3f].jt  = (unsigned char)(mr_after - mr_3f - 1);
 	}
+
+	/* Tier 3: Warm/cold unconditional ALLOW and direct -ENOSYS fallbacks. */
+	BPF(0x20, 0, 0, 0); /* ld nr */
+	static const unsigned enosys_nrs[] = {
+		293, /* rseq */
+		435, /* clone3 */
+	};
+	int enosys_start = n;
+	for (unsigned i = 0; i < sizeof(enosys_nrs) / sizeof(enosys_nrs[0]); i++)
+		BPF(0x15, 0, 0, enosys_nrs[i]); /* jeq -> enosys */
+	int enosys_end = n;
+
+	static const unsigned cold_allowed[] = {
+		169, /* gettimeofday */
+		114, /* clock_getres */
+		173, /* getppid */
+		214, /* brk */
+		87,  /* timerfd_gettime */
+		131, /* tgkill */
+		130, /* tkill */
+		132, /* sigaltstack */
+		133, /* rt_sigsuspend */
+		136, /* rt_sigpending */
+		137, /* rt_sigtimedwait */
+		120, /* sched_getparam */
+		121, /* sched_getscheduler */
+		140, /* setpriority */
+		141, /* getpriority */
+		165, /* getrusage */
+		260, /* wait4 */
+		95,  /* waitid */
+		220, /* clone */
+		128, /* restart_syscall */
+		93,  /* exit */
+		94,  /* exit_group */
+	};
+	int cold_start = n;
+	for (unsigned i = 0; i < sizeof(cold_allowed) / sizeof(cold_allowed[0]); i++) {
+		if (userspace_exec && cold_allowed[i] == 220 /* clone */)
+			continue;
+		BPF(0x15, 0, 0, cold_allowed[i]);
+	}
+	int cold_end = n;
 
 	int clone_allow_idx = -1;
 	if (userspace_exec) {
@@ -327,12 +474,8 @@ static int backstop_filter(int fast_io, int userspace_exec)
 	BPF(0x06, 0, 0, 0x00050000u | 38u);                         /* ret ERRNO(ENOSYS) */
 	for (int i = enosys_start; i < enosys_end; i++)
 		f[i].jt = (unsigned char)(enosys_idx - i - 1);
-	for (int i = allow_start; i < allow_end; i++)
+	for (int i = cold_start; i < cold_end; i++)
 		f[i].jt = (unsigned char)(allow_idx - i - 1);
-	if (mmap_exit_allow_idx >= 0)
-		f[mmap_exit_allow_idx].k = (unsigned)(allow_idx - mmap_exit_allow_idx - 1);
-	if (mmap_anon_allow_idx >= 0)
-		f[mmap_anon_allow_idx].k = (unsigned)(allow_idx - mmap_anon_allow_idx - 1);
 	if (clone_allow_idx >= 0)
 		f[clone_allow_idx].k = (unsigned)(allow_idx - clone_allow_idx - 1);
 #undef BPF
