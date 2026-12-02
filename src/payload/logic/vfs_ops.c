@@ -2,8 +2,120 @@
 /* VFS syscall dispatch: path mutations, R5 ownership/mode emulation,
  * AF_UNIX/AF_INET socket address translation, and main pb_dispatch(). */
 #include "vfs_bridge_internal.h"
+#include "platform.h"
 #include "vdev.h"
 #include "net_stack.h"
+
+/* On HarmonyOS, openat("/proc/<self|thread-self|pid>[/task/<tid>]/fd/<N>", ...)
+ * returns -EACCES when <N> refers to a memfd (whereas Linux permits re-opening
+ * a memfd via /proc/<pid>/fd/<N>, e.g. to obtain a read-only offset-0 FD after
+ * applying F_ADD_SEALS). Emulate Linux semantics for /proc/<self>/fd/<memfd>. */
+static long pb_reopen_memfd_fallback(const char *guest, long flags)
+{
+    if (!guest || strncmp(guest, "/proc/", 6) != 0)
+        return -ENOENT;
+    const char *c = guest + 6;
+    long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    if (!strncmp(c, "self/", 5)) {
+        c += 4;
+    } else if (!strncmp(c, "thread-self/", 12)) {
+        c += 11;
+    } else if (*c >= '1' && *c <= '9') {
+        long pid = 0;
+        while (*c >= '0' && *c <= '9') pid = pid * 10 + (*c++ - '0');
+        if (pid != self_pid)
+            return -ENOENT;
+    } else {
+        return -ENOENT;
+    }
+    if (!strncmp(c, "/task/", 6)) {
+        c += 6;
+        if (*c < '1' || *c > '9')
+            return -ENOENT;
+        while (*c >= '0' && *c <= '9') c++;
+    }
+    if (strncmp(c, "/fd/", 4) != 0)
+        return -ENOENT;
+    c += 4;
+    if (*c < '0' || *c > '9')
+        return -ENOENT;
+    long src_fd = 0;
+    while (*c >= '0' && *c <= '9') {
+        src_fd = src_fd * 10 + (*c++ - '0');
+        if (src_fd >= 1048576)
+            return -ENOENT;
+    }
+    if (*c != '\0')
+        return -ENOENT;
+
+    char link[32] = "/proc/self/fd/";
+    char digs[12];
+    int dn = 0;
+    long v = src_fd;
+    do { digs[dn++] = (char)('0' + (v % 10)); v /= 10; } while (v > 0 && dn < 12);
+    size_t lp = 14;
+    while (dn > 0) link[lp++] = digs[--dn];
+    link[lp] = '\0';
+
+    char target[128];
+    long rlen = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)link,
+                            (long)target, (long)(sizeof(target) - 1), 0, 0);
+    if (rlen < 7 || strncmp(target, "/memfd:", 7) != 0)
+        return -ENOENT;
+    target[rlen] = '\0';
+
+    const char *mname_src = target + 7;
+    size_t mlen = (size_t)(rlen - 7);
+    if (mlen > 10 && !strncmp(mname_src + mlen - 10, " (deleted)", 10))
+        mlen -= 10;
+    char mname[64];
+    if (mlen == 0) {
+        strcpy(mname, "memfd");
+    } else {
+        if (mlen >= sizeof(mname)) mlen = sizeof(mname) - 1;
+        memcpy(mname, mname_src, mlen);
+        mname[mlen] = '\0';
+    }
+
+    long seals = raw_syscall(__NR_fcntl, src_fd, 1034 /* F_GET_SEALS */, 0, 0, 0, 0);
+    int acc = (int)(flags & O_ACCMODE);
+    int cloexec = (flags & O_CLOEXEC) != 0;
+    if (seals > 0 && (seals & 0x0008 /* F_SEAL_WRITE */)) {
+        if (acc != O_RDONLY && !(flags & O_PATH))
+            return -EPERM;
+        long mflags = (cloexec ? 1L /* MFD_CLOEXEC */ : 0L) | 2L /* MFD_ALLOW_SEALING */;
+        long nfd = raw_syscall(__NR_memfd_create, (long)mname, mflags, 0, 0, 0, 0);
+        if (nfd < 0)
+            return nfd;
+        char buf[4096];
+        long off = 0;
+        for (;;) {
+            long nr = raw_syscall(__NR_pread64, src_fd, (long)buf, sizeof(buf), off, 0, 0);
+            if (nr < 0) {
+                if (nr == -EINTR) continue;
+                raw_syscall(__NR_close, nfd, 0, 0, 0, 0, 0);
+                return nr;
+            }
+            if (nr == 0)
+                break;
+            long pos = 0;
+            while (pos < nr) {
+                long nw = raw_syscall(__NR_write, nfd, (long)(buf + pos), nr - pos, 0, 0, 0);
+                if (nw <= 0) {
+                    if (nw == -EINTR) continue;
+                    raw_syscall(__NR_close, nfd, 0, 0, 0, 0, 0);
+                    return nw < 0 ? nw : -EIO;
+                }
+                pos += nw;
+            }
+            off += nr;
+        }
+        raw_syscall(__NR_lseek, nfd, 0, 0 /* SEEK_SET */, 0, 0, 0);
+        raw_syscall(__NR_fcntl, nfd, 1033 /* F_ADD_SEALS */, seals, 0, 0, 0);
+        return nfd;
+    }
+    return raw_syscall(__NR_fcntl, src_fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 0, 0, 0, 0);
+}
 
 int proot_handles_syscall(long number)
 {
@@ -575,8 +687,34 @@ static long socket_address(Bridge *b, long number, long a[6])
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
     memset(&b->address, 0, sizeof(b->address));
     memcpy(&b->address, name, length);
-    if (b->address.sun_family != AF_UNIX || !b->address.sun_path[0])
+    if (b->address.sun_family != AF_UNIX)
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (!b->address.sun_path[0]) {
+        /* Abstract AF_UNIX socket: namespace with "\0<abstract_ns>:" when configured. */
+        const char *ns = g_payload_config.abstract_ns;
+        if (!ns[0] || length <= prefix + 1)
+            return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+        size_t ns_len = strlen(ns);
+        size_t orig_len = length - prefix - 1;
+        size_t max_orig = sizeof(b->address.sun_path) - 1 - ns_len - 1;
+        if (orig_len > max_orig) orig_len = max_orig;
+        char orig_name[sizeof(b->address.sun_path)];
+        memcpy(orig_name, b->address.sun_path + 1, orig_len);
+        memset(b->address.sun_path, 0, sizeof(b->address.sun_path));
+        b->address.sun_path[0] = '\0';
+        memcpy(b->address.sun_path + 1, ns, ns_len);
+        b->address.sun_path[1 + ns_len] = ':';
+        memcpy(b->address.sun_path + 2 + ns_len, orig_name, orig_len);
+        long ns_addr_len = (long)(prefix + 2 + ns_len + orig_len);
+        if (message) {
+            b->message.name = &b->address;
+            b->message.name_length = (int)ns_addr_len;
+            return raw_syscall(number, a[0], (long)&b->message, a[2], 0, 0, 0);
+        }
+        if (sending)
+            return raw_syscall(number, a[0], a[1], a[2], a[3], (long)&b->address, ns_addr_len);
+        return raw_syscall(number, a[0], (long)&b->address, ns_addr_len, 0, 0, 0);
+    }
     char path[sizeof(b->address.sun_path) + 1];
     size_t size = strnlen(b->address.sun_path, length - prefix);
     memcpy(path, b->address.sun_path, size);
@@ -1004,6 +1142,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         struct stat probe;
         fresh = (a[2] & O_EXCL) || (a[2] & O_TMPFILE) == O_TMPFILE || host_stat(b->host, true, &probe) == -ENOENT;
     }
+    bool is_vfd = false;
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
         b->guest[0] == '/' && (b->guest[1] == 'p' || b->guest[1] == 's')) {
         ret = pb_proc_cmdline(b, (int)a[2]);
@@ -1019,16 +1158,20 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = pb_proc_environ(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
             ret = pb_proc_attr(b, (int)a[2]);
-        if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
+        if (ret == -ENOENT && (g_payload_config.mode == CONFIG_MODE_CONTAINER || g_payload_config.userspace_exec))
             ret = pb_proc_maps(b, (int)a[2]);
+        if (ret == -ENOENT && (vdev_compat32_active() || g_payload_config.userspace_exec))
+            ret = pb_proc_stat(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.cpu_mask)
             ret = pb_proc_cpuinfo(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mem_limit_mb)
             ret = pb_proc_meminfo(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
             ret = pb_proc_fallback(b, (int)a[2]);
-        if (ret >= 0)
+        if (ret >= 0) {
             pb_vfd_record((int)ret, b->guest);
+            is_vfd = true;
+        }
     } else ret = -ENOENT;
 
     if (ret == -ENOENT && number == __NR_newfstatat && follow && b->final_match) {
@@ -1081,6 +1224,13 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = pb_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
     }
  opened:
+    if (number == __NR_openat && ret == -EACCES && platform_is_harmonyos()) {
+        long mret = pb_reopen_memfd_fallback(b->guest, a[2]);
+        if (mret != -ENOENT)
+            ret = mret;
+    }
+    if (number == __NR_openat && ret >= 0 && !is_vfd)
+        proot_vfd_close((int)ret);
     if (ret >= 0 && b->union_on && b->mutation)
         vfs_upper_note_mutation();
     if (ret >= 0 && observed_open)

@@ -138,11 +138,13 @@ static int bytes_eq(const uint8_t *a, const uint8_t *b, size_t n)
     return 1;
 }
 
+#include "hook_runtime.h"
+
 static void *anon_alloc(size_t size)
 {
     size_t pages = (size + 4095u) & ~4095u;
     if (!pages) pages = 4096u;
-    long p = raw_syscall(__NR_mmap, 0, (long)pages, 3 /* RW */, 0x22 /* PRIV|ANON */, -1, 0);
+    long p = svbox_internal_mmap(pages, 3 /* RW */, 0x22 /* PRIV|ANON */, -1, 0);
     if ((unsigned long)p >= (unsigned long)-4095) return NULL;
     return (void *)p;
 }

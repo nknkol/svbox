@@ -32,6 +32,36 @@ real_entry:
     cmp     x8, #__NR_rt_sigreturn
     b.eq    fast_path_sigreturn
 
+    /* Stackless thread-stack teardown: mmap(own_stack, len, PROT_NONE,
+     * MAP_FIXED|MAP_ANONYMOUS, -1, 0) turns the current SP into PROT_NONE, so
+     * neither slow_path nor stub.c's post-call reload can read SP after svc #0.
+     * Unwind stub.c's frame BEFORE svc #0 and branch directly to return_addr. */
+    cmp     x8, #__NR_mmap
+    b.ne    .Lnot_self_prot_none
+    cbnz    x2, .Lnot_self_prot_none
+    cmn     x4, #1
+    b.ne    .Lnot_self_prot_none
+    and     x16, x3, #0x30
+    cmp     x16, #0x30
+    b.ne    .Lnot_self_prot_none
+    mov     x16, sp
+    sub     x16, x16, x0
+    cmp     x16, x1
+    b.hs    .Lnot_self_prot_none
+    ldr     w16, [x30, #16]
+    lsr     w17, w16, #26
+    cmp     w17, #5                     /* verify B <imm26> at stub word 15 */
+    b.ne    .Lnot_self_prot_none
+    sbfx    x17, x16, #0, #26
+    add     x17, x30, x17, lsl #2
+    add     x17, x17, #16               /* x17 = guest return_addr */
+    ldr     x30, [sp, #0x10]
+    ldr     x16, [sp, #0x00]
+    add     sp, sp, #0x60
+    svc     #0
+    br      x17
+.Lnot_self_prot_none:
+
     /* Direct entry callers keep raw clone when guard is off. When the FD
      * runtime is active (g_payload_config.guard != 0 at offset 0), clone and
      * FD-runtime syscalls route to slow_path; otherwise they stay on the fast
@@ -289,6 +319,8 @@ payload_sig_trampoline:
     blr     x22
 
 .Lsig_done:
+    mov     x0, x21
+    bl      integrity_sanitize_sigreturn_mask
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]

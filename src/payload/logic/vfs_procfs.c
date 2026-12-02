@@ -73,12 +73,319 @@ static int format_proc(char *out, long pid, long tid)
     return FS_LINK_CANONICALIZE;
 }
 
+/* Shared process table for userspace-exec mode: kernel /proc/<pid>/cmdline
+ * is not updated without kernel execve(2), so each loader instance and
+ * prctl(PR_SET_NAME) caller publishes its guest exe + cmdline here. */
+static int proctab_state;
+static void *proctab_slot;
+
+static struct svbox_proc_entry *proctab_map(void)
+{
+    int s = __atomic_load_n(&proctab_state, __ATOMIC_ACQUIRE);
+    if (s == 2)
+        return (struct svbox_proc_entry *)__atomic_load_n(&proctab_slot, __ATOMIC_ACQUIRE);
+    if (s == 3 || g_payload_config.proctab_fd < 0)
+        return NULL;
+    long p = svbox_internal_mmap(CONFIG_PROCTAB_BYTES, 3 /* PROT_READ|PROT_WRITE */,
+                                 1 /* MAP_SHARED */, g_payload_config.proctab_fd, 0);
+    if (p < 0 && p > -4096) {
+        __atomic_store_n(&proctab_state, 3, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    void *expected = NULL;
+    if (!__atomic_compare_exchange_n(&proctab_slot, &expected, (void *)p, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        svbox_internal_munmap((void *)p, CONFIG_PROCTAB_BYTES);
+        p = (long)expected;
+    } else {
+        hook_note_internal((uintptr_t)p, CONFIG_PROCTAB_BYTES);
+    }
+    __atomic_store_n(&proctab_state, 2, __ATOMIC_RELEASE);
+    return (struct svbox_proc_entry *)p;
+}
+
+static int proctab_find_direct(struct svbox_proc_entry *tab, long pid, struct svbox_proc_entry *out)
+{
+    if (!tab || pid <= 0)
+        return 0;
+    for (int i = 0; i < CONFIG_PROCTAB_SLOTS; i++) {
+        if (__atomic_load_n(&tab[i].pid, __ATOMIC_RELAXED) != (int32_t)pid)
+            continue;
+        for (int tries = 0; tries < 8; tries++) {
+            uint32_t s1 = __atomic_load_n(&tab[i].seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            struct svbox_proc_entry tmp;
+            memcpy(&tmp, &tab[i], sizeof(tmp));
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint32_t s2 = __atomic_load_n(&tab[i].seq, __ATOMIC_ACQUIRE);
+            if (s1 == s2 && tmp.pid == (int32_t)pid) {
+                if (out) *out = tmp;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static long read_host_ppid(long pid)
+{
+    char path[48];
+    format_proc(path, pid, 0);
+    strcat(path, "/stat");
+    long fd = raw_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return 0;
+    char buf[256];
+    long n = raw_syscall(__NR_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+    raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    /* Skip past the last ')' of (comm), then state char, then ppid. */
+    const char *rp = NULL;
+    for (long i = 0; i < n; i++)
+        if (buf[i] == ')') rp = buf + i;
+    if (!rp) return 0;
+    const char *p = rp + 1;
+    while (*p == ' ') p++;
+    if (!*p) return 0;
+    p++; /* skip state */
+    while (*p == ' ') p++;
+    long ppid = 0;
+    while (*p >= '0' && *p <= '9') ppid = ppid * 10 + (*p++ - '0');
+    return ppid;
+}
+
+static int proctab_read_entry(long pid, struct svbox_proc_entry *out)
+{
+    struct svbox_proc_entry *tab = proctab_map();
+    if (!tab || pid <= 0)
+        return 0;
+    if (proctab_find_direct(tab, pid, out))
+        return 1;
+    /* Freshly forked container child (before execve or prctl(PR_SET_NAME)):
+     * inherit its parent's container entry if ppid is registered. */
+    long ppid = read_host_ppid(pid);
+    if (ppid > 1 && ppid != pid && proctab_find_direct(tab, ppid, out))
+        return 1;
+    return 0;
+}
+
+volatile int g_proctab_sync_ticks;
+static int32_t g_proctab_pub_pid;
+static uint32_t g_proctab_pub_hash;
+static uint32_t g_proctab_seen_av_hash;
+
+static int proctab_bytes_eq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static uint32_t proctab_hash_bytes(const char *buf, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)buf[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static size_t read_live_guest_cmdline(char *out, size_t cap)
+{
+    if (!g_payload_config.guest_argv0_addr || g_payload_config.guest_argv_len == 0 || cap < 2)
+        return 0;
+    const char *av0 = (const char *)(uintptr_t)g_payload_config.guest_argv0_addr;
+    size_t len = (size_t)g_payload_config.guest_argv_len;
+    if (len > cap - 1)
+        len = cap - 1;
+    while (len > 1 && av0[len - 1] == '\0' && av0[len - 2] == '\0')
+        len--;
+    if (len == 0 || av0[0] == '\0')
+        return 0;
+    memcpy(out, av0, len);
+    if (out[len - 1] != '\0')
+        out[len++] = '\0';
+    return len;
+}
+
+static void proctab_write_self(int32_t my_pid, const char *cmd_buf, size_t cl)
+{
+    struct svbox_proc_entry *tab = proctab_map();
+    if (!tab || !cmd_buf || cl == 0)
+        return;
+    int slot = -1;
+    for (int i = 0; i < CONFIG_PROCTAB_SLOTS; i++) {
+        if (__atomic_load_n(&tab[i].pid, __ATOMIC_ACQUIRE) == my_pid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        int start = (my_pid >= 0 ? my_pid : -my_pid) % CONFIG_PROCTAB_SLOTS;
+        for (int k = 0; k < CONFIG_PROCTAB_SLOTS; k++) {
+            int i = (start + k) % CONFIG_PROCTAB_SLOTS;
+            int32_t p = __atomic_load_n(&tab[i].pid, __ATOMIC_RELAXED);
+            if (p == 0 || raw_syscall(__NR_kill, p, 0, 0, 0, 0, 0) == -ESRCH) {
+                if (__atomic_compare_exchange_n(&tab[i].pid, &p, my_pid, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (slot < 0)
+        return;
+
+    struct svbox_proc_entry *e = &tab[slot];
+    if (cl > sizeof(e->cmd)) {
+        cl = sizeof(e->cmd);
+    }
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (s & 1u) s++;
+    __atomic_store_n(&e->seq, s + 1u, __ATOMIC_RELEASE);
+    e->pid = my_pid;
+    size_t el = strlen(g_payload_config.exec_exe);
+    if (el >= sizeof(e->exe)) el = sizeof(e->exe) - 1;
+    memcpy(e->exe, g_payload_config.exec_exe, el);
+    e->exe[el] = '\0';
+    e->exe_len = (uint16_t)el;
+    memcpy(e->cmd, cmd_buf, cl);
+    e->cmd[cl - 1] = '\0';
+    e->cmd_len = (uint16_t)cl;
+    __atomic_store_n(&e->seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+void proctab_maybe_sync_live_argv(void)
+{
+    if (!g_payload_config.guest_argv0_addr || g_payload_config.proctab_fd < 0) {
+        g_proctab_sync_ticks = 0;
+        return;
+    }
+    long my_pid_l = current_id(__NR_getpid);
+    long my_tid_l = current_id(__NR_gettid);
+    if (my_tid_l != my_pid_l)
+        return;
+    if (g_proctab_sync_ticks > 0)
+        g_proctab_sync_ticks--;
+
+    char live_buf[256];
+    size_t live_len = read_live_guest_cmdline(live_buf, sizeof(live_buf));
+    if (live_len == 0)
+        return;
+    uint32_t h = proctab_hash_bytes(live_buf, live_len);
+    if (h != g_proctab_seen_av_hash) {
+        proctab_write_self((int32_t)my_pid_l, live_buf, live_len);
+        g_proctab_pub_pid = (int32_t)my_pid_l;
+        g_proctab_pub_hash = h;
+        g_proctab_seen_av_hash = h;
+        g_proctab_sync_ticks = 0;
+    }
+}
+
+void proctab_update_self_from_argv(const char *prctl_name)
+{
+    if (!proctab_map())
+        return;
+    long my_pid_l = current_id(__NR_getpid);
+    long my_tid_l = current_id(__NR_gettid);
+    /* Only the thread-group leader's PR_SET_NAME updates process cmdline;
+     * worker thread renames must not clobber /proc/<pid>/cmdline. */
+    if (my_tid_l != my_pid_l)
+        return;
+    int32_t my_pid = (int32_t)my_pid_l;
+
+    char live_buf[256];
+    size_t live_len = read_live_guest_cmdline(live_buf, sizeof(live_buf));
+    uint32_t live_hash = live_len ? proctab_hash_bytes(live_buf, live_len) : 0;
+
+    /* Detect whether argv[0] has already been overwritten relative to the
+     * previous/inherited proctab entry; callers that invoke prctl(PR_SET_NAME)
+     * BEFORE overwriting argv[0] still carry the parent's argv here. */
+    int live_unchanged = 0;
+    if (live_len > 0) {
+        struct svbox_proc_entry cur_ent;
+        if (proctab_read_entry(my_pid_l, &cur_ent) && cur_ent.cmd_len == live_len &&
+            proctab_bytes_eq(cur_ent.cmd, live_buf, live_len))
+            live_unchanged = 1;
+        else if (g_payload_config.exec_exe[0] &&
+                 strlen(g_payload_config.exec_exe) + 1 == live_len &&
+                 proctab_bytes_eq(g_payload_config.exec_exe, live_buf, live_len))
+            live_unchanged = 1;
+    }
+
+    if (live_len > 0 && (!live_unchanged || !prctl_name || !prctl_name[0])) {
+        proctab_write_self(my_pid, live_buf, live_len);
+        g_proctab_pub_pid = my_pid;
+        g_proctab_pub_hash = live_hash;
+        g_proctab_seen_av_hash = live_hash;
+        g_proctab_sync_ticks = 0;
+        return;
+    }
+
+    if (prctl_name && prctl_name[0]) {
+        char cmd_buf[256];
+        size_t l = strlen(prctl_name);
+        if (l >= sizeof(cmd_buf)) l = sizeof(cmd_buf) - 1;
+        memcpy(cmd_buf, prctl_name, l);
+        cmd_buf[l] = '\0';
+        size_t cl = l + 1;
+        proctab_write_self(my_pid, cmd_buf, cl);
+        g_proctab_pub_pid = my_pid;
+        g_proctab_pub_hash = proctab_hash_bytes(cmd_buf, cl);
+        if (live_len > 0) {
+            g_proctab_seen_av_hash = live_hash;
+            g_proctab_sync_ticks = 64;
+        }
+    }
+}
+
 /* A loader-run process's kernel cmdline is the loader's own: loader options,
  * "--", then the guest argv (exactly what the guest received). Returns the
  * offset of the guest argv in proc_data and its length, or 0 if pid is not
  * loader-run or has no separator. exe receives --exec-exe when present. */
 static long loader_argv(Bridge *b, long pid, size_t *start, const char **exe)
 {
+    if (g_payload_config.proctab_fd >= 0) {
+        long self_pid = current_id(__NR_getpid);
+        if (pid == self_pid) {
+            size_t cl = read_live_guest_cmdline(b->proc_data, sizeof(b->proc_data) - CONFIG_MAX_PATH - 2);
+            if (cl > 0) {
+                uint32_t h = proctab_hash_bytes(b->proc_data, cl);
+                if ((int32_t)self_pid != g_proctab_pub_pid || h != g_proctab_pub_hash) {
+                    proctab_write_self((int32_t)self_pid, b->proc_data, cl);
+                    g_proctab_pub_pid = (int32_t)self_pid;
+                    g_proctab_pub_hash = h;
+                    g_proctab_seen_av_hash = h;
+                }
+                b->proc_data[cl] = '\0';
+                *start = 0;
+                *exe = g_payload_config.exec_exe[0] ? g_payload_config.exec_exe : NULL;
+                return (long)cl;
+            }
+        }
+        struct svbox_proc_entry ent;
+        if (proctab_read_entry(pid, &ent) && ent.cmd_len > 0) {
+            size_t cl = ent.cmd_len;
+            if (cl > sizeof(ent.cmd)) cl = sizeof(ent.cmd);
+            memcpy(b->proc_data, ent.cmd, cl);
+            b->proc_data[cl] = '\0';
+            *start = 0;
+            if (ent.exe_len > 0 && ent.exe[0]) {
+                size_t el = ent.exe_len;
+                if (el >= sizeof(ent.exe)) el = sizeof(ent.exe) - 1;
+                char *edst = b->proc_data + cl + 1;
+                memcpy(edst, ent.exe, el);
+                edst[el] = '\0';
+                *exe = edst;
+            } else {
+                *exe = NULL;
+            }
+            return (long)cl;
+        }
+        return 0;
+    }
     char path[48];
     format_proc(path, pid, 0);
     strcat(path, "/cmdline");
@@ -272,6 +579,10 @@ long pb_proc_readlink(Bridge *b, long a[6])
                             return count;
                         }
                         if (pb_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
+                            if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
+                                proot_vfd_close(fdn);
+                                return -ENOENT;
+                            }
                             count = (long)strlen(b->cwd);
                             if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
                             memcpy((void *)a[2], b->cwd, (size_t)count);
@@ -1181,8 +1492,8 @@ static int path_is_internal_runtime(const char *path, size_t len)
     static const char *const suffixes[] = {
         "/.svbox_svc_cache", "/owner.db", "/memfd:mounts", "/memfd:mounts-ns",
         "/memfd:elf-mounts", "/memfd:svbox_net_state",
-        "/memfd:svbox-handoff", "/memfd:elf-fd-state",
-        "/memfd:broker-channel", "/memfd:guest-auxv"
+        "/memfd:svbox-handoff", "/memfd:svbox-proctab",
+        "/memfd:elf-fd-state", "/memfd:broker-channel", "/memfd:guest-auxv"
     };
     for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
         size_t sl = strlen(suffixes[s]);
@@ -1257,6 +1568,13 @@ long pb_proc_maps(Bridge *b, int flags)
 
     int is_self = (pid == self_pid);
     int is_hm = platform_is_harmonyos();
+    struct vdev_compat32_mm cmm;
+    int has_cmm = is_self && vdev_compat32_get_mm(&cmm);
+    if (!has_cmm && is_self && g_payload_config.userspace_exec && g_payload_config.main_start_stack) {
+        memset(&cmm, 0, sizeof(cmm));
+        cmm.start_stack = g_payload_config.main_start_stack;
+        has_cmm = 1;
+    }
     long kfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, O_RDONLY | O_CLOEXEC, 0, 0, 0);
     if (kfd < 0) return kfd;
 
@@ -1456,6 +1774,23 @@ long pb_proc_maps(Bridge *b, int flags)
                 maps_emit(&w, line, prefix_len);
                 maps_emit(&w, vname, 6);
                 maps_emit(&w, "\n", 1);
+            } else if (has_cmm && is_smaps != 2 && path_len == 0 &&
+                       ((cmm.start_stack && start <= cmm.start_stack && cmm.start_stack <= end) ||
+                        (cmm.start_brk && cmm.brk > cmm.start_brk && start <= cmm.start_brk && cmm.brk <= end))) {
+                const char *tag = (cmm.start_stack && start <= cmm.start_stack && cmm.start_stack <= end)
+                    ? "[stack]" : "[heap]";
+                size_t prefix_len = (size_t)(ino_end - line);
+                maps_emit(&w, line, prefix_len);
+                size_t col = prefix_len;
+                maps_emit(&w, " ", 1);
+                col++;
+                if (col < 73) {
+                    static const char spaces[74] =
+                        "                                                                         ";
+                    maps_emit(&w, spaces, 73 - col);
+                }
+                maps_emit(&w, tag, strlen(tag));
+                maps_emit(&w, "\n", 1);
             } else {
                 maps_emit(&w, line, line_len);
             }
@@ -1470,6 +1805,134 @@ long pb_proc_maps(Bridge *b, int flags)
     if (w.rc < 0) {
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return w.rc;
+    }
+    return mfd;
+}
+
+static size_t fmt_u64_dec(char *dst, uint64_t v)
+{
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v > 0 && n < sizeof(tmp));
+    for (size_t i = 0; i < n; i++)
+        dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
+/* Virtualize /proc/<self>[/task/<tid>]/stat when a compat32 virtual device has
+ * updated mm layout via TANGO32_SET_MM (matching Linux kernel mm->start_stack
+ * etc., which Bionic pthread_getattr_np reads from /proc/self/stat field 28). */
+long pb_proc_stat(Bridge *b, int flags)
+{
+    struct vdev_compat32_mm cmm;
+    if (!vdev_compat32_get_mm(&cmm)) {
+        if (!g_payload_config.userspace_exec || !g_payload_config.main_start_stack)
+            return -ENOENT;
+        memset(&cmm, 0, sizeof(cmm));
+        cmm.start_stack = g_payload_config.main_start_stack;
+        if (g_payload_config.guest_argv0_addr && g_payload_config.guest_argv_len) {
+            cmm.arg_start = g_payload_config.guest_argv0_addr;
+            cmm.arg_end = g_payload_config.guest_argv0_addr + g_payload_config.guest_argv_len;
+        }
+    }
+    if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
+        return -ENOENT;
+    const char *cursor = b->guest + strlen("/proc/");
+    long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long pid = 0;
+    if (!strncmp(cursor, "self/", 5) || !strncmp(cursor, "thread-self/", 12)) {
+        pid = self_pid;
+        cursor = strchr(cursor, '/');
+    } else {
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') pid = pid * 10 + (*cursor++ - '0');
+    }
+    if (pid != self_pid)
+        return -ENOENT;
+    if (!strncmp(cursor, "/task/", 6)) {
+        cursor += 6;
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    }
+    if (strcmp(cursor, "/stat") != 0)
+        return -ENOENT;
+
+    long kfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (kfd < 0) return kfd;
+    char raw[1024];
+    long nr = raw_syscall(__NR_read, kfd, (long)raw, sizeof(raw) - 1, 0, 0, 0);
+    raw_syscall(__NR_close, kfd, 0, 0, 0, 0, 0);
+    if (nr <= 0)
+        return nr < 0 ? nr : -EIO;
+    raw[nr] = '\0';
+
+    /* Find the last ')' separating "<pid> (<comm>)" from space-delimited fields. */
+    const char *rp = NULL;
+    for (long i = nr - 1; i >= 0; i--) {
+        if (raw[i] == ')') {
+            rp = raw + i;
+            break;
+        }
+    }
+    if (!rp)
+        return -ENOENT;
+
+    char out[1280];
+    size_t opos = (size_t)((rp + 1) - raw);
+    if (opos >= sizeof(out) - 64)
+        return -ENOENT;
+    memcpy(out, raw, opos);
+
+    const char *p = rp + 1;
+    const char *end = raw + nr;
+    int idx = 0; /* 0 = state (field 3), 25 = startstack (field 28) */
+    while (p < end && *p != '\n' && *p != '\r') {
+        while (p < end && *p == ' ') p++;
+        if (p >= end || *p == '\n' || *p == '\r') break;
+        const char *tok = p;
+        while (p < end && *p != ' ' && *p != '\n' && *p != '\r') p++;
+        size_t tlen = (size_t)(p - tok);
+
+        uint64_t val = 0;
+        int replace = 0;
+        switch (idx) {
+        case 23: if (cmm.start_code)  { val = cmm.start_code;  replace = 1; } break;
+        case 24: if (cmm.end_code)    { val = cmm.end_code;    replace = 1; } break;
+        case 25: if (cmm.start_stack) { val = cmm.start_stack; replace = 1; } break;
+        case 42: if (cmm.start_data)  { val = cmm.start_data;  replace = 1; } break;
+        case 43: if (cmm.end_data)    { val = cmm.end_data;    replace = 1; } break;
+        case 44: if (cmm.start_brk)   { val = cmm.start_brk;   replace = 1; } break;
+        case 45: if (cmm.arg_start)   { val = cmm.arg_start;   replace = 1; } break;
+        case 46: if (cmm.arg_end)     { val = cmm.arg_end;     replace = 1; } break;
+        case 47: if (cmm.env_start)   { val = cmm.env_start;   replace = 1; } break;
+        case 48: if (cmm.env_end)     { val = cmm.env_end;     replace = 1; } break;
+        default: break;
+        }
+        if (opos + 32 >= sizeof(out))
+            break;
+        out[opos++] = ' ';
+        if (replace) {
+            opos += fmt_u64_dec(out + opos, val);
+        } else {
+            if (opos + tlen + 2 >= sizeof(out)) break;
+            memcpy(out + opos, tok, tlen);
+            opos += tlen;
+        }
+        idx++;
+    }
+    if (opos + 1 < sizeof(out))
+        out[opos++] = '\n';
+
+    long mfd = raw_syscall(__NR_memfd_create, (long)"stat", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+    if (mfd < 0) return mfd;
+    long wrc = write_all_fd((int)mfd, out, opos);
+    if (wrc >= 0) wrc = raw_syscall(__NR_lseek, mfd, 0, 0, 0, 0, 0);
+    if (wrc < 0) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return wrc;
     }
     return mfd;
 }
@@ -1747,6 +2210,22 @@ void proot_vfd_close(int fd)
     vfd_unlock();
 }
 
+void proot_vfd_close_range(unsigned first, unsigned last)
+{
+    if (first > last || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd >= 0 &&
+            (unsigned)g_vfds[i].fd >= first && (unsigned)g_vfds[i].fd <= last) {
+            g_vfds[i].path[0] = '\0';
+            g_vfds[i].fd = -1;
+            __atomic_fetch_sub(&g_vfd_active, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    vfd_unlock();
+}
+
 void proot_vfd_dup(int oldfd, int newfd)
 {
     if (oldfd < 0 || newfd < 0 || oldfd == newfd)
@@ -1832,6 +2311,8 @@ static int proc_pid_is_container(const char *pid_str, long self_pid, const char 
         pid = pid * 10 + (*p - '0');
     if (pid == self_pid)
         return 1;
+    if (g_payload_config.proctab_fd >= 0)
+        return proctab_read_entry(pid, NULL);
 
     char path[64];
     size_t pl = strlen(pid_str);

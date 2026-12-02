@@ -47,5 +47,8 @@ long clone_notify_prepare(unsigned long saved_x9, unsigned long continuation,
                           unsigned long flags);
 /* AAPCS64 returns the two words in x0/x1. */
 struct clone_return { unsigned long saved_x9, continuation; };
+struct clone_prepare { long transaction; unsigned long flags; };
+struct clone_prepare clone_entry_prepare(unsigned long saved_x9, unsigned long continuation,
+                                         unsigned long flags);
 struct clone_return clone_notify_finish(void *transaction, long result);
 #endif

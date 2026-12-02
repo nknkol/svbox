@@ -33,13 +33,19 @@ extern long raw_syscall(long, long, long, long, long, long, long);
  * this process. The FD experiment's private-fork child also clears its copy.
  * Initialization is publish-once CAS, with no lock that a nested signal
  * could wait on. */
+__attribute__((weak)) long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
+__attribute__((weak)) void svbox_internal_munmap(void *addr, size_t len);
+
 #define GUARD_TABLE_MAP MAP_PRIVATE
 static struct guard_table *guard_table_get(void)
 {
     struct guard_table *table = __atomic_load_n(&g_table, __ATOMIC_ACQUIRE);
     if (table) return table;
-    long mem = raw_syscall(__NR_mmap, 0, sizeof(*table), PROT_READ | PROT_WRITE,
-                          GUARD_TABLE_MAP | MAP_ANONYMOUS, -1, 0);
+    long mem = svbox_internal_mmap
+        ? svbox_internal_mmap(sizeof(*table), PROT_READ | PROT_WRITE,
+                              GUARD_TABLE_MAP | MAP_ANONYMOUS, -1, 0)
+        : raw_syscall(__NR_mmap, 0, sizeof(*table), PROT_READ | PROT_WRITE,
+                      GUARD_TABLE_MAP | MAP_ANONYMOUS, -1, 0);
     if ((unsigned long)mem >= (unsigned long)-4095)
         return (struct guard_table *)(intptr_t)mem;
     struct guard_table *fresh = (void *)mem;
@@ -47,7 +53,10 @@ static struct guard_table *guard_table_get(void)
     if (__atomic_compare_exchange_n(&g_table, &table, fresh, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
         return fresh;
-    raw_syscall(__NR_munmap, mem, sizeof(*fresh), 0, 0, 0, 0);
+    if (svbox_internal_munmap)
+        svbox_internal_munmap((void *)mem, sizeof(*fresh));
+    else
+        raw_syscall(__NR_munmap, mem, sizeof(*fresh), 0, 0, 0, 0);
     return table;
 }
 

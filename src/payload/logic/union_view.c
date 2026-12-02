@@ -83,15 +83,17 @@ struct scratch {
     struct union_view views[1 + MOUNT_OVERLAYS];
 };
 
+#include "hook_runtime.h"
+
 static struct scratch *scratch_get(void)
 {
-    long mem = raw_syscall(__NR_mmap, 0, sizeof(struct scratch), 3, 0x22, -1, 0);
+    long mem = svbox_internal_mmap(sizeof(struct scratch), 3, 0x22, -1, 0);
     return (unsigned long)mem >= (unsigned long)-4095 ? NULL : (struct scratch *)mem;
 }
 
 static void scratch_put(struct scratch *s)
 {
-    raw_syscall(__NR_munmap, (long)s, sizeof(struct scratch), 0, 0, 0, 0);
+    svbox_internal_munmap(s, sizeof(struct scratch));
 }
 
 static void set_lengths(struct union_view *u)

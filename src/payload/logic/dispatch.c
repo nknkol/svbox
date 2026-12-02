@@ -15,6 +15,7 @@
 #include "hook_runtime.h"
 #include "host_syscall.h"
 #include "platform.h"
+#include "vdev.h"
 #include "vfs_bridge.h"
 
 #define PROT_READ     0x1
@@ -105,7 +106,10 @@ static long map_exec_copy(const long a[6])
     if (mapped < 0)
         return mapped;
     long rc = read_region(fd, (unsigned char *)mapped, len, a[5]);
-    int skip_patch = should_skip_inline_patch_fd(fd);
+    int skip_patch = should_skip_inline_patch_fd(fd) ||
+                     (vdev_compat32_active() && g_payload_config.seccomp_backstop &&
+                      (unsigned long)mapped + len <= 0x100000000UL &&
+                      (unsigned long)mapped + len >= (unsigned long)mapped);
     if (rc >= 0 && !skip_patch &&
         install_hook_file((void *)mapped, len, (void *)&_start,
                           PROT_READ | PROT_WRITE, fd, (unsigned long)a[5]) < 0) {
@@ -152,6 +156,22 @@ static int parse_maps_hex(const char **pp, const char *end, uintptr_t *out)
     return 1;
 }
 
+static int parse_maps_dec(const char **pp, const char *end, uint64_t *out)
+{
+    const char *p = *pp;
+    uint64_t v = 0;
+    int digits = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (uint64_t)(*p - '0');
+        digits++;
+        p++;
+    }
+    if (!digits) return 0;
+    *pp = p;
+    *out = v;
+    return 1;
+}
+
 static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
 {
     if (!len)
@@ -170,7 +190,14 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     if (mfd < 0)
         return -EACCES;
 
-    struct { uintptr_t lo, hi; int readable; } subs[16];
+    struct {
+        uintptr_t lo, hi;
+        int readable;
+        int has_meta;
+        int is_guest_path;
+        uint64_t file_off, dev, ino;
+        char path[256];
+    } subs[16];
     int nsubs = 0;
     uintptr_t covered = lo;
     int ok = 1;
@@ -212,6 +239,51 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                         subs[nsubs].lo = ov_lo;
                         subs[nsubs].hi = ov_hi;
                         subs[nsubs].readable = (perms[0] == 'r');
+                        subs[nsubs].has_meta = 0;
+                        subs[nsubs].is_guest_path = 0;
+                        subs[nsubs].file_off = 0;
+                        subs[nsubs].dev = 0;
+                        subs[nsubs].ino = 0;
+                        subs[nsubs].path[0] = '\0';
+                        /* Preserve original file backing metadata across anonymous copy. */
+                        const char *q = perms + 4;
+                        uintptr_t foff = 0, dmaj = 0, dmin = 0;
+                        uint64_t ino = 0;
+                        if (q < lend && *q == ' ' && (++q, parse_maps_hex(&q, lend, &foff)) &&
+                            q < lend && *q == ' ' && (++q, parse_maps_hex(&q, lend, &dmaj)) &&
+                            q < lend && *q == ':' && (++q, parse_maps_hex(&q, lend, &dmin)) &&
+                            q < lend && *q == ' ' && (++q, parse_maps_dec(&q, lend, &ino))) {
+                            while (q < lend && (*q == ' ' || *q == '\t')) q++;
+                            const char *pe = lend;
+                            while (pe > q && (pe[-1] == '\n' || pe[-1] == '\r')) pe--;
+                            size_t pl = (size_t)(pe - q);
+                            if (pl > 0 && q[0] == '/' && pl < sizeof(subs[nsubs].path) &&
+                                !(pl >= 7 && q[1] == 'm' && q[2] == 'e' && q[3] == 'm' &&
+                                  q[4] == 'f' && q[5] == 'd' && q[6] == ':')) {
+                                subs[nsubs].has_meta = 1;
+                                subs[nsubs].is_guest_path = 0;
+                                subs[nsubs].file_off = (uint64_t)foff + (uint64_t)(ov_lo - vlo);
+                                subs[nsubs].dev =
+                                    (((uint64_t)(dmaj & 0xfffu)) << 8) |
+                                    (((uint64_t)(dmaj & ~0xfffu)) << 32) |
+                                    ((uint64_t)(dmin & 0xffu)) |
+                                    (((uint64_t)(dmin & ~0xffu)) << 12);
+                                subs[nsubs].ino = ino;
+                                memcpy(subs[nsubs].path, q, pl);
+                                subs[nsubs].path[pl] = '\0';
+                            } else if (pl == 0) {
+                                struct vma_info existing;
+                                if (vma_track_lookup(ov_lo, ov_hi, &existing) && existing.path[0]) {
+                                    subs[nsubs].has_meta = 1;
+                                    subs[nsubs].is_guest_path = existing.is_guest_path;
+                                    subs[nsubs].file_off =
+                                        existing.file_off + (uint64_t)(ov_lo - existing.start);
+                                    subs[nsubs].dev = existing.dev;
+                                    subs[nsubs].ino = existing.ino;
+                                    memcpy(subs[nsubs].path, existing.path, sizeof(subs[nsubs].path));
+                                }
+                            }
+                        }
                         nsubs++;
                         covered = ov_hi;
                     }
@@ -252,8 +324,19 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     memcpy((void *)lo, (const void *)tmp, plen);
     raw_syscall(__NR_munmap, tmp, (long)plen, 0, 0, 0, 0);
     long rc = platform_mprotect_exec(lo, plen, prot);
-    if (rc == 0)
+    if (rc == 0) {
         vma_track_remove(lo, plen);
+        for (int i = 0; i < nsubs; i++) {
+            if (!subs[i].has_meta)
+                continue;
+            if (subs[i].is_guest_path)
+                vma_track_add_guest(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                                    subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
+            else
+                vma_track_add_host(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                                   subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
+        }
+    }
     return rc;
 }
 
@@ -274,7 +357,11 @@ static long map_exec(long number, long a[6])
         return map_exec_copy(a);
     long ret;
     if (number == __NR_mmap) {
-        if ((a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) && platform_is_harmonyos()) {
+        ret = passthrough(number, a);
+        if ((ret == -EACCES || ret == -EINVAL) &&
+            (a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) && platform_is_harmonyos()) {
+            /* Fallback when direct anonymous mmap(..., PROT_EXEC) is denied:
+             * map RW first then promote via platform_mprotect_exec(). */
             long rw_a[6] = { a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ | PROT_WRITE, a[3], a[4], a[5] };
             ret = passthrough(number, rw_a);
             if (ret >= 0) {
@@ -284,8 +371,6 @@ static long map_exec(long number, long a[6])
                     return prc;
                 }
             }
-        } else {
-            ret = passthrough(number, a);
         }
         /* Fresh MAP_ANONYMOUS pages are kernel-zeroed (0 svc #0 instructions);
          * skipping the scan avoids faulting in multi-MiB JIT arenas prematurely. */
@@ -304,7 +389,10 @@ static long map_exec(long number, long a[6])
      * or integrity-checked code stays intact while svc #0 traps cleanly. */
     int skip_mprot_patch = (g_payload_config.seccomp_backstop &&
                             (g_payload_config.no_inline_patch_all ||
-                             g_payload_config.no_inline_patch_count > 0));
+                             g_payload_config.no_inline_patch_count > 0 ||
+                             (vdev_compat32_active() &&
+                              base + (unsigned long)a[1] <= 0x100000000UL &&
+                              base + (unsigned long)a[1] >= base)));
     if (!skip_mprot_patch &&
         install_hook_prot((void *)base, (size_t)a[1], (void *)&_start, (int)a[2]) < 0) {
         /* When --seccomp-backstop is active, leave unpatched svc #0 to the
@@ -410,6 +498,11 @@ static long install_wrapped_seccomp(long number, const long a[6], unsigned long 
 
 long dispatch_syscall(long number, long a[6])
 {
+    extern volatile int g_proctab_sync_ticks;
+    if (__builtin_expect(g_proctab_sync_ticks > 0, 0)) {
+        extern void proctab_maybe_sync_live_argv(void);
+        proctab_maybe_sync_live_argv();
+    }
     if (number == __NR_prctl && a[0] == PR_GET_AUXV)
         return proot_get_auxv(a);
     if (number == __NR_prctl && a[0] == SVBOX_PR_GET_GUEST_SECCOMP_TRAPS)
@@ -515,12 +608,18 @@ long dispatch_syscall(long number, long a[6])
         return rc;
     }
     case __NR_mmap:
-        /* On HarmonyOS, a large unhinted mmap(NULL, ...) (e.g. Android Bionic
-         * Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
+        /* Linux ignores MAP_EXECUTABLE (0x1000) in mmap(2); HarmonyOS rejects
+         * it with -EINVAL. Strip it so standard Linux ELF loaders work. */
+        if (platform_is_harmonyos())
+            a[3] &= ~0x1000L;
+        /* On HarmonyOS, a large unhinted anonymous mmap(NULL, ...) (e.g. Android
+         * Bionic Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
          * exhausting the low 4 GiB space required by Android ART's 32-bit
-         * compressed heap and boot image. Hint it above 4 GiB when unfixed. */
+         * compressed heap and boot image. Hint anonymous mappings above 4 GiB;
+         * NEVER alter file/device mappings (e.g. /dev/hvgr0 GPU VA apertures
+         * require addr==0 and reject non-zero hints with -EINVAL). */
         if (platform_is_harmonyos() && a[0] == 0 && (unsigned long)a[1] >= (1UL << 28) &&
-            !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+            (a[3] & MAP_ANONYMOUS) && !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
             a[0] = 0x1000000000L;
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
@@ -638,6 +737,9 @@ long dispatch_syscall(long number, long a[6])
      * /proc/self/status when svbox's own seccomp backstop is active. */
     case __NR_prctl: {
         static int guest_nnp = 0;
+        if (platform_is_harmonyos() && a[0] == PR_HM_JIT && a[1] == 0 &&
+            (a[2] == 0 || a[2] == 1))
+            return a[2] == 0 ? platform_hm_jit_acquire() : platform_hm_jit_release();
         if (platform_is_harmonyos() && (a[0] == 55 /* PR_SET_TAGGED_ADDR_CTRL */ ||
                                         a[0] == 56 /* PR_GET_TAGGED_ADDR_CTRL */))
             return -EINVAL;
@@ -654,6 +756,13 @@ long dispatch_syscall(long number, long a[6])
             }
             if (a[0] == 39 /* PR_GET_NO_NEW_PRIVS */)
                 return guest_nnp;
+        }
+        if (a[0] == 15 /* PR_SET_NAME */ && g_payload_config.proctab_fd >= 0) {
+            extern void proctab_update_self_from_argv(const char *prctl_name);
+            long rc = passthrough(number, a);
+            if (rc == 0)
+                proctab_update_self_from_argv((const char *)(uintptr_t)a[1]);
+            return rc;
         }
         return passthrough(number, a);
     }
@@ -693,9 +802,15 @@ long dispatch_syscall(long number, long a[6])
         return passthrough(number, a);
     /* The HarmonyOS sandbox kills these with SIGSYS: report them as not
      * implemented instead. Other kernels serve them natively. */
+    case __NR_close_range:
+        if (platform_is_harmonyos())
+            return -ENOSYS;
+        if (!(a[2] & 4 /* CLOSE_RANGE_CLOEXEC */))
+            proot_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
+        return passthrough(number, a);
     case __NR_mount: case __NR_umount2: case __NR_pivot_root: case __NR_chroot:
     case __NR_setns: case __NR_kcmp: case __NR_fchmodat2:
-    case __NR_close_range: case __NR_openat2: case __NR_open_by_handle_at:
+    case __NR_openat2: case __NR_open_by_handle_at:
     case __NR_io_uring_enter: case __NR_io_uring_register:
 #ifdef __NR_bpf
     case __NR_bpf:

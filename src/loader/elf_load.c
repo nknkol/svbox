@@ -13,6 +13,7 @@
 extern unsigned char _binary_payload_payload_bin_start[];
 extern unsigned char _binary_payload_payload_bin_end[];
 int g_loader_no_inline_patch = 0;
+int g_loader_replace_payload = 0;
 
 int platform_is_harmonyos(void)
 {
@@ -26,23 +27,24 @@ int platform_is_harmonyos(void)
 	return cached;
 }
 
-/* HarmonyOS lets mprotect make anonymous memory executable only inside its
- * JIT window. Concurrent processes/threads under the same app UID can race on
- * closing that window, so retry briefly when mprotect fails inside the window. */
+/* Try direct mprotect first: with HarmonyOS ALLOW_WRITABLE_CODE_MEMORY granted,
+ * anonymous RX transitions succeed directly with zero PR_HM_JIT syscalls and
+ * zero cross-process contention. Fall back to the PR_HM_JIT window + retry loop
+ * only if the kernel denies direct PROT_EXEC (e.g. without ACL permission). */
 int mprotect_exec(void *addr, size_t len, int prot)
 {
-	int jit = (prot & PROT_EXEC) && platform_is_harmonyos();
-	int rc = -1;
-	for (int attempt = 0; attempt < (jit ? 32 : 1); attempt++) {
-		if (jit)
-			z_prctl(PR_HM_JIT, 0, 0);
+	int rc = z_mprotect(addr, len, prot);
+	if (rc == 0)
+		return 0;
+	if (!(prot & PROT_EXEC) || !platform_is_harmonyos())
+		return rc;
+	for (int attempt = 0; attempt < 32; attempt++) {
+		z_prctl(PR_HM_JIT, 0, 0);
 		rc = z_mprotect(addr, len, prot);
-		if (jit)
-			z_prctl(PR_HM_JIT, 0, 1);
+		z_prctl(PR_HM_JIT, 0, 1);
 		if (rc == 0)
 			break;
-		if (jit)
-			z_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+		z_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
 	}
 	return rc;
 }
@@ -135,6 +137,16 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 	void *hint = dyn ? NULL : (void *)minva;
 	unsigned char *base = z_mmap(hint, maxva - minva, PROT_NONE,
 				     (dyn ? 0 : MAP_FIXED_NOREPLACE_) | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (dyn && base != (void *)-1 && (unsigned long)base < 0x100000000UL) {
+		unsigned char *hi = z_mmap((void *)0x4000000000UL, maxva - minva, PROT_NONE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (hi != (void *)-1 && (unsigned long)hi >= 0x100000000UL) {
+			z_munmap(base, maxva - minva);
+			base = hi;
+		} else if (hi != (void *)-1) {
+			z_munmap(hi, maxva - minva);
+		}
+	}
 	if (base == (void *)-1 || (!dyn && base != hint))
 		z_errx(1, "can't load ELF %s: address range unavailable", file);
 	unsigned long bias = dyn ? (unsigned long)base - minva : 0;
@@ -239,6 +251,11 @@ static void *map_payload(const unsigned char *blob, size_t blob_size, unsigned l
 	size_t total = ROUND_PG(maxva);
 	unsigned char *base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
 				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	if (base == (void *)-1 && g_loader_replace_payload) {
+		z_munmap((void *)PAYLOAD_FIXED_BASE, total);
+		base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
+			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	}
 	if (base == (void *)-1)
 		return NULL;
 	if (base != (void *)PAYLOAD_FIXED_BASE) {

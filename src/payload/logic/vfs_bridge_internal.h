@@ -194,6 +194,7 @@ long pb_proc_cgroup(Bridge *b, int flags);
 long pb_proc_environ(Bridge *b, int flags);
 long pb_proc_attr(Bridge *b, int flags);
 long pb_proc_maps(Bridge *b, int flags);
+long pb_proc_stat(Bridge *b, int flags);
 long pb_proc_cpuinfo(Bridge *b, int flags);
 long pb_proc_meminfo(Bridge *b, int flags);
 long pb_proc_fallback(Bridge *b, int flags);

@@ -23,6 +23,30 @@
 #define CONFIG_AUXV_PAIRS   64
 #define CONFIG_MAX_BINDS    64
 #define CONFIG_MAX_VDEVS    32
+#define CONFIG_MAX_BINFMTS  8
+#define BINFMT_MAX_MAGIC    32
+
+#define BINFMT_KIND_ELF     0
+#define BINFMT_KIND_MAGIC   1
+
+#define BINFMT_FLAG_HOST     1u /* H (default): host filesystem interpreter */
+#define BINFMT_FLAG_GUEST    2u /* G: guest VFS interpreter */
+#define BINFMT_FLAG_PRESERVE 4u /* P: [interp, path, orig_argv0, argv1...] */
+#define BINFMT_FLAG_ARGV0    8u /* 0: [interp, "-0", orig_argv0, path, argv1...] */
+#define BINFMT_FLAG_OPEN    16u /* O: open target binary and pass FD via AT_EXECFD */
+
+struct binfmt_entry {
+    uint8_t  kind;
+    uint8_t  elf_class;
+    uint8_t  elf_data;
+    uint8_t  magic_len;
+    uint16_t elf_machine;
+    uint16_t magic_off;
+    uint32_t flags;
+    uint8_t  magic[BINFMT_MAX_MAGIC];
+    uint8_t  mask[BINFMT_MAX_MAGIC];
+    char     interp[CONFIG_MAX_PATH];
+};
 
 struct vdev_entry {
     char guest[CONFIG_MAX_PATH];
@@ -65,6 +89,21 @@ struct init_vma {
 /* Owner metadata (docs/OCI.md, R5): the owner database file, opened by the
  * initial loader (--owner-db PATH) and inherited at this number. */
 #define CONFIG_OWNER_DB_FD 902
+/* Shared container process table (used in userspace-exec mode where kernel
+ * /proc/<pid>/cmdline is not updated by execve). */
+#define CONFIG_PROCTAB_FD 903
+#define CONFIG_PROCTAB_SLOTS 512
+#define CONFIG_PROCTAB_BYTES (CONFIG_PROCTAB_SLOTS * 512)
+
+struct svbox_proc_entry {
+    uint32_t seq;      /* seqlock: odd while updating, even when stable */
+    int32_t  pid;      /* host PID (0 = unused) */
+    uint16_t exe_len;  /* strlen(exe) */
+    uint16_t cmd_len;  /* byte length of NUL-separated guest cmdline */
+    uint32_t _pad;
+    char     exe[128]; /* guest executable path (/proc/<pid>/exe) */
+    char     cmd[368]; /* guest cmdline (/proc/<pid>/cmdline) */
+};
 /* Copy-on-write root (docs/OCI.md, R6): read-only lower directories under
  * the root, topmost first (--lower DIR[:IMAGE], repeated); the root is upper. */
 #define CONFIG_MAX_LOWERS 8
@@ -191,6 +230,11 @@ typedef struct payload_config {
     /* --vdev GUEST:SOCK[:chr|binder]: generic userspace character-device proxies. */
     int32_t vdev_count;
     struct vdev_entry vdevs[CONFIG_MAX_VDEVS];
+    /* --binfmt MATCH:INTERP[:FLAGS]: generic userspace binfmt_misc cross-arch dispatch. */
+    int32_t binfmt_count;
+    struct binfmt_entry binfmts[CONFIG_MAX_BINFMTS];
+    /* --fault-log PATH: optional host file for synchronous fault diagnostics (empty = off). */
+    char fault_log[CONFIG_MAX_PATH];
     /* --cap-add ALL|<hex>: additional Linux capability bits added to default bounding set. */
     uint64_t extra_caps;
     /* Generic container resource governance & signal guard:
@@ -233,6 +277,22 @@ typedef struct payload_config {
      * the host's execve environment. */
     uint64_t init_env_addr;
     uint64_t init_env_size;
+    /* Pre-reserved high VA arena (>4 GiB) for svbox internal runtime mappings
+     * when compat32 guests reserve the 64-bit VA space above 4 GiB. */
+    uint64_t internal_arena_base;
+    uint64_t internal_arena_size;
+    /* Userspace-exec mode: self-re-exec loader in userspace when kernel
+     * execve(2) is unavailable, with shared process table at proctab_fd. */
+    int32_t userspace_exec;
+    int32_t proctab_fd;
+    uint64_t payload_lo;
+    uint64_t payload_hi;
+    uint64_t guest_argv0_addr;
+    uint64_t guest_argv_len;
+    uint64_t main_start_stack;
+    /* --abstract-ns TAG: prefix abstract AF_UNIX socket names ("\0<TAG>:")
+     * to isolate abstract sockets across concurrent containers on one host. */
+    char abstract_ns[24];
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
 } payload_config_t;
@@ -252,6 +312,8 @@ typedef struct svbox_handoff {
     char exec_name[CONFIG_MAX_PATH];
     int32_t exec_fd;
     int32_t exec_interp_fd;
+    int32_t exec_host_interp;
+    int32_t binfmt_exec_fd;
 } svbox_handoff_t;
 
 #endif /* PAYLOAD_CONFIG_H */

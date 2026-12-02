@@ -86,14 +86,69 @@ int is_elf_file_at(int dirfd, const char *path)
 	       ident[2] == ELFMAG2 && ident[3] == ELFMAG3;
 }
 
-/* The loader binary, re-executed for every guest exec. */
-int resolve_self_path(char *out, size_t cap)
+static int elf_matches_self(const char *path)
 {
-	ssize_t n = z_readlink("/proc/self/exe", out, cap - 1);
-	if (n <= 0)
+	extern char __ehdr_start[];
+	if (!path || path[0] != '/')
 		return 0;
-	out[n] = '\0';
+	int fd = z_openat(AT_FDCWD, path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	unsigned char hdr[sizeof(Elf_Ehdr)];
+	ssize_t n = z_read(fd, hdr, sizeof(hdr));
+	z_close(fd);
+	if (n != (ssize_t)sizeof(hdr))
+		return 0;
+	const unsigned char *self = (const unsigned char *)__ehdr_start;
+	for (size_t i = 0; i < sizeof(hdr); i++) {
+		if (hdr[i] != self[i])
+			return 0;
+	}
 	return 1;
+}
+
+/* The loader binary, re-executed for every guest exec. When started via
+ * userspace exec (no kernel execve), /proc/self/exe still names the host
+ * launcher binary; detect that against __ehdr_start and resolve from existing
+ * handoff path, AT_EXECFN, or argv[0]. */
+int resolve_self_path(char *out, size_t cap, const char *argv0,
+		      const Elf_auxv_t *auxv, int *used_uexec)
+{
+	char self_link[CONFIG_MAX_PATH];
+	if (used_uexec)
+		*used_uexec = 0;
+	ssize_t n = z_readlink("/proc/self/exe", self_link, sizeof(self_link) - 1);
+	if (n > 0) {
+		self_link[n] = '\0';
+		if (elf_matches_self(self_link)) {
+			copy_cstr(out, cap, self_link);
+			return 1;
+		}
+	}
+	if (used_uexec)
+		*used_uexec = 1;
+	if (out && out[0] == '/' && elf_matches_self(out))
+		return 1;
+	if (auxv) {
+		for (const Elf_auxv_t *a = auxv; a->a_type != AT_NULL; a++) {
+			if (a->a_type == 31 /* AT_EXECFN */ && a->a_un.a_val) {
+				const char *fn = (const char *)a->a_un.a_val;
+				if (elf_matches_self(fn)) {
+					copy_cstr(out, cap, fn);
+					return 1;
+				}
+			}
+		}
+	}
+	if (argv0 && elf_matches_self(argv0)) {
+		copy_cstr(out, cap, argv0);
+		return 1;
+	}
+	if (n > 0) {
+		copy_cstr(out, cap, self_link);
+		return 1;
+	}
+	return 0;
 }
 
 static int get_path_stat(const char *path, unsigned long long *dev_out,

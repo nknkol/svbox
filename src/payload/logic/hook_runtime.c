@@ -46,11 +46,12 @@ static long svc_cache_ftruncate(int fd, long len)
 }
 static long svc_cache_mmap_shared(int fd, size_t len)
 {
-    return raw_syscall(__NR_mmap, 0, (long)len, PROT_READ | PROT_WRITE, 0x01 /* MAP_SHARED */, fd, 0);
+    return svbox_internal_mmap(len, PROT_READ | PROT_WRITE, 0x01 /* MAP_SHARED */, fd, 0);
 }
 static long svc_cache_munmap(void *addr, size_t len)
 {
-    return raw_syscall(__NR_munmap, (long)addr, (long)len, 0, 0, 0, 0);
+    svbox_internal_munmap(addr, len);
+    return 0;
 }
 static long svc_cache_close(int fd)
 {
@@ -91,6 +92,10 @@ extern char __ehdr_start[], _end[];
 
 static int protected_add(uintptr_t lo, uintptr_t hi)
 {
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize && lo >= (uintptr_t)abase && hi <= (uintptr_t)(abase + asize))
+        return 0;
     unsigned n = __atomic_load_n(&protected_count, __ATOMIC_ACQUIRE);
     do {
         if (n >= PROTECTED_MAX) return -1;
@@ -99,6 +104,148 @@ static int protected_add(uintptr_t lo, uintptr_t hi)
     protected_lo[n] = lo;
     __atomic_store_n(&protected_hi[n], hi, __ATOMIC_RELEASE);
     return 0;
+}
+
+/* ---- High-VA internal runtime allocator (above 4 GiB) ---- */
+#define INTERNAL_ARENA_MAX_PAGES 65536u /* 256 MiB / 4 KiB */
+#define INTERNAL_ARENA_WORDS     (INTERNAL_ARENA_MAX_PAGES / 64u)
+static uint64_t g_arena_bits[INTERNAL_ARENA_WORDS];
+static volatile int g_arena_lock;
+static unsigned g_arena_rover;
+
+static inline void arena_lock(void)
+{
+    while (__atomic_test_and_set(&g_arena_lock, __ATOMIC_ACQUIRE))
+        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+}
+static inline void arena_unlock(void)
+{
+    __atomic_clear(&g_arena_lock, __ATOMIC_RELEASE);
+}
+
+static int arena_bit_get(unsigned p)
+{
+    return (int)((g_arena_bits[p >> 6] >> (p & 63)) & 1ull);
+}
+static void arena_bits_set(unsigned start, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        unsigned p = start + i;
+        g_arena_bits[p >> 6] |= (1ull << (p & 63));
+    }
+}
+static void arena_bits_clear(unsigned start, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        unsigned p = start + i;
+        g_arena_bits[p >> 6] &= ~(1ull << (p & 63));
+    }
+}
+
+static int arena_find_run_locked(unsigned total_pages, unsigned start_at, unsigned limit,
+                                 unsigned need, unsigned *out_start)
+{
+    unsigned run = 0;
+    unsigned run_start = start_at;
+    unsigned p = start_at;
+    while (p < limit) {
+        if (run == 0 && (p & 63u) == 0 && p + 64u <= limit && g_arena_bits[p >> 6] == ~0ull) {
+            p += 64u;
+            run_start = p;
+            continue;
+        }
+        if (arena_bit_get(p)) {
+            p++;
+            run = 0;
+            run_start = p;
+        } else {
+            if (run == 0)
+                run_start = p;
+            run++;
+            p++;
+            if (run == need) {
+                *out_start = run_start;
+                return 1;
+            }
+        }
+    }
+    (void)total_pages;
+    return 0;
+}
+
+long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off)
+{
+    if (!len)
+        return -22; /* -EINVAL */
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize) {
+        unsigned total_pages = (unsigned)(asize >> 12);
+        if (total_pages > INTERNAL_ARENA_MAX_PAGES)
+            total_pages = INTERNAL_ARENA_MAX_PAGES;
+        size_t need_sz = (len + 4095u) & ~(size_t)4095u;
+        unsigned need = (unsigned)(need_sz >> 12);
+        if (need > 0 && need <= total_pages) {
+            unsigned start = 0;
+            int found = 0;
+            arena_lock();
+            unsigned rov = g_arena_rover;
+            if (rov >= total_pages) rov = 0;
+            if (arena_find_run_locked(total_pages, rov, total_pages, need, &start) ||
+                (rov > 0 && arena_find_run_locked(total_pages, 0,
+                                                  (rov + need < total_pages ? rov + need : total_pages),
+                                                  need, &start))) {
+                arena_bits_set(start, need);
+                g_arena_rover = (start + need) % total_pages;
+                found = 1;
+            }
+            arena_unlock();
+            if (found) {
+                uintptr_t target = (uintptr_t)abase + ((uintptr_t)start << 12);
+                long rc = raw_syscall(__NR_mmap, (long)target, (long)need_sz, prot,
+                                      flags | 0x10 /* MAP_FIXED */, fd, off);
+                if (rc == (long)target)
+                    return rc;
+                arena_lock();
+                arena_bits_clear(start, need);
+                arena_unlock();
+                if (rc < 0 && rc > -4096)
+                    return rc;
+            }
+        }
+    }
+    return raw_syscall(__NR_mmap, 0, (long)len, prot, flags, fd, off);
+}
+
+void svbox_internal_munmap(void *addr, size_t len)
+{
+    if (!addr || !len)
+        return;
+    uintptr_t a = (uintptr_t)addr;
+    uint64_t abase = g_payload_config.internal_arena_base;
+    uint64_t asize = g_payload_config.internal_arena_size;
+    if (abase && asize && a >= (uintptr_t)abase && a < (uintptr_t)(abase + asize)) {
+        size_t sz = (len + 4095u) & ~(size_t)4095u;
+        unsigned start = (unsigned)((a - (uintptr_t)abase) >> 12);
+        unsigned count = (unsigned)(sz >> 12);
+        unsigned total_pages = (unsigned)(asize >> 12);
+        if (total_pages > INTERNAL_ARENA_MAX_PAGES)
+            total_pages = INTERNAL_ARENA_MAX_PAGES;
+        if (start < total_pages) {
+            if (count > total_pages - start)
+                count = total_pages - start;
+            /* Re-park VA slot as PROT_NONE|MAP_NORESERVE so compat32 high-VA
+             * reservations never steal it while physical pages are released. */
+            raw_syscall(__NR_mmap, (long)a, (long)((size_t)count << 12), PROT_NONE,
+                        0x02 /* MAP_PRIVATE */ | 0x20 /* MAP_ANONYMOUS */ |
+                        0x10 /* MAP_FIXED */ | 0x4000 /* MAP_NORESERVE */, -1, 0);
+            arena_lock();
+            arena_bits_clear(start, count);
+            arena_unlock();
+            return;
+        }
+    }
+    raw_syscall(__NR_munmap, (long)a, (long)len, 0, 0, 0, 0);
 }
 
 int island_note(uintptr_t base, size_t len)
@@ -142,15 +289,28 @@ struct vma_slot {
 static struct vma_slot g_vmas[VMA_TRACK_MAX];
 static unsigned g_vma_hi; /* high-water slot index */
 static int g_vma_lock;
+static uint32_t g_vma_seq; /* seqlock for lock-free fast-path checks */
+static uintptr_t g_vma_min_start = ~(uintptr_t)0;
+static uintptr_t g_vma_max_end = 0;
 
 static inline void vma_lock(void)
 {
     while (__atomic_test_and_set(&g_vma_lock, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        __asm__ volatile("yield" ::: "memory");
+    __atomic_fetch_add(&g_vma_seq, 1u, __ATOMIC_RELEASE);
 }
 static inline void vma_unlock(void)
 {
+    __atomic_fetch_add(&g_vma_seq, 1u, __ATOMIC_RELEASE);
     __atomic_clear(&g_vma_lock, __ATOMIC_RELEASE);
+}
+
+static inline void vma_note_bounds_locked(uintptr_t s, uintptr_t e)
+{
+    uintptr_t cur_min = __atomic_load_n(&g_vma_min_start, __ATOMIC_RELAXED);
+    uintptr_t cur_max = __atomic_load_n(&g_vma_max_end, __ATOMIC_RELAXED);
+    if (s < cur_min) __atomic_store_n(&g_vma_min_start, s, __ATOMIC_RELEASE);
+    if (e > cur_max) __atomic_store_n(&g_vma_max_end, e, __ATOMIC_RELEASE);
 }
 
 static void vma_remove_locked(uintptr_t u_lo, uintptr_t u_hi)
@@ -194,6 +354,31 @@ void vma_track_remove(uintptr_t start, size_t len)
     uintptr_t u_hi = (start + len + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
     if (u_hi <= u_lo)
         return;
+    /* Lock-free seqlock fast-path: anonymous JIT/heap munmaps almost never
+     * overlap tracked executable file copies. Avoid global spinlock contention. */
+    uint32_t seq0 = __atomic_load_n(&g_vma_seq, __ATOMIC_ACQUIRE);
+    if ((seq0 & 1u) == 0) {
+        uintptr_t bmin = __atomic_load_n(&g_vma_min_start, __ATOMIC_RELAXED);
+        uintptr_t bmax = __atomic_load_n(&g_vma_max_end, __ATOMIC_RELAXED);
+        if (u_hi <= bmin || u_lo >= bmax) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_vma_seq, __ATOMIC_RELAXED) == seq0)
+                return;
+        } else {
+            unsigned hi = __atomic_load_n(&g_vma_hi, __ATOMIC_RELAXED);
+            int hit = 0;
+            for (unsigned i = 0; i < hi; i++) {
+                uintptr_t e = g_vmas[i].end;
+                if (e && u_hi > g_vmas[i].start && u_lo < e) {
+                    hit = 1;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (!hit && __atomic_load_n(&g_vma_seq, __ATOMIC_RELAXED) == seq0)
+                return;
+        }
+    }
     vma_lock();
     vma_remove_locked(u_lo, u_hi);
     vma_unlock();
@@ -252,6 +437,43 @@ void vma_track_add(uintptr_t start, size_t len, uint64_t file_off, int fd)
         g_vmas[slot].is_guest_path = 0;
         g_vmas[slot].is_exec_copy = 1;
         __builtin_memcpy(g_vmas[slot].host_path, hpath, (size_t)rlen + 1);
+        vma_note_bounds_locked(u_lo, u_hi);
+    }
+    vma_unlock();
+}
+
+void vma_track_add_host(uintptr_t start, size_t len, uint64_t file_off,
+                        uint64_t dev, uint64_t ino, const char *host_path)
+{
+    if (!len || !host_path || !host_path[0])
+        return;
+    uintptr_t u_lo = start & ~(ISLAND_PAGE - 1);
+    uintptr_t u_hi = (start + len + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1);
+    if (u_hi <= u_lo)
+        return;
+    size_t plen = 0;
+    while (host_path[plen] && plen + 1 < sizeof(g_vmas[0].host_path))
+        plen++;
+
+    vma_lock();
+    vma_remove_locked(u_lo, u_hi);
+    unsigned slot = VMA_TRACK_MAX;
+    for (unsigned i = 0; i < g_vma_hi; i++) {
+        if (!g_vmas[i].end) { slot = i; break; }
+    }
+    if (slot == VMA_TRACK_MAX && g_vma_hi < VMA_TRACK_MAX)
+        slot = g_vma_hi++;
+    if (slot < VMA_TRACK_MAX) {
+        g_vmas[slot].start = u_lo;
+        g_vmas[slot].end = u_hi;
+        g_vmas[slot].file_off = file_off;
+        g_vmas[slot].dev = dev;
+        g_vmas[slot].ino = ino;
+        g_vmas[slot].is_guest_path = 0;
+        g_vmas[slot].is_exec_copy = 1;
+        __builtin_memcpy(g_vmas[slot].host_path, host_path, plen);
+        g_vmas[slot].host_path[plen] = '\0';
+        vma_note_bounds_locked(u_lo, u_hi);
     }
     vma_unlock();
 }
@@ -287,6 +509,7 @@ void vma_track_add_guest(uintptr_t start, size_t len, uint64_t file_off,
         g_vmas[slot].is_exec_copy = 0;
         __builtin_memcpy(g_vmas[slot].host_path, guest_path, plen);
         g_vmas[slot].host_path[plen] = '\0';
+        vma_note_bounds_locked(u_lo, u_hi);
     }
     vma_unlock();
 }
@@ -352,19 +575,32 @@ int vma_track_next_overlap(uintptr_t start, uintptr_t end,
     int found = 0;
     uintptr_t best_lo = 0, best_hi = 0;
     if (__atomic_load_n(&g_vma_hi, __ATOMIC_ACQUIRE) > 0) {
-        vma_lock();
-        unsigned hi = g_vma_hi;
-        for (unsigned i = 0; i < hi; i++) {
-            uintptr_t s = g_vmas[i].start, e = g_vmas[i].end;
-            if (!e || !g_vmas[i].is_exec_copy || e <= start || s >= end)
-                continue;
-            if (!found || s < best_lo || (s == best_lo && e > best_hi)) {
-                best_lo = s;
-                best_hi = e;
-                found = 1;
+        int need_lock = 1;
+        uint32_t seq0 = __atomic_load_n(&g_vma_seq, __ATOMIC_ACQUIRE);
+        if ((seq0 & 1u) == 0) {
+            uintptr_t bmin = __atomic_load_n(&g_vma_min_start, __ATOMIC_RELAXED);
+            uintptr_t bmax = __atomic_load_n(&g_vma_max_end, __ATOMIC_RELAXED);
+            if (end <= bmin || start >= bmax) {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&g_vma_seq, __ATOMIC_RELAXED) == seq0)
+                    need_lock = 0;
             }
         }
-        vma_unlock();
+        if (need_lock) {
+            vma_lock();
+            unsigned hi = g_vma_hi;
+            for (unsigned i = 0; i < hi; i++) {
+                uintptr_t s = g_vmas[i].start, e = g_vmas[i].end;
+                if (!e || !g_vmas[i].is_exec_copy || e <= start || s >= end)
+                    continue;
+                if (!found || s < best_lo || (s == best_lo && e > best_hi)) {
+                    best_lo = s;
+                    best_hi = e;
+                    found = 1;
+                }
+            }
+            vma_unlock();
+        }
     }
     uint32_t icnt = g_payload_config.init_vma_count;
     if (icnt > CONFIG_MAX_INIT_VMAS) icnt = CONFIG_MAX_INIT_VMAS;

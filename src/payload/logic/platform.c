@@ -28,16 +28,74 @@ int platform_is_harmonyos(void)
     return cached;
 }
 
+/* PR_HM_JIT is a process-wide kernel switch on HongMeng Kernel.
+ * Without reference counting, concurrent threads calling prctl(0,0)/prctl(0,1)
+ * around mprotect(PROT_EXEC) close the JIT window under each other, causing
+ * -EACCES storms and sched_yield retry loops. */
+static volatile int g_hm_jit_lock = 0;
+static unsigned int g_hm_jit_refs = 0;
+
+static inline void hm_jit_lock(void)
+{
+    while (__atomic_test_and_set(&g_hm_jit_lock, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield" ::: "memory");
+}
+
+static inline void hm_jit_unlock(void)
+{
+    __atomic_clear(&g_hm_jit_lock, __ATOMIC_RELEASE);
+}
+
+long platform_hm_jit_acquire(void)
+{
+    long rc = 0;
+    hm_jit_lock();
+    if (g_hm_jit_refs == 0) {
+        rc = raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
+        if (rc >= 0)
+            g_hm_jit_refs = 1;
+    } else {
+        g_hm_jit_refs++;
+    }
+    hm_jit_unlock();
+    return rc;
+}
+
+long platform_hm_jit_release(void)
+{
+    long rc = 0;
+    hm_jit_lock();
+    if (g_hm_jit_refs > 0) {
+        g_hm_jit_refs--;
+        if (g_hm_jit_refs == 0)
+            rc = raw_syscall(__NR_prctl, PR_HM_JIT, 0, 1, 0, 0, 0);
+    }
+    hm_jit_unlock();
+    return rc;
+}
+
 long platform_mprotect_exec(unsigned long addr, size_t len, int prot)
 {
-    int jit = (prot & 4 /* PROT_EXEC */) && platform_is_harmonyos();
-    long rc = -1;
-    for (int attempt = 0; attempt < (jit ? 32 : 1); attempt++) {
-        if (jit) raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
+    /* Fast path: try direct mprotect first. When HarmonyOS grants
+     * ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY, anonymous PROT_EXEC
+     * transitions succeed directly with zero PR_HM_JIT syscalls and zero
+     * cross-process contention across sibling container processes. */
+    long rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+    if (rc == 0)
+        return 0;
+    if (!(prot & 4 /* PROT_EXEC */) || !platform_is_harmonyos() ||
+        (rc != -13 /* -EACCES */ && rc != -22 /* -EINVAL */))
+        return rc;
+
+    /* Fallback when ALLOW_WRITABLE_CODE_MEMORY is unavailable: wrap in
+     * reference-counted PR_HM_JIT window with 32-attempt yield retry. */
+    platform_hm_jit_acquire();
+    rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+    for (int attempt = 1; (rc == -13 /* -EACCES */ || rc == -22 /* -EINVAL */) && attempt < 32; attempt++) {
+        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        raw_syscall(__NR_prctl, PR_HM_JIT, 0, 0, 0, 0, 0);
         rc = raw_syscall(__NR_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
-        if (jit) raw_syscall(__NR_prctl, PR_HM_JIT, 0, 1, 0, 0, 0);
-        if (rc >= 0) break;
-        if (jit) raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
     }
+    platform_hm_jit_release();
     return rc;
 }

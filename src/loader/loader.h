@@ -52,11 +52,14 @@ struct loader_options {
 	int exec_fd;             /* fexecve or isolated program FD */
 	int isolate;             /* --isolate: start the broker (initial loader) */
 	int exec_interp_fd;      /* isolation: the interpreter, opened by the broker */
+	int exec_host_interp;    /* --binfmt H: load target's PT_INTERP from host path */
+	int binfmt_exec_fd;      /* --binfmt O: target binary FD passed via AT_EXECFD */
 	int filter_dump;         /* --dump-filter: print the guest filter */
 	const char *cwd;         /* -w / --workdir: guest working directory */
 	int emulate_mounts;      /* --emulate-mounts: a new shared mount table */
 	const char *mount_table; /* --mount-table: a mount table file (shared by exec) */
 	const char *owner_db;    /* --owner-db: the owner database file */
+	const char *proctab;     /* --proctab: shared process table file (userspace-exec) */
 };
 
 /* devices.c: the isolation constant page (docs/ISOLATION.md, "GPU 设备"). */
@@ -85,7 +88,8 @@ int has_prefix(const char *path, const char *prefix);
 size_t join_paths(char *out, size_t cap, const char *left, size_t left_len, const char *right);
 void normalize_host_path(char *path, size_t cap);
 void mark_case_aliases(payload_config_t *cfg);
-int resolve_self_path(char *out, size_t cap);
+int resolve_self_path(char *out, size_t cap, const char *argv0,
+		      const Elf_auxv_t *auxv, int *used_uexec);
 const char *resolve_interp_path(const payload_config_t *cfg, const char *in, char *out, size_t cap);
 int is_elf_file_at(int dirfd, const char *path);
 
@@ -96,6 +100,7 @@ extern struct init_vma g_loader_vmas[CONFIG_MAX_INIT_VMAS];
 extern unsigned g_loader_vma_count;
 extern unsigned g_loader_vma_is_interp;
 extern int g_loader_no_inline_patch;
+extern int g_loader_replace_payload;
 void elf_read_headers(int fd, Elf_Ehdr *ehdr, Elf_Phdr *phdr, const char *file);
 unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 			     unsigned long payload_entry, const char *file);
@@ -128,7 +133,7 @@ void guest_filter_dump(uint32_t device_mask);
 
 /* backstop.c */
 void backstop_install(unsigned long payload_entry, int with_filter,
-		      int trap_host_sigsys, int fast_io);
+		      int trap_host_sigsys, int fast_io, int userspace_exec);
 
 int platform_is_harmonyos(void);
 int mprotect_exec(void *addr, size_t len, int prot);

@@ -50,7 +50,7 @@ static void bridge_release(Bridge *b)
             return;
         }
     if (b->deep_frames)
-        raw_syscall(__NR_munmap, (long)b->deep_frames, DEEP_FRAMES_SIZE, 0, 0, 0, 0);
+        svbox_internal_munmap(b->deep_frames, DEEP_FRAMES_SIZE);
     proot_scratch_free(b, sizeof(Bridge));
 }
 
@@ -217,7 +217,20 @@ void proot_socket_name(long number, long fd, void *address, unsigned *length,
             return;
         }
     } else memcpy(&b->address, address, *length);
-    if (b->address.sun_family == AF_UNIX && b->address.sun_path[0]) {
+    if (b->address.sun_family == AF_UNIX && !b->address.sun_path[0] &&
+        g_payload_config.abstract_ns[0]) {
+        const char *ns = g_payload_config.abstract_ns;
+        size_t ns_len = strlen(ns);
+        size_t body_len = *length - prefix - 1;
+        if (body_len > ns_len + 1 && !strncmp(b->address.sun_path + 1, ns, ns_len) &&
+            b->address.sun_path[1 + ns_len] == ':') {
+            size_t stripped_len = body_len - (ns_len + 1);
+            memmove(b->address.sun_path + 1, b->address.sun_path + 2 + ns_len, stripped_len);
+            unsigned full = (unsigned)(prefix + 1 + stripped_len);
+            memcpy(address, &b->address, full < capacity ? full : capacity);
+            *length = full;
+        }
+    } else if (b->address.sun_family == AF_UNIX && b->address.sun_path[0]) {
         size_t size = strnlen(b->address.sun_path, *length - prefix);
         memcpy(b->proc_host, b->address.sun_path, size);
         b->proc_host[size] = 0;
@@ -454,7 +467,7 @@ static bool optimism_retry(Bridge *b, struct optimism *o, long ret)
     if (ret != -ELOOP)
         return false;
     if (!o->hints) {
-        long mem = raw_syscall(__NR_mmap, 0, sizeof(*o->hints), 3, 0x22, -1, 0);
+        long mem = svbox_internal_mmap(sizeof(*o->hints), 3, 0x22, -1, 0);
         o->hints = (unsigned long)mem >= (unsigned long)-4095 ? NULL : (void *)mem;
         if (o->hints) o->hints->count = 0;
     }
@@ -468,7 +481,7 @@ static bool optimism_retry(Bridge *b, struct optimism *o, long ret)
 
 static void optimism_end(struct optimism *o)
 {
-    if (o->hints) raw_syscall(__NR_munmap, (long)o->hints, sizeof(*o->hints), 0, 0, 0, 0);
+    if (o->hints) svbox_internal_munmap(o->hints, sizeof(*o->hints));
 }
 
 static long bridge_run(long number, long args[6], const struct proot_open_origin *anchor,

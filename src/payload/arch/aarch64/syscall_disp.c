@@ -31,6 +31,39 @@ typedef struct {
 
 long raw_syscall(long sys_no, long a1, long a2, long a3, long a4, long a5, long a6);
 
+long svbox_run_getdents64(int fd, void *dirp, unsigned long count)
+{
+    long args[6] = { (long)fd, (long)dirp, (long)count, 0, 0, 0 };
+    long ret = DISPATCH(__NR_getdents64, args);
+    if (union_enabled())
+        ret = union_getdents(fd, dirp, count, ret);
+    while (ret > 0) {
+        ret = broker_hide_fds(fd, dirp, ret);
+        if (ret > 0)
+            ret = proot_proc_filter_pids(fd, dirp, ret);
+        if (ret != 0)
+            break;
+        long again[6] = { (long)fd, (long)dirp, (long)count, 0, 0, 0 };
+        ret = DISPATCH(__NR_getdents64, again);
+    }
+    if (ret > 0)
+        owners_fix_getdents(fd, dirp, ret);
+    return ret;
+}
+
+long svbox_run_ioctl(int fd, unsigned long cmd, unsigned long arg)
+{
+    long a[6] = { (long)fd, (long)cmd, (long)arg, 0, 0, 0 };
+    long ret = 0;
+    if (vdev_enabled() && vdev_fd_call(__NR_ioctl, a, &ret))
+        return ret;
+    if (net_stack_enabled() && net_stack_pre_syscall(__NR_ioctl, a, &ret))
+        return ret;
+    if (mounts_enabled() && proot_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
+        return ret;
+    return DISPATCH(__NR_ioctl, a);
+}
+
 /* Runs on a payload stack (payload_stack.c), with regs (the saved general
  * registers) on the guest's. */
 long syscall_dispatcher(long sys_no, pt_regs *regs)

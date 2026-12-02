@@ -349,10 +349,10 @@ const struct sv_net_state *net_stack_state(void)
                 ? (size_t)rep.arg0
                 : sizeof(struct sv_net_state);
             int rw = 1;
-            long addr = raw_syscall(__NR_mmap, 0, (long)sz, PROT_READ_ | PROT_WRITE_, MAP_SHARED_, mfd, 0);
+            long addr = svbox_internal_mmap(sz, PROT_READ_ | PROT_WRITE_, MAP_SHARED_, mfd, 0);
             if (addr < 0 || (unsigned long)addr >= (unsigned long)-4095) {
                 rw = 0;
-                addr = raw_syscall(__NR_mmap, 0, (long)sz, PROT_READ_, MAP_SHARED_, mfd, 0);
+                addr = svbox_internal_mmap(sz, PROT_READ_, MAP_SHARED_, mfd, 0);
             }
             raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
             if (addr >= 0 && (unsigned long)addr < (unsigned long)-4095) {
@@ -363,7 +363,7 @@ const struct sv_net_state *net_stack_state(void)
                     __atomic_store_n(&g_net_state, st, __ATOMIC_RELEASE);
                     cur = st;
                 } else {
-                    raw_syscall(__NR_munmap, addr, (long)sz, 0, 0, 0, 0);
+                    svbox_internal_munmap((void *)addr, sz);
                 }
             }
         } else if (mfd >= 0) {
@@ -439,14 +439,14 @@ static int mark_grow_locked(void)
     if (new_cap > NS_MARK_MAX_CAP) new_cap = NS_MARK_MAX_CAP;
     size_t raw_bytes = (size_t)new_cap * sizeof(struct ns_mark_slot);
     size_t map_bytes = (raw_bytes + 4095u) & ~(size_t)4095u;
-    long addr = raw_syscall(__NR_mmap, 0, (long)map_bytes, PROT_READ_ | PROT_WRITE_,
-                            MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
+    long addr = svbox_internal_mmap(map_bytes, PROT_READ_ | PROT_WRITE_,
+                                    MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
     if (addr < 0 || (unsigned long)addr >= (unsigned long)-4095)
         return -1;
     struct ns_mark_slot *ntbl = (struct ns_mark_slot *)addr;
     memcpy(ntbl, g_mark_fds, (size_t)g_mark_cap * sizeof(struct ns_mark_slot));
     if (g_mark_fds != g_mark_inline && g_mark_mmap_bytes > 0)
-        raw_syscall(__NR_munmap, (long)g_mark_fds, (long)g_mark_mmap_bytes, 0, 0, 0, 0);
+        svbox_internal_munmap(g_mark_fds, g_mark_mmap_bytes);
     g_mark_fds = ntbl;
     g_mark_cap = new_cap;
     g_mark_mmap_bytes = map_bytes;

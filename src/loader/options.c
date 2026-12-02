@@ -5,6 +5,7 @@
 #include <asm/unistd.h>
 #include "loader.h"
 #include "vdev_proto.h"
+#include "binfmt_match.h"
 
 static int is(const char *arg, const char *name)
 {
@@ -230,6 +231,142 @@ static void pass_fd(payload_config_t *cfg, const char *v)
 	p->ino = st.st_ino;
 }
 
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static size_t parse_hex_bytes(const char *s, size_t len, uint8_t *out, size_t cap)
+{
+	if (len == 0 || (len & 1) != 0)
+		z_errx(1, "--binfmt hex string must be non-empty and even length");
+	size_t n = len / 2;
+	if (n > cap)
+		z_errx(1, "--binfmt magic exceeds %u bytes", (unsigned)cap);
+	for (size_t i = 0; i < n; i++) {
+		int hi = hex_nibble(s[i * 2]);
+		int lo = hex_nibble(s[i * 2 + 1]);
+		if (hi < 0 || lo < 0)
+			z_errx(1, "--binfmt invalid hex byte");
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return n;
+}
+
+static void add_binfmt(payload_config_t *cfg, const char *spec)
+{
+	if (cfg->binfmt_count >= CONFIG_MAX_BINFMTS)
+		z_errx(1, "too many --binfmt entries (max %d)", CONFIG_MAX_BINFMTS);
+	const char *c1 = z_strchr(spec, ':');
+	if (!c1 || c1 == spec || !c1[1])
+		z_errx(1, "--binfmt needs MATCH:INTERP[:FLAGS]");
+	const char *c2 = z_strchr(c1 + 1, ':');
+	size_t mlen = (size_t)(c1 - spec);
+	size_t ilen = c2 ? (size_t)(c2 - (c1 + 1)) : z_strlen(c1 + 1);
+	if (c1[1] != '/' || ilen == 0 || ilen >= CONFIG_MAX_PATH)
+		z_errx(1, "--binfmt interpreter must be an absolute path");
+
+	struct binfmt_entry *be = &cfg->binfmts[cfg->binfmt_count];
+	z_memset(be, 0, sizeof(*be));
+
+	if (mlen > 6 && z_strncmp(spec, "magic@", 6) == 0) {
+		be->kind = BINFMT_KIND_MAGIC;
+		const char *p = spec + 6;
+		const char *mend = spec + mlen;
+		const char *eq = NULL;
+		for (const char *q = p; q < mend; q++) {
+			if (*q == '=') { eq = q; break; }
+		}
+		if (!eq || eq == p || eq + 1 >= mend)
+			z_errx(1, "--binfmt magic syntax: magic@OFFSET=HEX[/MASK_HEX]");
+		unsigned long off = 0;
+		for (const char *q = p; q < eq; q++) {
+			if (*q < '0' || *q > '9' || off > 254)
+				z_errx(1, "--binfmt invalid magic offset");
+			off = off * 10 + (unsigned long)(*q - '0');
+		}
+		if (off >= 255)
+			z_errx(1, "--binfmt magic offset out of range (0..254)");
+		be->magic_off = (uint16_t)off;
+		const char *slash = NULL;
+		for (const char *q = eq + 1; q < mend; q++) {
+			if (*q == '/') { slash = q; break; }
+		}
+		size_t hex_len = slash ? (size_t)(slash - (eq + 1)) : (size_t)(mend - (eq + 1));
+		size_t nbytes = parse_hex_bytes(eq + 1, hex_len, be->magic, BINFMT_MAX_MAGIC);
+		if (off + nbytes > 255)
+			z_errx(1, "--binfmt magic extends past 255-byte header");
+		be->magic_len = (uint8_t)nbytes;
+		if (slash) {
+			size_t mask_len = (size_t)(mend - (slash + 1));
+			size_t nm = parse_hex_bytes(slash + 1, mask_len, be->mask, BINFMT_MAX_MAGIC);
+			if (nm != nbytes)
+				z_errx(1, "--binfmt mask length must match magic length");
+		} else {
+			z_memset(be->mask, 0xff, nbytes);
+		}
+	} else {
+		be->kind = BINFMT_KIND_ELF;
+		if ((mlen == 3 && z_strncmp(spec, "arm", 3) == 0) ||
+		    (mlen == 5 && z_strncmp(spec, "arm32", 5) == 0) ||
+		    (mlen == 5 && z_strncmp(spec, "armel", 5) == 0) ||
+		    (mlen == 5 && z_strncmp(spec, "armhf", 5) == 0)) {
+			be->elf_class = SVBOX_ELFCLASS32;
+			be->elf_data = SVBOX_ELFDATA2LSB;
+			be->elf_machine = SVBOX_EM_ARM;
+		} else if (mlen == 5 && z_strncmp(spec, "armeb", 5) == 0) {
+			be->elf_class = SVBOX_ELFCLASS32;
+			be->elf_data = SVBOX_ELFDATA2MSB;
+			be->elf_machine = SVBOX_EM_ARM;
+		} else if ((mlen == 6 && z_strncmp(spec, "x86_64", 6) == 0) ||
+			   (mlen == 5 && z_strncmp(spec, "amd64", 5) == 0)) {
+			be->elf_class = SVBOX_ELFCLASS64;
+			be->elf_data = SVBOX_ELFDATA2LSB;
+			be->elf_machine = SVBOX_EM_X86_64;
+		} else if ((mlen == 4 && z_strncmp(spec, "i386", 4) == 0) ||
+			   (mlen == 3 && z_strncmp(spec, "x86", 3) == 0)) {
+			be->elf_class = SVBOX_ELFCLASS32;
+			be->elf_data = SVBOX_ELFDATA2LSB;
+			be->elf_machine = SVBOX_EM_386;
+		} else if (mlen == 7 && z_strncmp(spec, "riscv64", 7) == 0) {
+			be->elf_class = SVBOX_ELFCLASS64;
+			be->elf_data = SVBOX_ELFDATA2LSB;
+			be->elf_machine = SVBOX_EM_RISCV;
+		} else if (mlen == 7 && z_strncmp(spec, "riscv32", 7) == 0) {
+			be->elf_class = SVBOX_ELFCLASS32;
+			be->elf_data = SVBOX_ELFDATA2LSB;
+			be->elf_machine = SVBOX_EM_RISCV;
+		} else {
+			z_errx(1, "--binfmt unknown match arch (use arm|x86_64|i386|riscv64|riscv32|magic@...)");
+		}
+	}
+
+	uint32_t flags = 0;
+	if (c2) {
+		for (const char *f = c2 + 1; *f; f++) {
+			if (*f == 'H') flags |= BINFMT_FLAG_HOST;
+			else if (*f == 'G') flags |= BINFMT_FLAG_GUEST;
+			else if (*f == 'P') flags |= BINFMT_FLAG_PRESERVE;
+			else if (*f == '0') flags |= BINFMT_FLAG_ARGV0;
+			else if (*f == 'O') flags |= BINFMT_FLAG_OPEN;
+			else z_errx(1, "--binfmt unknown flag '%c' (expect H|G|P|0|O)", *f);
+		}
+	}
+	if ((flags & BINFMT_FLAG_HOST) && (flags & BINFMT_FLAG_GUEST))
+		z_errx(1, "--binfmt flags H and G are mutually exclusive");
+	if ((flags & BINFMT_FLAG_PRESERVE) && (flags & BINFMT_FLAG_ARGV0))
+		z_errx(1, "--binfmt flags P and 0 are mutually exclusive");
+	if (!(flags & (BINFMT_FLAG_HOST | BINFMT_FLAG_GUEST)))
+		flags |= BINFMT_FLAG_HOST;
+	be->flags = flags;
+	z_memcpy(be->interp, c1 + 1, ilen);
+	be->interp[ilen] = '\0';
+	cfg->binfmt_count++;
+}
+
 static int has_nul(const char *s, size_t cap)
 {
 	for (size_t i = 0; i < cap; i++)
@@ -273,6 +410,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    hc->owner_count < 0 || hc->owner_count > CONFIG_OWNERS ||
 	    hc->passed_count < 0 || hc->passed_count > CONFIG_MAX_PASSED_FDS ||
 	    hc->vdev_count < 0 || hc->vdev_count > CONFIG_MAX_VDEVS ||
+	    hc->binfmt_count < 0 || hc->binfmt_count > CONFIG_MAX_BINFMTS ||
 	    hc->fake_group_count < -1 || hc->fake_group_count > 32)
 		z_errx(1, "invalid child handoff bounds");
 
@@ -288,6 +426,8 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->mount_scratch, sizeof(hc->mount_scratch)) ||
 	    !has_nul(hc->net_peers, sizeof(hc->net_peers)) ||
 	    !has_nul(hc->net_sock, sizeof(hc->net_sock)) ||
+	    !has_nul(hc->fault_log, sizeof(hc->fault_log)) ||
+	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
 	    !has_nul(g_handoff.exec_target, sizeof(g_handoff.exec_target)) ||
 	    !has_nul(g_handoff.exec_path, sizeof(g_handoff.exec_path)) ||
 	    !has_nul(g_handoff.exec_exe, sizeof(g_handoff.exec_exe)) ||
@@ -309,6 +449,12 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 		if (!has_nul(hc->vdevs[i].guest, sizeof(hc->vdevs[i].guest)) ||
 		    !has_nul(hc->vdevs[i].sock, sizeof(hc->vdevs[i].sock)))
 			z_errx(1, "unterminated vdev in child handoff");
+	}
+	for (int i = 0; i < hc->binfmt_count; i++) {
+		if (!has_nul(hc->binfmts[i].interp, sizeof(hc->binfmts[i].interp)) ||
+		    hc->binfmts[i].interp[0] != '/' ||
+		    hc->binfmts[i].magic_len > BINFMT_MAX_MAGIC)
+			z_errx(1, "invalid binfmt entry in child handoff");
 	}
 	if (hc->mount_access_observe[0]) {
 		size_t n = z_strlen(hc->mount_access_observe);
@@ -337,6 +483,8 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	opt->exec_name = g_handoff.exec_name[0] ? g_handoff.exec_name : NULL;
 	opt->exec_fd = g_handoff.exec_fd;
 	opt->exec_interp_fd = g_handoff.exec_interp_fd;
+	opt->exec_host_interp = g_handoff.exec_host_interp ? 1 : 0;
+	opt->binfmt_exec_fd = g_handoff.binfmt_exec_fd;
 }
 
 void options_print_help(int fd)
@@ -407,6 +555,8 @@ void options_print_help(int fd)
 		"  --net-sock PATH                Userspace virtual network & TUN daemon socket\n"
 		"\n"
 		"Advanced:\n"
+		"  --binfmt MATCH:INTERP[:FLAGS]  Cross-arch / binfmt_misc dispatch (MATCH: arm|x86_64|i386|riscv64|riscv32|magic@OFF=HEX[/MASK]; FLAGS: H|G|P|0)\n"
+		"  --fault-log FILE               Append diagnostic sync fault records (SIGSEGV/SIGILL/SIGBUS) to host FILE\n"
 		"  --payload FILE                 Load an external payload binary instead of the embedded one\n"
 		"  --dump-filter                  Print compiled isolation seccomp BPF program and exit\n";
 	z_fdprintf(fd, "%s", help);
@@ -426,6 +576,7 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	z_memset(opt, 0, sizeof(*opt));
 	opt->exec_fd = -1;
 	opt->exec_interp_fd = -1;
+	opt->binfmt_exec_fd = -1;
 	opt->target = argc;
 	z_memset(cfg, 0, sizeof(*cfg));
 	cfg->mode = CONFIG_MODE_COMPAT;
@@ -435,6 +586,7 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	cfg->loader_fd = -1;
 	cfg->mount_table_fd = -1;
 	cfg->owner_db_fd = -1;
+	cfg->proctab_fd = -1;
 	cfg->nice_val = 0x7fffffff;
 	cfg->sched_policy = -1;
 
@@ -551,6 +703,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			cfg->seccomp_backstop = 1;
 		} else if (is(arg, "--trap-sigsys")) {
 			cfg->trap_sigsys = 1;
+		} else if (is(arg, "--userspace-exec")) {
+			cfg->userspace_exec = 1;
 		} else if (is(arg, "--no-inline-patch")) {
 			cfg->no_inline_patch_all = 1;
 			cfg->seccomp_backstop = 1;
@@ -620,16 +774,21 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			copy_cstr(cfg->glue_dir, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--owner-db")) {
 			opt->owner_db = value(argc, argv, &i);
+		} else if (is(arg, "--proctab")) {
+			opt->proctab = value(argc, argv, &i);
+		} else if (is(arg, "--abstract-ns")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || z_strlen(v) >= sizeof(cfg->abstract_ns))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->abstract_ns, sizeof(cfg->abstract_ns), v);
 		} else if (is(arg, "--vdev")) {
 			const char *spec = value(argc, argv, &i);
 			const char *c1 = z_strchr(spec, ':');
-			if (!c1 || c1 == spec || !c1[1])
-				z_errx(1, "--vdev needs GUEST:SOCK[:chr|binder]");
+			if (!c1 || c1 == spec)
+				z_errx(1, "--vdev needs GUEST:SOCK[:chr|binder|tun|compat32]");
 			const char *c2 = z_strchr(c1 + 1, ':');
 			size_t glen = (size_t)(c1 - spec);
 			size_t slen = c2 ? (size_t)(c2 - (c1 + 1)) : z_strlen(c1 + 1);
-			if (spec[0] != '/' || c1[1] != '/' || glen >= CONFIG_MAX_PATH || slen == 0 || slen >= CONFIG_MAX_PATH)
-				z_errx(1, "--vdev needs absolute GUEST and SOCK paths");
 			int32_t vtype = VDEV_TYPE_CHR;
 			if (c2) {
 				if (is(c2 + 1, "chr"))
@@ -638,15 +797,22 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 					vtype = VDEV_TYPE_BINDER;
 				else if (is(c2 + 1, "tun"))
 					vtype = VDEV_TYPE_TUN;
+				else if (is(c2 + 1, "compat32"))
+					vtype = VDEV_TYPE_COMPAT32;
 				else
-					z_errx(1, "invalid --vdev type %s (expect chr|binder|tun)", c2 + 1);
+					z_errx(1, "invalid --vdev type %s (expect chr|binder|tun|compat32)", c2 + 1);
 			}
+			if (spec[0] != '/' || glen >= CONFIG_MAX_PATH || slen >= CONFIG_MAX_PATH)
+				z_errx(1, "--vdev needs absolute GUEST path");
+			if (vtype != VDEV_TYPE_COMPAT32 && (slen == 0 || c1[1] != '/'))
+				z_errx(1, "--vdev needs absolute GUEST and SOCK paths");
 			if (cfg->vdev_count >= CONFIG_MAX_VDEVS)
 				z_errx(1, "too many --vdev entries");
 			struct vdev_entry *ve = &cfg->vdevs[cfg->vdev_count++];
 			z_memcpy(ve->guest, spec, glen);
 			ve->guest[glen] = '\0';
-			z_memcpy(ve->sock, c1 + 1, slen);
+			if (slen > 0)
+				z_memcpy(ve->sock, c1 + 1, slen);
 			ve->sock[slen] = '\0';
 			ve->type = vtype;
 		} else if (is(arg, "-w") || is(arg, "--workdir")) {
@@ -742,6 +908,13 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
 				z_errx(1, "--net-sock needs an absolute host socket path");
 			copy_cstr(cfg->net_sock, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--binfmt")) {
+			add_binfmt(cfg, value(argc, argv, &i));
+		} else if (is(arg, "--fault-log")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--fault-log needs an absolute host path");
+			copy_cstr(cfg->fault_log, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--log-level")) {
 			cfg->log_level = (int32_t)number(value(argc, argv, &i), LOG_LEVEL_DEBUG, "log level");
 		} else if (is(arg, "--payload")) {
