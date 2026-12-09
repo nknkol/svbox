@@ -427,6 +427,10 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->net_peers, sizeof(hc->net_peers)) ||
 	    !has_nul(hc->net_sock, sizeof(hc->net_sock)) ||
 	    !has_nul(hc->fault_log, sizeof(hc->fault_log)) ||
+	    !has_nul(hc->ro_file_map, sizeof(hc->ro_file_map)) ||
+	    !has_nul(hc->exec_deny_log, sizeof(hc->exec_deny_log)) ||
+	    !has_nul(hc->hybrid_bridge, sizeof(hc->hybrid_bridge)) ||
+	    !has_nul(hc->hybrid_rpc_sock, sizeof(hc->hybrid_rpc_sock)) ||
 	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
 	    !has_nul(g_handoff.exec_target, sizeof(g_handoff.exec_target)) ||
 	    !has_nul(g_handoff.exec_path, sizeof(g_handoff.exec_path)) ||
@@ -557,6 +561,7 @@ void options_print_help(int fd)
 		"Advanced:\n"
 		"  --binfmt MATCH:INTERP[:FLAGS]  Cross-arch / binfmt_misc dispatch (MATCH: arm|x86_64|i386|riscv64|riscv32|magic@OFF=HEX[/MASK]; FLAGS: H|G|P|0)\n"
 		"  --fault-log FILE               Append diagnostic sync fault records (SIGSEGV/SIGILL/SIGBUS) to host FILE\n"
+		"  --ro-file-map FILE             Read-only file overlay manifest (TSV lines: <guest>\\t<host>)\n"
 		"  --payload FILE                 Load an external payload binary instead of the embedded one\n"
 		"  --dump-filter                  Print compiled isolation seccomp BPF program and exit\n";
 	z_fdprintf(fd, "%s", help);
@@ -915,10 +920,65 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
 				z_errx(1, "--fault-log needs an absolute host path");
 			copy_cstr(cfg->fault_log, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--ro-file-map")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--ro-file-map needs an absolute host path");
+			copy_cstr(cfg->ro_file_map, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--ro-exec-policy")) {
+			const char *v = value(argc, argv, &i);
+			if (is(v, "compat"))
+				cfg->ro_exec_policy = 0;
+			else if (is(v, "strict"))
+				cfg->ro_exec_policy = 1;
+			else if (is(v, "hybrid"))
+				cfg->ro_exec_policy = 2;
+			else
+				z_errx(1, "invalid --ro-exec-policy %s (expect compat|strict|hybrid)", v);
+		} else if (is(arg, "--exec-deny-log")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--exec-deny-log needs an absolute host path");
+			copy_cstr(cfg->exec_deny_log, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--hybrid-bridge")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--hybrid-bridge needs an absolute host path");
+			copy_cstr(cfg->hybrid_bridge, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--hybrid-rpc-sock")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--hybrid-rpc-sock needs an absolute host path");
+			copy_cstr(cfg->hybrid_rpc_sock, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--hybrid-arena-gb")) {
+			cfg->hybrid_arena_gb = (uint32_t)number(value(argc, argv, &i), 4ul, "--hybrid-arena-gb");
+		} else if (is(arg, "--hybrid-arena-min-uid")) {
+			cfg->hybrid_arena_min_uid = (uint32_t)number(value(argc, argv, &i), 0xfffffffful, "--hybrid-arena-min-uid");
+		} else if (is(arg, "--hybrid-arena-base")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] == '0' && (v[1] == 'x' || v[1] == 'X'))
+				v += 2;
+			if (!*v)
+				z_errx(1, "invalid --hybrid-arena-base");
+			uint64_t bv = 0;
+			for (; *v; v++) {
+				uint64_t d;
+				if (*v >= '0' && *v <= '9') d = (uint64_t)(*v - '0');
+				else if (*v >= 'a' && *v <= 'f') d = (uint64_t)(*v - 'a' + 10);
+				else if (*v >= 'A' && *v <= 'F') d = (uint64_t)(*v - 'A' + 10);
+				else z_errx(1, "invalid hex in --hybrid-arena-base");
+				bv = (bv << 4) | d;
+			}
+			if ((bv & 0xffffffffull) != 0)
+				z_errx(1, "--hybrid-arena-base must be 4 GiB aligned");
+			cfg->hybrid_arena_base = bv;
 		} else if (is(arg, "--log-level")) {
 			cfg->log_level = (int32_t)number(value(argc, argv, &i), LOG_LEVEL_DEBUG, "log level");
 		} else if (is(arg, "--payload")) {
-			opt->payload = value(argc, argv, &i);
+			const char *v = value(argc, argv, &i);
+			opt->payload = v;
+			if (v[0] == '/' && z_strlen(v) < CONFIG_MAX_PATH)
+				copy_cstr(cfg->payload_path, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--dump-filter")) {
 			opt->filter_dump = 1;
 		} else {

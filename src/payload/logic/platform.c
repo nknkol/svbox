@@ -2,6 +2,7 @@
 #include <asm/unistd.h>
 #include "elf_abi.h"
 #include "platform.h"
+#include "sigsafe_lock.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
@@ -32,18 +33,17 @@ int platform_is_harmonyos(void)
  * Without reference counting, concurrent threads calling prctl(0,0)/prctl(0,1)
  * around mprotect(PROT_EXEC) close the JIT window under each other, causing
  * -EACCES storms and sched_yield retry loops. */
-static volatile int g_hm_jit_lock = 0;
+static struct svbox_sigsafe_lock g_hm_jit_lock;
 static unsigned int g_hm_jit_refs = 0;
 
 static inline void hm_jit_lock(void)
 {
-    while (__atomic_test_and_set(&g_hm_jit_lock, __ATOMIC_ACQUIRE))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_hm_jit_lock);
 }
 
 static inline void hm_jit_unlock(void)
 {
-    __atomic_clear(&g_hm_jit_lock, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_hm_jit_lock);
 }
 
 long platform_hm_jit_acquire(void)

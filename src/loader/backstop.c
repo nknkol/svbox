@@ -76,18 +76,48 @@ static void loader_sigsys_handler(int sig, siginfo_t *si, void *ucontext)
 	unsigned long *regs = (unsigned long *)uc->uc_mcontext.regs;
 	if (si->si_errno == BACKSTOP_TRAP_DATA) {
 		unsigned long nr = (unsigned)regs[8];
-		/* In userspace-exec mode, non-thread CLONE_VFORK is trapped so
-		 * the child gets its own COW address space instead of sharing
-		 * mm_struct with the parent across a userspace self-re-exec. */
-		if (nr == __NR_clone && (regs[0] & 0x4000ul /* CLONE_VFORK */) &&
-		    !(regs[0] & 0x10000ul /* CLONE_THREAD */)) {
+		/* Handle trapped non-thread clone (CLONE_VFORK downgrade in userspace-exec
+		 * mode, or fork() post-clone detachment when managed low-VA arena is active). */
+		if (nr == __NR_clone && !(regs[0] & 0x10000ul /* CLONE_THREAD */)) {
 			unsigned long orig_stack = regs[1];
-			unsigned long new_flags = regs[0] & ~(0x100ul /* CLONE_VM */ | 0x4000ul /* CLONE_VFORK */);
+			unsigned long new_flags = regs[0];
+			if (new_flags & 0x4000ul /* CLONE_VFORK */)
+				new_flags &= ~(0x100ul /* CLONE_VM */ | 0x4000ul /* CLONE_VFORK */);
+			int sync_fds[2] = {-1, -1};
+			int need_arena_sync = 0;
+			if (!(new_flags & 0x100ul /* CLONE_VM */) && g_payload_entry) {
+				unsigned long qregs[9] = {
+					SVBOX_PR_POST_FORK_ARENA, (unsigned long)-1L, 0, 0, 0, 0, 0, 0, __NR_prctl
+				};
+				if (backstop_call(g_payload_entry, qregs) > 0 &&
+				    z_syscall(__NR_pipe2, (long)sync_fds, 0x80000 /* O_CLOEXEC */, 0, 0, 0) == 0) {
+					need_arena_sync = 1;
+				}
+			}
 			long ret = z_syscall(__NR_clone, (long)new_flags, 0,
 					     (long)regs[2], (long)regs[3], (long)regs[4], 0);
 			regs[0] = (unsigned long)ret;
-			if (ret == 0 && orig_stack != 0)
-				uc->uc_mcontext.sp = orig_stack;
+			if (ret == 0) {
+				if (orig_stack != 0)
+					uc->uc_mcontext.sp = orig_stack;
+				if (need_arena_sync) {
+					z_syscall(__NR_close, sync_fds[0], 0, 0, 0, 0, 0);
+					unsigned long aregs[9] = {
+						SVBOX_PR_POST_FORK_ARENA, new_flags, 0, 0, 0, 0, 0, 0, __NR_prctl
+					};
+					backstop_call(g_payload_entry, aregs);
+					char done = '1';
+					z_syscall(__NR_write, sync_fds[1], (long)&done, 1, 0, 0, 0);
+					z_syscall(__NR_close, sync_fds[1], 0, 0, 0, 0, 0);
+				}
+			} else if (need_arena_sync) {
+				z_syscall(__NR_close, sync_fds[1], 0, 0, 0, 0, 0);
+				if (ret > 0) {
+					char done = 0;
+					z_syscall(__NR_read, sync_fds[0], (long)&done, 1, 0, 0, 0);
+				}
+				z_syscall(__NR_close, sync_fds[0], 0, 0, 0, 0, 0);
+			}
 			return;
 		}
 		long ret = backstop_call(g_payload_entry, regs);
@@ -127,7 +157,7 @@ static void loader_sigsys_handler(int sig, siginfo_t *si, void *ucontext)
 	die_of_signal(sig);
 }
 
-static int backstop_filter(int fast_io, int userspace_exec)
+static int backstop_filter(int fast_io, int userspace_exec, int managed_arena)
 {
 	unsigned long ranges[2][2] = {{(unsigned long)__ehdr_start, (unsigned long)_end},
 				      {g_payload_lo, g_payload_hi}};
@@ -235,50 +265,54 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		f[mp_3f].jt  = (unsigned char)(mp_after - mp_3f - 1);
 
 		/* P0-2b: plain non-exec anonymous mmap(NULL, len < 256 MiB, !PROT_EXEC,
-		 * MAP_PRIVATE|MAP_ANONYMOUS [| MAP_NORESERVE], -1, 0). */
-		BPF(0x20, 0, 0, 0);           /* ld nr */
-		int ma_nr = n;
-		BPF(0x15, 0, 0, 222);         /* jeq __NR_mmap -> next, else after */
-		BPF(0x20, 0, 0, 16);          /* ld args[0].lo (addr) */
-		int ma_a0l = n;
-		BPF(0x15, 0, 0, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 20);          /* ld args[0].hi */
-		int ma_a0h = n;
-		BPF(0x15, 0, 0, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len) */
-		int ma_a1h = n;
-		BPF(0x15, 0, 0, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 24);          /* ld args[1].lo (len) */
-		int ma_a1l = n;
-		BPF(0x35, 0, 0, 0x10000000u); /* jge 256 MiB -> after */
-		BPF(0x20, 0, 0, 36);          /* ld args[2].hi (prot) */
-		int ma_a2h = n;
-		BPF(0x15, 0, 0, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
-		int ma_a2l = n;
-		BPF(0x45, 0, 0, 4u);          /* jset PROT_EXEC -> after */
-		BPF(0x20, 0, 0, 44);          /* ld args[3].hi (flags) */
-		int ma_a3h = n;
-		BPF(0x15, 0, 0, 0);           /* jeq 0 */
-		BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
-		BPF(0x15, 1, 0, 0x22u);       /* jeq MAP_PRIVATE|MAP_ANONYMOUS -> skip next */
-		int ma_a3l2 = n;
-		BPF(0x15, 0, 0, 0x4022u);     /* jeq MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE */
-		BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
-		int ma_a4l = n;
-		BPF(0x15, 0, 0, 0xffffffffu); /* jeq -1 */
-		BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
-		int ma_after = n;
-		f[ma_nr].jf   = (unsigned char)(ma_after - ma_nr - 1);
-		f[ma_a0l].jf  = (unsigned char)(ma_after - ma_a0l - 1);
-		f[ma_a0h].jf  = (unsigned char)(ma_after - ma_a0h - 1);
-		f[ma_a1h].jf  = (unsigned char)(ma_after - ma_a1h - 1);
-		f[ma_a1l].jt  = (unsigned char)(ma_after - ma_a1l - 1);
-		f[ma_a2h].jf  = (unsigned char)(ma_after - ma_a2h - 1);
-		f[ma_a2l].jt  = (unsigned char)(ma_after - ma_a2l - 1);
-		f[ma_a3h].jf  = (unsigned char)(ma_after - ma_a3h - 1);
-		f[ma_a3l2].jf = (unsigned char)(ma_after - ma_a3l2 - 1);
-		f[ma_a4l].jf  = (unsigned char)(ma_after - ma_a4l - 1);
+		 * MAP_PRIVATE|MAP_ANONYMOUS [| MAP_NORESERVE], -1, 0).
+		 * Disabled when managed low-VA arena is active so anonymous mappings
+		 * route through dispatch.c into the shared low-VA memfd window. */
+		if (!managed_arena) {
+			BPF(0x20, 0, 0, 0);           /* ld nr */
+			int ma_nr = n;
+			BPF(0x15, 0, 0, 222);         /* jeq __NR_mmap -> next, else after */
+			BPF(0x20, 0, 0, 16);          /* ld args[0].lo (addr) */
+			int ma_a0l = n;
+			BPF(0x15, 0, 0, 0);           /* jeq 0 */
+			BPF(0x20, 0, 0, 20);          /* ld args[0].hi */
+			int ma_a0h = n;
+			BPF(0x15, 0, 0, 0);           /* jeq 0 */
+			BPF(0x20, 0, 0, 28);          /* ld args[1].hi (len) */
+			int ma_a1h = n;
+			BPF(0x15, 0, 0, 0);           /* jeq 0 */
+			BPF(0x20, 0, 0, 24);          /* ld args[1].lo (len) */
+			int ma_a1l = n;
+			BPF(0x35, 0, 0, 0x10000000u); /* jge 256 MiB -> after */
+			BPF(0x20, 0, 0, 36);          /* ld args[2].hi (prot) */
+			int ma_a2h = n;
+			BPF(0x15, 0, 0, 0);           /* jeq 0 */
+			BPF(0x20, 0, 0, 32);          /* ld args[2].lo (prot) */
+			int ma_a2l = n;
+			BPF(0x45, 0, 0, 4u);          /* jset PROT_EXEC -> after */
+			BPF(0x20, 0, 0, 44);          /* ld args[3].hi (flags) */
+			int ma_a3h = n;
+			BPF(0x15, 0, 0, 0);           /* jeq 0 */
+			BPF(0x20, 0, 0, 40);          /* ld args[3].lo (flags) */
+			BPF(0x15, 1, 0, 0x22u);       /* jeq MAP_PRIVATE|MAP_ANONYMOUS -> skip next */
+			int ma_a3l2 = n;
+			BPF(0x15, 0, 0, 0x4022u);     /* jeq MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE */
+			BPF(0x20, 0, 0, 48);          /* ld args[4].lo (fd) */
+			int ma_a4l = n;
+			BPF(0x15, 0, 0, 0xffffffffu); /* jeq -1 */
+			BPF(0x06, 0, 0, 0x7fff0000u); /* ret ALLOW */
+			int ma_after = n;
+			f[ma_nr].jf   = (unsigned char)(ma_after - ma_nr - 1);
+			f[ma_a0l].jf  = (unsigned char)(ma_after - ma_a0l - 1);
+			f[ma_a0h].jf  = (unsigned char)(ma_after - ma_a0h - 1);
+			f[ma_a1h].jf  = (unsigned char)(ma_after - ma_a1h - 1);
+			f[ma_a1l].jt  = (unsigned char)(ma_after - ma_a1l - 1);
+			f[ma_a2h].jf  = (unsigned char)(ma_after - ma_a2h - 1);
+			f[ma_a2l].jt  = (unsigned char)(ma_after - ma_a2l - 1);
+			f[ma_a3h].jf  = (unsigned char)(ma_after - ma_a3h - 1);
+			f[ma_a3l2].jf = (unsigned char)(ma_after - ma_a3l2 - 1);
+			f[ma_a4l].jf  = (unsigned char)(ma_after - ma_a4l - 1);
+		}
 
 		/* Stackless thread-exit teardown: mmap(addr, len, PROT_NONE,
 		 * MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_NORESERVE, -1, 0) outside
@@ -423,7 +457,7 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		131, /* tgkill */
 		130, /* tkill */
 		132, /* sigaltstack */
-		133, /* rt_sigsuspend */
+		/* 133 rt_sigsuspend trapped so integrity.c keeps SIGSYS/SIGSEGV unblocked */
 		136, /* rt_sigpending */
 		137, /* rt_sigtimedwait */
 		120, /* sched_getparam */
@@ -431,8 +465,8 @@ static int backstop_filter(int fast_io, int userspace_exec)
 		140, /* setpriority */
 		141, /* getpriority */
 		165, /* getrusage */
-		260, /* wait4 */
 		95,  /* waitid */
+		260, /* wait4 */
 		220, /* clone */
 		128, /* restart_syscall */
 		93,  /* exit */
@@ -440,21 +474,41 @@ static int backstop_filter(int fast_io, int userspace_exec)
 	};
 	int cold_start = n;
 	for (unsigned i = 0; i < sizeof(cold_allowed) / sizeof(cold_allowed[0]); i++) {
-		if (userspace_exec && cold_allowed[i] == 220 /* clone */)
+		if ((userspace_exec || managed_arena) && cold_allowed[i] == 220 /* clone */)
 			continue;
 		BPF(0x15, 0, 0, cold_allowed[i]);
 	}
 	int cold_end = n;
 
 	int clone_allow_idx = -1;
-	if (userspace_exec) {
+	if (userspace_exec || managed_arena) {
 		BPF(0x20, 0, 0, 0);        /* ld nr */
-		BPF(0x15, 0, 4, 220);      /* jeq __NR_clone, +0, skip 4 */
-		BPF(0x20, 0, 0, 16);       /* ld args[0].lo (clone flags) */
-		BPF(0x45, 0, 1, 0x4000u);  /* jset CLONE_VFORK -> next, else allow */
-		BPF(0x45, 0, 1, 0x10000u); /* jset CLONE_THREAD -> allow, else trap */
-		clone_allow_idx = n;
-		BPF(0x05, 0, 0, 0);        /* jmp allow_idx (patched below) */
+		if (managed_arena && !userspace_exec) {
+			/* Allow CLONE_VM (threads, vfork, shared-mm clone) directly so
+			 * shared-address-space clones never lose their child_stack; trap
+			 * only fork() (!(flags & CLONE_VM)) so child detaches from the
+			 * shared low-VA arena before touching memory. */
+			BPF(0x15, 0, 3, 220);      /* jeq __NR_clone, +0, skip 3 */
+			BPF(0x20, 0, 0, 16);       /* ld args[0].lo (clone flags) */
+			BPF(0x45, 0, 1, 0x100u);   /* jset CLONE_VM -> allow, else trap */
+			clone_allow_idx = n;
+			BPF(0x05, 0, 0, 0);        /* jmp allow_idx (patched below) */
+		} else if (managed_arena) {
+			/* userspace_exec + managed_arena: allow CLONE_THREAD directly;
+			 * trap vfork and fork (non-thread clones without CLONE_VM or with CLONE_VFORK). */
+			BPF(0x15, 0, 3, 220);      /* jeq __NR_clone, +0, skip 3 */
+			BPF(0x20, 0, 0, 16);       /* ld args[0].lo (clone flags) */
+			BPF(0x45, 0, 1, 0x10000u); /* jset CLONE_THREAD -> allow, else trap */
+			clone_allow_idx = n;
+			BPF(0x05, 0, 0, 0);        /* jmp allow_idx (patched below) */
+		} else {
+			BPF(0x15, 0, 4, 220);      /* jeq __NR_clone, +0, skip 4 */
+			BPF(0x20, 0, 0, 16);       /* ld args[0].lo (clone flags) */
+			BPF(0x45, 0, 1, 0x4000u);  /* jset CLONE_VFORK -> next, else allow */
+			BPF(0x45, 0, 1, 0x10000u); /* jset CLONE_THREAD -> allow, else trap */
+			clone_allow_idx = n;
+			BPF(0x05, 0, 0, 0);        /* jmp allow_idx (patched below) */
+		}
 	}
 
 	for (int r = 0; r < 2; r++) {
@@ -488,7 +542,8 @@ static int backstop_filter(int fast_io, int userspace_exec)
 /* The filter survives exec, so only the initial loader installs it; every
  * loader installs the handler. */
 void backstop_install(unsigned long payload_entry, int with_filter,
-		      int trap_host_sigsys, int fast_io, int userspace_exec)
+		      int trap_host_sigsys, int fast_io, int userspace_exec,
+		      int managed_arena)
 {
 	g_payload_entry = payload_entry;
 	g_trap_host_sigsys = trap_host_sigsys;
@@ -498,7 +553,7 @@ void backstop_install(unsigned long payload_entry, int with_filter,
 	 * itself trap, and rt_sigreturn runs from our loader's allowed range. */
 	if (sigsys_install_handler(loader_sigsys_handler) < 0)
 		z_errx(1, "seccomp backstop: cannot install SIGSYS handler");
-	if (with_filter && backstop_filter(fast_io, userspace_exec) < 0)
+	if (with_filter && backstop_filter(fast_io, userspace_exec, managed_arena) < 0)
 		z_errx(1, "seccomp backstop: cannot install the filter");
 }
 

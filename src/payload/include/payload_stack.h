@@ -12,6 +12,12 @@
  * can switch back onto the thread's real stack before invoking guest handlers. */
 void *payload_stack_claim(void *guest_sp);
 void payload_stack_release(void *top);
+void payload_stack_release_current(void);
 void *payload_stack_lookup_guest_sp(uintptr_t cur_sp);
+void *payload_stack_lookup_guest_ctx(uintptr_t cur_sp, const uint64_t **regs_out);
+void payload_stack_bind_live_cpu(uint64_t *sp_ptr, const uint64_t *regs_ptr,
+                                 uint64_t **prev_sp_out, const uint64_t **prev_regs_out);
+uintptr_t payload_stack_enter_alt(uintptr_t guest_sp);
+void payload_stack_leave_alt(uintptr_t prev_guest_sp);
 void payload_stack_clone_finish(unsigned long flags, long result);
 #endif

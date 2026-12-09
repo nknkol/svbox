@@ -33,6 +33,9 @@ SLOW_SYSCALL(__NR_memfd_create)
 #ifdef __NR_sysinfo
 SLOW_SYSCALL(__NR_sysinfo)
 #endif
+#ifdef __NR_rt_sigsuspend
+SLOW_SYSCALL(__NR_rt_sigsuspend)
+#endif
 #ifdef __NR_mknodat
 SLOW_SYSCALL(__NR_mknodat)
 #endif

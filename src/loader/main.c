@@ -490,9 +490,10 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 			z_errx(1, "absolute path not allowed with --root; use a path relative to it");
 		if (cfg.root[0] && z_chdir(cfg.root) < 0)
 			z_errx(1, "chdir to root %s failed", cfg.root);
-		/* R6: the program may come from a lower layer. */
+		/* R6: the program may come from a lower layer or --ro-file-map. */
 		struct stat st;
-		if (cfg.lower_count && z_newfstatat(AT_FDCWD, file, &st, 0) < 0) {
+		if ((cfg.lower_count && z_newfstatat(AT_FDCWD, file, &st, 0) < 0) ||
+		    (cfg.ro_file_map[0] && file[0] != '/')) {
 			lower_file[0] = '/';
 			copy_cstr(lower_file + 1, sizeof(lower_file) - 1, file);
 			file = resolve_interp_path(&cfg, lower_file, lower_host, sizeof(lower_host));
@@ -684,7 +685,9 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	}
 
 	g_loader_replace_payload = (opt.child && cfg.userspace_exec);
-	unsigned long payload_entry = payload_load(opt.payload);
+	const char *payload_src = opt.payload ? opt.payload :
+				  (cfg.payload_path[0] ? cfg.payload_path : NULL);
+	unsigned long payload_entry = payload_load(payload_src);
 	hook_set_section_scan(cfg.seccomp_backstop);
 	/* Userspace compat32 binary translators maintain static PC tables
 	 * (interrupt_restart_list / safemem_trap_list) over their own svc #0 sites
@@ -694,6 +697,7 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	 * at their original PCs, while VFS/ioctl/mmap trap cleanly via SIGSYS. */
 	int is_compat32_interp = (has_compat32 && (bf_argv != NULL || opt.binfmt_exec_fd >= 0));
 	g_loader_no_inline_patch = (cfg.seccomp_backstop && (cfg.no_inline_patch_all || is_compat32_interp));
+	g_loader_direct_exec_map = (cfg.ro_file_map[0] != '\0');
 	hook_set_scratch(cfg.isolate ? NULL : cfg.mount_scratch);
 	/* An isolated child reads the program and interpreter from the FDs the
 	 * broker opened (and closes them); otherwise they are opened here. */
@@ -756,9 +760,10 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		for (int i = 0; i < cfg.lower_count; i++)
 			if (cfg.lower_image[i][0]) { has_lazy_layer = 1; break; }
 		int fast_io = (!cfg.isolate && !has_lazy_layer);
-		backstop_install(payload_entry, !opt.child, cfg.trap_sigsys, fast_io, cfg.userspace_exec);
+		backstop_install(payload_entry, !opt.child, cfg.trap_sigsys, fast_io,
+				 cfg.userspace_exec, cfg.hybrid_arena_gb > 0);
 	} else if (cfg.trap_sigsys)
-		backstop_install(payload_entry, 0, 1, 0, cfg.userspace_exec);
+		backstop_install(payload_entry, 0, 1, 0, cfg.userspace_exec, 0);
 	/* --cwd: the guest directory, through the root and binds (the program
 	 * and its interpreter are loaded: they were named from the root). */
 	if (opt.cwd && !opt.child) {

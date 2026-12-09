@@ -361,6 +361,51 @@ static int map_guest_path(const payload_config_t *cfg, const char *guest, char *
  * resolve component by component through binds and root, following every
  * symlink in guest terms, so an absolute link inside the rootfs cannot
  * escape to the host. Lexical mapping is the fallback on failure. */
+static int ro_file_map_loader_lookup(const payload_config_t *cfg, const char *guest,
+				     char *out, size_t out_sz)
+{
+	if (!cfg || !cfg->ro_file_map[0] || !guest || guest[0] != '/')
+		return 0;
+	int fd = z_openat(AT_FDCWD, cfg->ro_file_map, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	off_t end_off = z_lseek(fd, 0, SEEK_END);
+	if (end_off <= 0 || end_off > 16 * 1024 * 1024) {
+		z_close(fd);
+		return 0;
+	}
+	size_t fsz = (size_t)end_off;
+	size_t map_sz = (fsz + 4095) & ~(size_t)4095;
+	char *buf = z_mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+	z_close(fd);
+	if (buf == (void *)-1)
+		return 0;
+	size_t gl = z_strlen(guest);
+	int found = 0;
+	for (size_t i = 0; i < fsz; ) {
+		size_t start = i;
+		while (i < fsz && buf[i] != '\n')
+			i++;
+		size_t end = i;
+		if (i < fsz && buf[i] == '\n')
+			i++;
+		while (end > start && (buf[end - 1] == '\r' || buf[end - 1] == ' '))
+			end--;
+		if (end > start + gl + 2 && buf[start + gl] == '\t' &&
+		    !z_strncmp(buf + start, guest, gl)) {
+			size_t hl = end - (start + gl + 1);
+			if (hl > 0 && hl + 1 <= out_sz && buf[start + gl + 1] == '/') {
+				z_memcpy(out, buf + start + gl + 1, hl);
+				out[hl] = '\0';
+				found = 1;
+				break;
+			}
+		}
+	}
+	z_munmap(buf, map_sz);
+	return found;
+}
+
 static int resolve_guest_path(const payload_config_t *cfg, const char *guest, char *out, size_t out_sz)
 {
 	char done[CONFIG_MAX_PATH], pending[CONFIG_MAX_PATH * 2];
@@ -425,6 +470,8 @@ static int resolve_guest_path(const payload_config_t *cfg, const char *guest, ch
 	}
 	if (!done_len)
 		copy_cstr(done, sizeof(done), "/");
+	if (ro_file_map_loader_lookup(cfg, done, out, out_sz))
+		return 0;
 	return map_guest_path(cfg, done, out, out_sz);
 }
 

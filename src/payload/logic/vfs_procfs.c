@@ -5,8 +5,10 @@
 #include "vfs_bridge_internal.h"
 #include "fake_ids.h"
 #include "hook_runtime.h"
+#include "hybrid_exec.h"
 #include "integrity.h"
 #include "platform.h"
+#include "sigsafe_lock.h"
 #include "vdev.h"
 
 static int parse_hex_u64(const char **pp, const char *end, uint64_t *out);
@@ -579,14 +581,33 @@ long pb_proc_readlink(Bridge *b, long a[6])
                             return count;
                         }
                         if (pb_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
-                            if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
-                                proot_vfd_close(fdn);
-                                return -ENOENT;
+                            if (proot_vfd_is_procfs(fdn)) {
+                                if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
+                                    proot_vfd_close(fdn);
+                                    return -ENOENT;
+                                }
+                                count = (long)strlen(b->cwd);
+                                if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
+                                memcpy((void *)a[2], b->cwd, (size_t)count);
+                                return count;
                             }
-                            count = (long)strlen(b->cwd);
-                            if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
-                            memcpy((void *)a[2], b->cwd, (size_t)count);
-                            return count;
+                            /* Non-procfs ro_file_map FD: verify kernel link still points to
+                             * the expected mapped host path so FD reuse never returns stale paths. */
+                            *slash = '/';
+                            long rc_real = pb_host_readlink(b, b->host, b->proc_candidate,
+                                                            sizeof(b->proc_candidate) - 1);
+                            *slash = '\0';
+                            if (rc_real > 0 &&
+                                (b->proc_candidate[rc_real] = '\0', 1) &&
+                                ((ro_file_map_lookup(b->cwd, b->proc_guest, PATH_MAX) &&
+                                  !strcmp(b->proc_candidate, b->proc_guest)) ||
+                                 ro_file_map_reverse(b->proc_candidate, b->proc_guest, PATH_MAX))) {
+                                count = (long)strlen(b->cwd);
+                                if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
+                                memcpy((void *)a[2], b->cwd, (size_t)count);
+                                return count;
+                            }
+                            proot_vfd_close(fdn);
                         }
                     }
                 }
@@ -1489,10 +1510,16 @@ static int path_is_internal_runtime(const char *path, size_t len)
             (len == lp || path[lp] == ' '))
             return 1;
     }
+    if (g_payload_config.hybrid_bridge[0]) {
+        size_t bp = strlen(g_payload_config.hybrid_bridge);
+        if (len >= bp && !strncmp(path, g_payload_config.hybrid_bridge, bp) &&
+            (len == bp || path[bp] == ' '))
+            return 1;
+    }
     static const char *const suffixes[] = {
         "/.svbox_svc_cache", "/owner.db", "/memfd:mounts", "/memfd:mounts-ns",
         "/memfd:elf-mounts", "/memfd:svbox_net_state",
-        "/memfd:svbox-handoff", "/memfd:svbox-proctab",
+        "/memfd:svbox-handoff", "/memfd:svbox-proctab", "/memfd:svbox-arena",
         "/memfd:elf-fd-state", "/memfd:broker-channel", "/memfd:guest-auxv"
     };
     for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
@@ -1691,11 +1718,16 @@ long pb_proc_maps(Bridge *b, int flags)
                 path_end--;
             size_t path_len = (size_t)(path_end - path_start);
 
+            int is_arena_line = (is_self && is_smaps != 2 && end > start &&
+                                 path_len >= 18 && !strncmp(path_start, "/memfd:svbox-arena", 18) &&
+                                 hybrid_arena_contains((uintptr_t)start, (size_t)(end - start)));
             int omit = (is_smaps != 2) &&
                        ((end > start &&
                          (is_self ? hook_protected_overlap((uintptr_t)start, (size_t)(end - start))
                                   : hook_fixed_runtime_overlap((uintptr_t)start, (size_t)(end - start)))) ||
-                        path_is_internal_runtime(path_start, path_len));
+                        (!is_arena_line && path_is_internal_runtime(path_start, path_len)) ||
+                        (is_arena_line && perms[0] == '-' && perms[1] == '-' && perms[2] == '-' &&
+                         !hybrid_arena_has_allocated((uintptr_t)start, (size_t)(end - start))));
             if (omit) {
                 skip_smaps_body = 1;
                 exec_copy_smaps = 0;
@@ -1707,12 +1739,76 @@ long pb_proc_maps(Bridge *b, int flags)
             exec_copy_smaps = 0;
             smaps_rss_kb = 0;
 
+            int is_anon_or_memfd = (path_len == 0 ||
+                                    (path_len >= 7 && !strncmp(path_start, "/memfd:", 7)));
             struct vma_info vma;
-            if (is_self && is_smaps != 2 &&
-                (path_len == 0 || (path_len >= 7 && !strncmp(path_start, "/memfd:", 7))) &&
-                vma_track_lookup((uintptr_t)start, (uintptr_t)end, &vma)) {
-                if (is_smaps == 1 && vma.is_exec_copy && perms[1] != 'w')
+            if (is_self && is_smaps == 0 && end > start && is_anon_or_memfd &&
+                (is_arena_line || vma_track_next_entry((uintptr_t)start, (uintptr_t)end, &vma))) {
+                /* Split kernel-merged shared-memfd or anonymous VMAs back along
+                 * tracked file-segment and unsigned-exec boundaries so readers
+                 * observe authentic per-segment perms, offsets, and guest paths. */
+                uint64_t cur = start;
+                while (cur < end) {
+                    int has_vma = vma_track_next_entry((uintptr_t)cur, (uintptr_t)end, &vma);
+                    uint64_t seg_end = end;
+                    int is_file = 0;
+                    if (has_vma && (uint64_t)vma.start > cur) {
+                        seg_end = (uint64_t)vma.start;
+                    } else if (has_vma) {
+                        seg_end = ((uint64_t)vma.end < end) ? (uint64_t)vma.end : end;
+                        is_file = 1;
+                    }
+                    uint64_t sub_end = seg_end;
+                    int is_exec = (perms[2] == 'x');
+                    if (perms[2] == '-') {
+                        uintptr_t ex_lo = 0, ex_hi = 0;
+                        if (hybrid_exec_next_overlap((uintptr_t)cur, (uintptr_t)seg_end,
+                                                     &ex_lo, &ex_hi)) {
+                            if ((uint64_t)ex_lo > cur) {
+                                sub_end = (uint64_t)ex_lo;
+                            } else {
+                                sub_end = ((uint64_t)ex_hi < seg_end) ? (uint64_t)ex_hi : seg_end;
+                                is_exec = 1;
+                            }
+                        }
+                    }
+                    char p4[4] = { perms[0], perms[1], is_exec ? 'x' : perms[2], perms[3] };
+                    if (p4[3] == 's' &&
+                        (is_arena_line || hybrid_arena_contains((uintptr_t)cur, (size_t)(sub_end - cur))))
+                        p4[3] = 'p';
+                    char out_line[512];
+                    size_t olen = 0;
+                    if (is_file) {
+                        const char *gpath = vma.path;
+                        if (!vma.is_guest_path) {
+                            size_t pl = strlen(vma.path);
+                            if (pl < sizeof(b->cwd)) {
+                                memcpy(b->cwd, vma.path, pl + 1);
+                                if (pb_guest_link_target(b, b->cwd) >= 0)
+                                    gpath = b->cwd;
+                            }
+                        }
+                        olen = format_maps_line(out_line, sizeof(out_line),
+                                                cur, sub_end, p4,
+                                                vma.file_off + (cur - (uint64_t)vma.start),
+                                                vma.dev, vma.ino, gpath);
+                    } else {
+                        olen = format_maps_line(out_line, sizeof(out_line),
+                                                cur, sub_end, p4, 0, 0, 0, "");
+                    }
+                    maps_emit(&w, out_line, olen);
+                    if (sub_end <= cur) break;
+                    cur = sub_end;
+                }
+            } else if (is_self && is_smaps == 1 && end > start && is_anon_or_memfd &&
+                       (vma_track_lookup((uintptr_t)start, (uintptr_t)end, &vma) ||
+                        vma_track_next_entry((uintptr_t)start, (uintptr_t)end, &vma))) {
+                if (perms[2] == '-' && hybrid_exec_overlaps((uintptr_t)start, (size_t)(end - start)))
+                    ((char *)perms)[2] = 'x';
+                if (vma.is_exec_copy && perms[1] != 'w')
                     exec_copy_smaps = 1;
+                if (perms[3] == 's' && hybrid_arena_contains((uintptr_t)start, (size_t)(end - start)))
+                    ((char *)perms)[3] = 'p';
                 const char *gpath = vma.path;
                 if (!vma.is_guest_path) {
                     size_t pl = strlen(vma.path);
@@ -1727,6 +1823,16 @@ long pb_proc_maps(Bridge *b, int flags)
                                                start, end, perms,
                                                vma.file_off + (start - (uint64_t)vma.start),
                                                vma.dev, vma.ino, gpath);
+                maps_emit(&w, out_line, olen);
+            } else if (is_arena_line) {
+                /* Report managed anonymous arena slices (smaps) as private anon VMAs. */
+                if (perms[2] == '-' && hybrid_exec_overlaps((uintptr_t)start, (size_t)(end - start)))
+                    ((char *)perms)[2] = 'x';
+                if (perms[3] == 's')
+                    ((char *)perms)[3] = 'p';
+                char out_line[160];
+                size_t olen = format_maps_line(out_line, sizeof(out_line),
+                                               start, end, perms, 0, 0, 0, "");
                 maps_emit(&w, out_line, olen);
             } else if (path_len >= 8 && !strncmp(path_start, "/memfd:", 7) &&
                        translate_vdev_or_loop_memfd(path_start, path_len, b->cwd, sizeof(b->cwd))) {
@@ -2127,32 +2233,32 @@ long pb_proc_fallback(Bridge *b, int flags)
     return mfd;
 }
 
-/* ---- Virtualized procfs/sysfs memfd tracking ---- */
-#define VFD_MAX 256u
+/* ---- Virtualized procfs/sysfs/ro-map FD guest-path tracking ---- */
+#define VFD_MAX 512u
+#define VFD_PATH_MAX 256u
 struct vfd_slot {
     int fd;
     uint8_t is_procfs;
-    char path[128];
+    char path[VFD_PATH_MAX];
 };
 static struct vfd_slot g_vfds[VFD_MAX];
 static unsigned g_vfd_active;
-static int g_vfd_lock;
+static struct svbox_sigsafe_lock g_vfd_lock;
 
 static inline void vfd_lock(void)
 {
-    while (__atomic_test_and_set(&g_vfd_lock, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    svbox_sigsafe_lock(&g_vfd_lock);
 }
 static inline void vfd_unlock(void)
 {
-    __atomic_clear(&g_vfd_lock, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_vfd_lock);
 }
 
 void pb_vfd_record(int fd, const char *guest_path)
 {
     if (fd < 0 || !guest_path || !guest_path[0])
         return;
-    char norm[128];
+    char norm[VFD_PATH_MAX];
     if (!strncmp(guest_path, "/proc/self/", 11)) {
         format_proc(norm, current_id(__NR_getpid), 0);
         size_t bl = strlen(norm);
@@ -2232,7 +2338,7 @@ void proot_vfd_dup(int oldfd, int newfd)
         return;
     if (!__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
-    char copy[128];
+    char copy[VFD_PATH_MAX];
     copy[0] = '\0';
     vfd_lock();
     for (unsigned i = 0; i < VFD_MAX; i++) {
@@ -2581,4 +2687,231 @@ long proot_proc_filter_pids(int fd, void *buffer, long length)
         at += size;
     }
     return kept;
+}
+
+/* Generic POSIX peer /proc/<pid>/{stat,status,cmdline,comm} fallback for
+ * container processes when the host kernel hides sibling PIDs in /proc
+ * (hidepid). Never triggers when host /proc/<pid> is directly visible or
+ * when kill(pid, 0) reports -ESRCH. */
+static void peer_read_ids(long pid, uint32_t ids[8])
+{
+    int found = 0;
+    const char *base = g_payload_config.mount_scratch;
+    if (base[0]) {
+        char ppath[CONFIG_MAX_PATH + 32];
+        size_t n = 0;
+        while (base[n] && n < CONFIG_MAX_PATH - 1) { ppath[n] = base[n]; n++; }
+        const char *sub = "/.pid_ids/";
+        for (size_t i = 0; sub[i]; i++) ppath[n++] = sub[i];
+        n = append_u32(ppath, sizeof(ppath) - 1, n, (uint32_t)pid);
+        ppath[n] = '\0';
+        long pfd = raw_syscall(__NR_openat, AT_FDCWD, (long)ppath, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+        if (pfd >= 0) {
+            long nr = raw_syscall(__NR_read, pfd, (long)ids, sizeof(uint32_t) * 8, 0, 0, 0);
+            raw_syscall(__NR_close, pfd, 0, 0, 0, 0, 0);
+            if (nr == (long)(sizeof(uint32_t) * 8)) found = 1;
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < 8; i++) ids[i] = g_payload_config.fake_ids[i];
+    }
+}
+
+static void peer_derive_comm(const struct svbox_proc_entry *ent, int has_ent, char comm[16])
+{
+    const char *src = NULL;
+    size_t slen = 0;
+    if (has_ent && ent->cmd_len > 0 && ent->cmd[0]) {
+        src = ent->cmd;
+        while (slen < ent->cmd_len && slen < sizeof(ent->cmd) && src[slen] != '\0') slen++;
+    } else if (has_ent && ent->exe_len > 0 && ent->exe[0]) {
+        src = ent->exe;
+        while (slen < ent->exe_len && slen < sizeof(ent->exe) && src[slen] != '\0') slen++;
+    }
+    if (src && slen > 0) {
+        const char *base = src;
+        for (size_t i = 0; i < slen; i++) {
+            if (src[i] == '/' && i + 1 < slen) base = src + i + 1;
+        }
+        size_t blen = (size_t)((src + slen) - base);
+        if (blen > 15) blen = 15;
+        size_t j = 0;
+        for (size_t i = 0; i < blen; i++) {
+            char c = base[i];
+            if (c == ')' || c == '(' || c == '\n' || c == '\r' || c == '\t') c = '_';
+            comm[j++] = c;
+        }
+        if (j > 0) {
+            comm[j] = '\0';
+            return;
+        }
+    }
+    memcpy(comm, "proc", 5);
+}
+
+long pb_proc_peer_call(Bridge *b, long number, long a[6], const char *path)
+{
+    (void)b;
+    if (!path || strncmp(path, "/proc/", 6) != 0)
+        return -ENOENT;
+    const char *cur = path + 6;
+    if (*cur < '1' || *cur > '9')
+        return -ENOENT;
+    long pid = 0;
+    const char *pid_start = cur;
+    while (*cur >= '0' && *cur <= '9') {
+        pid = pid * 10 + (*cur++ - '0');
+        if (pid > 4194304) return -ENOENT;
+    }
+    size_t pid_len = (size_t)(cur - pid_start);
+    long self_pid = current_id(__NR_getpid);
+    if (pid <= 0 || pid == self_pid)
+        return -ENOENT;
+
+    long tid = pid;
+    if (!strncmp(cur, "/task/", 6)) {
+        cur += 6;
+        if (*cur < '1' || *cur > '9') return -ENOENT;
+        tid = 0;
+        while (*cur >= '0' && *cur <= '9') {
+            tid = tid * 10 + (*cur++ - '0');
+            if (tid > 4194304) return -ENOENT;
+        }
+    }
+
+    int leaf = 0; /* 1=dir, 2=stat, 3=status, 4=cmdline, 5=comm */
+    if (*cur == '\0' || (cur[0] == '/' && cur[1] == '\0')) leaf = 1;
+    else if (!strcmp(cur, "/stat")) leaf = 2;
+    else if (!strcmp(cur, "/status")) leaf = 3;
+    else if (!strcmp(cur, "/cmdline")) leaf = 4;
+    else if (!strcmp(cur, "/comm")) leaf = 5;
+    else return -ENOENT;
+
+    /* If host /proc/<pid> is directly visible, let the normal path handle it. */
+    char pid_dir[32];
+    if (6 + pid_len >= sizeof(pid_dir))
+        return -ENOENT;
+    memcpy(pid_dir, "/proc/", 6);
+    memcpy(pid_dir + 6, pid_start, pid_len);
+    pid_dir[6 + pid_len] = '\0';
+    struct stat host_probe;
+    if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)pid_dir, (long)&host_probe,
+                    AT_SYMLINK_NOFOLLOW, 0, 0) == 0)
+        return -ENOENT;
+
+    /* Verify live same-UID peer via kill(pid, 0). Dead peers accurately return -ENOENT. */
+    if (raw_syscall(__NR_kill, pid, 0, 0, 0, 0, 0) != 0)
+        return -ENOENT;
+
+    uint32_t ids[8];
+    peer_read_ids(pid, ids);
+
+    if (number == __NR_faccessat || number == __NR_faccessat2) {
+        if (a[2] & 2 /* W_OK */) return -EACCES;
+        return 0;
+    }
+
+    int is_dir = (leaf == 1);
+    uint32_t mode = is_dir ? (0040000u | 0555u) : (0100000u | 0444u);
+    uint64_t ino = ((uint64_t)pid << 4) | (uint64_t)leaf;
+
+    if (number == __NR_newfstatat) {
+        if (!a[2]) return -EFAULT;
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_mode = mode;
+        st.st_nlink = is_dir ? 2 : 1;
+        st.st_uid = ids[0];
+        st.st_gid = ids[4];
+        st.st_ino = ino;
+        st.st_blksize = 4096;
+        memcpy((void *)a[2], &st, sizeof(st));
+        return 0;
+    }
+
+    if (number == __NR_statx) {
+        if (!a[4]) return -EFAULT;
+        unsigned char *sx = (unsigned char *)a[4];
+        memset(sx, 0, 256);
+        uint32_t mask = 0x7ffu, blksize = 4096u, nlink = is_dir ? 2u : 1u, dmin = 1u;
+        uint16_t m16 = (uint16_t)mode;
+        memcpy(sx + 0, &mask, 4);
+        memcpy(sx + 4, &blksize, 4);
+        memcpy(sx + 16, &nlink, 4);
+        memcpy(sx + 20, &ids[0], 4);
+        memcpy(sx + 24, &ids[4], 4);
+        memcpy(sx + 28, &m16, 2);
+        memcpy(sx + 32, &ino, 8);
+        memcpy(sx + 140, &dmin, 4);
+        return 0;
+    }
+
+    if (number != __NR_openat || is_dir)
+        return -ENOENT;
+    if (a[2] & (O_ACCMODE | O_CREAT | O_TRUNC))
+        return -EACCES;
+
+    struct svbox_proc_entry ent;
+    int has_ent = proctab_read_entry(pid, &ent);
+    char comm[16];
+    peer_derive_comm(&ent, has_ent, comm);
+
+    char buf[768];
+    size_t len = 0;
+    const char *mname = "proc";
+    if (leaf == 2) {
+        mname = "stat";
+        len = append_u32(buf, sizeof(buf) - 1, len, (uint32_t)tid);
+        len = append_str(buf, sizeof(buf) - 1, len, " (");
+        len = append_str(buf, sizeof(buf) - 1, len, comm);
+        len = append_str(buf, sizeof(buf) - 1, len, ") S 1 ");
+        len = append_u32(buf, sizeof(buf) - 1, len, (uint32_t)pid);
+        len = append_str(buf, sizeof(buf) - 1, len, " ");
+        len = append_u32(buf, sizeof(buf) - 1, len, (uint32_t)pid);
+        len = append_str(buf, sizeof(buf) - 1, len,
+            " 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615"
+            " 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    } else if (leaf == 3) {
+        mname = "status";
+        len = append_str(buf, sizeof(buf) - 1, len, "Name:\t");
+        len = append_str(buf, sizeof(buf) - 1, len, comm);
+        len = append_str(buf, sizeof(buf) - 1, len, "\nState:\tS (sleeping)\nTgid:\t");
+        len = append_u32(buf, sizeof(buf) - 1, len, (uint32_t)pid);
+        len = append_str(buf, sizeof(buf) - 1, len, "\nNgid:\t0\nPid:\t");
+        len = append_u32(buf, sizeof(buf) - 1, len, (uint32_t)tid);
+        len = append_str(buf, sizeof(buf) - 1, len, "\nPPid:\t1\nTracerPid:\t0\n");
+        len += format_id_line(buf + len, sizeof(buf) - len - 1, "Uid:", ids);
+        len += format_id_line(buf + len, sizeof(buf) - len - 1, "Gid:", ids + 4);
+        len = append_str(buf, sizeof(buf) - 1, len, "FDSize:\t64\nGroups:\t");
+        len = append_u32(buf, sizeof(buf) - 1, len, ids[4]);
+        len = append_str(buf, sizeof(buf) - 1, len,
+            " \nVmSize:\t65536 kB\nVmRSS:\t16384 kB\nThreads:\t1\nSeccomp:\t0\nNoNewPrivs:\t0\n");
+    } else if (leaf == 4) {
+        mname = "cmdline";
+        if (has_ent && ent.cmd_len > 0) {
+            len = ent.cmd_len;
+            if (len > sizeof(ent.cmd)) len = sizeof(ent.cmd);
+            if (len > sizeof(buf)) len = sizeof(buf);
+            memcpy(buf, ent.cmd, len);
+        } else {
+            size_t cl = strlen(comm);
+            memcpy(buf, comm, cl + 1);
+            len = cl + 1;
+        }
+    } else {
+        mname = "comm";
+        len = append_str(buf, sizeof(buf) - 1, len, comm);
+        if (len < sizeof(buf)) buf[len++] = '\n';
+    }
+
+    long mfd = raw_syscall(__NR_memfd_create, (long)mname,
+                           (a[2] & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0, 0, 0, 0, 0);
+    if (mfd < 0) return mfd;
+    long wrc = write_all_fd((int)mfd, buf, len);
+    if (wrc >= 0) wrc = raw_syscall(__NR_lseek, mfd, 0, 0, 0, 0, 0);
+    if (wrc < 0) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return wrc;
+    }
+    return mfd;
 }

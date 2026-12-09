@@ -255,6 +255,10 @@ int pb_host_readlink(void *opaque, const char *path, char *out, size_t size)
 int pb_guest_link_target(Bridge *b, char *target)
 {
     if (target[0] != '/') return 0;
+    if (ro_file_map_reverse(target, b->proc_guest, PATH_MAX)) {
+        strcpy(target, b->proc_guest);
+        return 0;
+    }
     int guarded = g_payload_config.guard == GUARD_READS;
     int rc = pb_preferred_guest_path(b, target, b->proc_guest);
     if (rc < 0) return guarded ? -EACCES : 0;

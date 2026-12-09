@@ -1081,6 +1081,19 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             return nrc;
         }
     }
+    if (g_payload_config.mode == CONFIG_MODE_CONTAINER &&
+        path[0] == '/' && path[1] == 'p' && !strncmp(path, "/proc/", 6) &&
+        path[6] >= '1' && path[6] <= '9' &&
+        (number == __NR_openat || number == __NR_newfstatat || number == __NR_statx ||
+         number == __NR_faccessat || number == __NR_faccessat2)) {
+        long prc = pb_proc_peer_call(b, number, a, path);
+        if (prc != -ENOENT) {
+            b->defer_final = false;
+            if (number == __NR_openat && prc >= 0)
+                pb_vfd_record((int)prc, path);
+            return prc;
+        }
+    }
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
         path[0] == '/' && (path[1] == 'p' || path[1] == 's')) {
         if (g_payload_config.cpu_mask &&
@@ -1182,6 +1195,15 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (n == (long)sizeof(b->final_stat)) return 0;
         if (n == -EFAULT) return n;
     }
+    bool ro_map_candidate = (number == __NR_openat) &&
+                            g_payload_config.ro_file_map[0] != '\0' &&
+                            !(a[2] & (O_ACCMODE | O_PATH | O_CREAT | O_TRUNC | O_DIRECTORY));
+    bool ro_mapped = false;
+    if (ret == -ENOENT && ro_map_candidate &&
+        ro_file_map_lookup(b->guest, b->host, sizeof(b->host))) {
+        ro_mapped = true;
+        deferred = false;
+    }
     if (ret == -ENOENT && deferred) {
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2] | O_NOFOLLOW, a[3], 0, 0);
         if (ret != -ELOOP) goto opened;
@@ -1191,6 +1213,9 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             ret = binding_table_mount_id(&b->table, b->guest, &mount_id);
             if (ret < 0) return ret;
         }
+        if (ro_map_candidate &&
+            ro_file_map_lookup(b->guest, b->host, sizeof(b->host)))
+            ro_mapped = true;
         ret = -ENOENT;
     }
     if (ret == -ENOENT) {
@@ -1229,8 +1254,30 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (mret != -ENOENT)
             ret = mret;
     }
-    if (number == __NR_openat && ret >= 0 && !is_vfd)
-        proot_vfd_close((int)ret);
+    if (number == __NR_openat && ret >= 0 && ro_map_candidate && !ro_mapped &&
+        g_payload_config.ro_exec_policy > 0) {
+        size_t glen = strlen(b->guest);
+        if (glen > 3 && b->guest[glen - 3] == '.' &&
+            b->guest[glen - 2] == 's' && b->guest[glen - 1] == 'o') {
+            int mkind = 0;
+            if (ro_file_map_lookup_by_fd((int)ret, b->guest, b->proc_host,
+                                         sizeof(b->proc_host), &mkind)) {
+                long sfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->proc_host,
+                                       a[2] & ~O_NOFOLLOW, 0, 0, 0);
+                if (sfd >= 0) {
+                    raw_syscall(__NR_close, ret, 0, 0, 0, 0, 0);
+                    ret = sfd;
+                    ro_mapped = true;
+                }
+            }
+        }
+    }
+    if (number == __NR_openat && ret >= 0) {
+        if (ro_mapped)
+            pb_vfd_record((int)ret, b->guest);
+        else if (!is_vfd)
+            proot_vfd_close((int)ret);
+    }
     if (ret >= 0 && b->union_on && b->mutation)
         vfs_upper_note_mutation();
     if (ret >= 0 && observed_open)

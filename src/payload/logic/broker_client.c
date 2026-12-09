@@ -13,6 +13,7 @@
 #include "config.h"
 #include "host_syscall.h"
 #include "platform.h"
+#include "sigsafe_lock.h"
 #include "fd_runtime.h"
 #include "vfs_bridge.h"
 
@@ -41,16 +42,12 @@ struct channel {
 };
 static struct channel channels[CHANNELS];
 static int channels_used;
-static int channels_lock;
+static struct svbox_sigsafe_lock channels_lock;
 
 static int used_channels(void) { return __atomic_load_n(&channels_used, __ATOMIC_ACQUIRE); }
 
-static void lock(void)
-{
-    while (__atomic_exchange_n(&channels_lock, 1, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
-}
-static void unlock(void) { __atomic_store_n(&channels_lock, 0, __ATOMIC_RELEASE); }
+static void lock(void) { svbox_sigsafe_lock(&channels_lock); }
+static void unlock(void) { svbox_sigsafe_unlock(&channels_lock); }
 
 static long send_fds(int socket, const void *data, size_t length, const int *fds, unsigned count)
 {
@@ -159,6 +156,17 @@ static struct channel *channel(void)
 {
     long tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
     long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    /* Lock-free fast-path: a live thread's own channel slot is never reclaimed
+     * while the thread exists, so checking existing slots needs no lock. */
+    int used_fast = used_channels();
+    for (int i = 0; i < used_fast; i++) {
+        struct channel *c = &channels[i];
+        if (__atomic_load_n(&c->tid, __ATOMIC_ACQUIRE) == tid &&
+            c->pid == pid &&
+            __atomic_load_n(&c->fd, __ATOMIC_ACQUIRE) > 0) {
+            return c;
+        }
+    }
     struct channel *free_slot = 0;
     lock();
     for (int i = 0; i < used_channels(); i++) {

@@ -5,11 +5,12 @@
 
 /* Layout of payload_config_t and the stub contract; the loader refuses a
  * payload with another version. */
-#define PAYLOAD_ABI_VERSION 33
+#define PAYLOAD_ABI_VERSION 34
 
 /* Fixed addresses: the seccomp backstop allows syscalls by address. */
-#define LOADER_FIXED_BASE  0x3f00000000ul
-#define PAYLOAD_FIXED_BASE 0x3f80000000ul
+#define LOADER_FIXED_BASE        0x3f00000000ul
+#define HYBRID_BRIDGE_FIXED_BASE 0x3f50000000ul
+#define PAYLOAD_FIXED_BASE       0x3f80000000ul
 
 /* Linux 6.4 prctl, served from the guest's auxv. */
 #ifndef PR_GET_AUXV
@@ -31,5 +32,6 @@
  * SECCOMP_RET_TRAP | 0 filters from host-sandbox traps: bit 0 = data==0,
  * bit 1 = data!=0. */
 #define SVBOX_PR_GET_GUEST_SECCOMP_TRAPS 0x53564258
+#define SVBOX_PR_POST_FORK_ARENA         0x53564259
 
 #endif

@@ -13,6 +13,7 @@
 extern unsigned char _binary_payload_payload_bin_start[];
 extern unsigned char _binary_payload_payload_bin_end[];
 int g_loader_no_inline_patch = 0;
+int g_loader_direct_exec_map = 0;
 int g_loader_replace_payload = 0;
 
 int platform_is_harmonyos(void)
@@ -165,9 +166,12 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 		void *start = (void *)(bias + TRUNC_PG(ph->p_vaddr));
 		size_t size = ROUND_PG(ph->p_memsz + off);
 		int prot = PFLAGS(ph->p_flags);
-		if (prot == PROT_READ && ph->p_filesz == ph->p_memsz &&
+		if ((prot == PROT_READ ||
+		     (g_loader_no_inline_patch && g_loader_direct_exec_map &&
+		      prot == (PROT_READ | PROT_EXEC))) &&
+		    ph->p_filesz == ph->p_memsz &&
 		    (ph->p_offset & (PAGE_SIZE - 1)) == off &&
-		    z_mmap(start, size, PROT_READ, MAP_FIXED | MAP_PRIVATE, fd,
+		    z_mmap(start, size, prot, MAP_FIXED | MAP_PRIVATE, fd,
 			   (off_t)TRUNC_PG(ph->p_offset)) != (void *)-1)
 			continue;
 		unsigned char *p = z_mmap(start, size, PROT_READ | PROT_WRITE,
@@ -288,6 +292,106 @@ static void *map_payload(const unsigned char *blob, size_t blob_size, unsigned l
 	return base;
 }
 
+/* File-backed payload load: maps non-writable R/RX segments directly from fd
+ * via MAP_PRIVATE|MAP_FIXED (avoiding anonymous W^X/mprotect(+X)) and copies
+ * only writable RW segments before applying RELATIVE relocations. */
+static void *map_payload_fd(int fd, size_t file_sz, unsigned long *entry)
+{
+	Elf_Ehdr ehdr;
+	if (z_lseek(fd, 0, SEEK_SET) < 0 || z_read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr))
+		return NULL;
+	const unsigned char *id = ehdr.e_ident;
+	if (id[EI_MAG0] != ELFMAG0 || id[EI_MAG1] != ELFMAG1 || id[EI_MAG2] != ELFMAG2 ||
+	    id[EI_MAG3] != ELFMAG3 || id[EI_CLASS] != ELFCLASS || id[EI_VERSION] != EV_CURRENT ||
+	    ehdr.e_type != ET_DYN || ehdr.e_phentsize != sizeof(Elf_Phdr) || !ehdr.e_phnum)
+		return NULL;
+	if (ehdr.e_phnum > ELF_MAX_PHNUM)
+		return NULL;
+	Elf_Phdr phdr[ELF_MAX_PHNUM];
+	size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf_Phdr);
+	if (z_lseek(fd, (off_t)ehdr.e_phoff, SEEK_SET) < 0 ||
+	    z_read(fd, phdr, ph_bytes) != (ssize_t)ph_bytes)
+		return NULL;
+
+	unsigned long maxva = 0;
+	for (int i = 0; i < ehdr.e_phnum; i++) {
+		if (phdr[i].p_type != PT_LOAD)
+			continue;
+		if (phdr[i].p_offset > file_sz || phdr[i].p_filesz > file_sz - phdr[i].p_offset)
+			return NULL;
+		if ((phdr[i].p_flags & (PF_W | PF_X)) == (PF_W | PF_X))
+			return NULL;
+		if (phdr[i].p_vaddr + phdr[i].p_memsz > maxva)
+			maxva = phdr[i].p_vaddr + phdr[i].p_memsz;
+		/* Require page-disjoint segments for direct file mapping. */
+		unsigned long lo_i = TRUNC_PG(phdr[i].p_vaddr);
+		unsigned long hi_i = ROUND_PG(phdr[i].p_vaddr + phdr[i].p_memsz);
+		for (int j = 0; j < i; j++) {
+			if (phdr[j].p_type != PT_LOAD)
+				continue;
+			unsigned long lo_j = TRUNC_PG(phdr[j].p_vaddr);
+			unsigned long hi_j = ROUND_PG(phdr[j].p_vaddr + phdr[j].p_memsz);
+			if (lo_i < hi_j && lo_j < hi_i)
+				return NULL;
+		}
+	}
+	if (maxva == 0)
+		return NULL;
+	size_t total = ROUND_PG(maxva);
+	unsigned char *base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_NONE,
+				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	if (base == (void *)-1 && g_loader_replace_payload) {
+		z_munmap((void *)PAYLOAD_FIXED_BASE, total);
+		base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_NONE,
+			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	}
+	if (base == (void *)-1)
+		return NULL;
+	if (base != (void *)PAYLOAD_FIXED_BASE) {
+		z_munmap(base, total);
+		return NULL;
+	}
+
+	for (int i = 0; i < ehdr.e_phnum; i++) {
+		if (phdr[i].p_type != PT_LOAD)
+			continue;
+		unsigned long off = phdr[i].p_vaddr & (PAGE_SIZE - 1);
+		void *p = base + TRUNC_PG(phdr[i].p_vaddr);
+		size_t size = ROUND_PG(phdr[i].p_memsz + off);
+		int prot = PFLAGS(phdr[i].p_flags);
+		if (!(phdr[i].p_flags & PF_W)) {
+			if (phdr[i].p_filesz != phdr[i].p_memsz ||
+			    (phdr[i].p_offset & (PAGE_SIZE - 1)) != off ||
+			    z_mmap(p, size, prot, MAP_PRIVATE | MAP_FIXED, fd,
+				   (off_t)TRUNC_PG(phdr[i].p_offset)) == (void *)-1) {
+				z_munmap(base, total);
+				return NULL;
+			}
+		} else {
+			if (z_mmap(p, size, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)-1) {
+				z_munmap(base, total);
+				return NULL;
+			}
+			if (phdr[i].p_filesz > 0 &&
+			    (z_lseek(fd, (off_t)phdr[i].p_offset, SEEK_SET) < 0 ||
+			     z_read(fd, (unsigned char *)p + off, phdr[i].p_filesz) !=
+			     (ssize_t)phdr[i].p_filesz)) {
+				z_munmap(base, total);
+				return NULL;
+			}
+		}
+	}
+	if (apply_payload_relocations(base, &ehdr, phdr) < 0) {
+		z_munmap(base, total);
+		return NULL;
+	}
+	g_payload_lo = (unsigned long)base;
+	g_payload_hi = (unsigned long)base + total;
+	*entry = (unsigned long)base + ehdr.e_entry;
+	return base;
+}
+
 /* The embedded payload, or a payload file (--payload; tests). */
 unsigned long payload_load(const char *path)
 {
@@ -303,6 +407,12 @@ unsigned long payload_load(const char *path)
 	if (fd < 0)
 		z_errx(1, "can't open payload %s", path);
 	size_t size = (size_t)file_size(fd, path);
+	if (map_payload_fd(fd, size, &entry)) {
+		z_close(fd);
+		return entry;
+	}
+	if (z_lseek(fd, 0, SEEK_SET) < 0)
+		z_errx(1, "can't seek payload %s", path);
 	unsigned char *copy = z_mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE,
 				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (copy == (void *)-1 || z_read(fd, copy, size) != (ssize_t)size)

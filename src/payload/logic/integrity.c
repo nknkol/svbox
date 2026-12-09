@@ -5,7 +5,9 @@
 #include "config.h"
 #include "hook_runtime.h"
 #include "host_syscall.h"
+#include "hybrid_exec.h"
 #include "integrity.h"
+#include "payload_stack.h"
 
 #define MAP_FIXED              0x10
 #define MAP_FIXED_NOREPLACE    0x100000
@@ -78,9 +80,10 @@ static long sigsys_action(const long a[6])
  * payload_sig_trampoline so that if a signal arrives while a thread is running
  * an intercepted syscall on svbox's payload_stack, the handler executes on the
  * thread's real guest stack (critical for conservative stack-scanning GCs such
- * as Boehm GC / Mono / Unity IL2CPP). */
+ * as Boehm GC and other conservative stop-the-world runtimes). */
 #define SA_SIGINFO_   0x00000004ul
 #define SA_ONSTACK_   0x08000000ul
+#define SA_NODEFER_   0x40000000ul
 #define SA_RESETHAND_ 0x80000000ul
 
 struct k_sigaction_rec {
@@ -98,6 +101,19 @@ static unsigned char g_sig_wrapped[65];
 static struct k_sigaction_rec g_fault_sigact[65];
 static unsigned char g_fault_wrapped[65];
 static volatile int g_fault_logging_busy;
+static char g_fault_out[4096];
+static char g_fault_rbuf[1024];
+static char g_fault_line[384];
+static struct vma_info g_fault_vi;
+static struct {
+    long pid;
+    int sig;
+    uintptr_t page;
+    unsigned int count;
+} g_fault_seen[32];
+static unsigned int g_fault_seen_next;
+static unsigned int g_fault_total_logged;
+static long g_fault_last_pid;
 
 static size_t fl_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
@@ -172,19 +188,21 @@ static int fl_parse_hex(const char **pp, const char *end, uintptr_t *out)
 
 static size_t fl_append_map_for(char *out, size_t cap, size_t pos,
                                 const char *tag, uintptr_t addr, int *readable_out,
-                                uintptr_t *vma_lo_out)
+                                uintptr_t *vma_lo_out, uintptr_t *vma_hi_out)
 {
     if (readable_out) *readable_out = 0;
     if (vma_lo_out) *vma_lo_out = 0;
+    if (vma_hi_out) *vma_hi_out = 0;
     if (!addr) return pos;
     long mfd = raw_syscall(__NR_openat, -100 /* AT_FDCWD */, (long)"/proc/self/maps",
                            0x80000 /* O_RDONLY | O_CLOEXEC */, 0, 0, 0);
     if (mfd < 0) return pos;
-    char rbuf[1024], line[384];
+    char *rbuf = g_fault_rbuf;
+    char *line = g_fault_line;
     size_t llen = 0;
     int found = 0;
     for (;;) {
-        long nr = raw_syscall(__NR_read, mfd, (long)rbuf, sizeof(rbuf), 0, 0, 0);
+        long nr = raw_syscall(__NR_read, mfd, (long)rbuf, sizeof(g_fault_rbuf), 0, 0, 0);
         if (nr <= 0 && !llen) break;
         size_t ri = 0;
         while ((nr > 0 && ri < (size_t)nr) || (nr <= 0 && llen > 0)) {
@@ -193,7 +211,7 @@ static size_t fl_append_map_for(char *out, size_t cap, size_t pos,
                 while (ri < (size_t)nr) {
                     char ch = rbuf[ri++];
                     if (ch == '\n') { got = 1; break; }
-                    if (llen + 1 < sizeof(line)) line[llen++] = ch;
+                    if (llen + 1 < sizeof(g_fault_line)) line[llen++] = ch;
                 }
             } else {
                 got = 1;
@@ -207,15 +225,16 @@ static size_t fl_append_map_for(char *out, size_t cap, size_t pos,
                     *readable_out = 1;
                 if (vma_lo_out)
                     *vma_lo_out = vlo;
+                if (vma_hi_out)
+                    *vma_hi_out = vhi;
                 pos = fl_append_str(out, cap, pos, "  ");
                 pos = fl_append_str(out, cap, pos, tag);
                 pos = fl_append_str(out, cap, pos, ": ");
                 pos = fl_append_mem(out, cap, pos, line, llen);
-                struct vma_info vi;
-                if (vma_track_lookup(vlo, vhi, &vi) && vi.path[0]) {
-                    uint64_t foff = vi.file_off + (uint64_t)(addr - vi.start);
+                if (vma_track_lookup(vlo, vhi, &g_fault_vi) && g_fault_vi.path[0]) {
+                    uint64_t foff = g_fault_vi.file_off + (uint64_t)(addr - g_fault_vi.start);
                     pos = fl_append_str(out, cap, pos, " [vma=");
-                    pos = fl_append_str(out, cap, pos, vi.path);
+                    pos = fl_append_str(out, cap, pos, g_fault_vi.path);
                     pos = fl_append_str(out, cap, pos, "+");
                     pos = fl_append_hex(out, cap, pos, foff);
                     pos = fl_append_str(out, cap, pos, "]");
@@ -253,7 +272,7 @@ static size_t fl_append_u32_words(char *out, size_t cap, size_t pos,
     return pos;
 }
 
-static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
+static __attribute__((noinline)) void svbox_fault_log_slow(int sig, void *info_p, void *uctx_p)
 {
     uintptr_t si_addr = 0;
     int si_code = 0;
@@ -261,10 +280,60 @@ static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
         memcpy(&si_code, (const char *)info_p + 8, sizeof(si_code));
         memcpy(&si_addr, (const char *)info_p + 16, sizeof(si_addr));
     }
-    /* Skip ART's high-frequency implicit null-check SIGSEGVs (< 4 KiB). */
+    /* Skip high-frequency handled low-VA (64 KiB..4 GiB) null-page faults; always
+     * log fatal SIG_DFL, null-PC jumps (< 64 KiB), or high-VA (>= 4 GiB) faults. */
+    unsigned long guest_fn = (sig >= 1 && sig <= 64)
+        ? __atomic_load_n(&g_fault_sigact[sig].sa_handler, __ATOMIC_ACQUIRE)
+        : 0ul;
+    uint64_t pc_peek_early = 0;
+    if (uctx_p)
+        memcpy(&pc_peek_early, (const char *)uctx_p + 440, 8);
     int should_log = g_payload_config.fault_log[0] &&
-                     (sig != 11 || si_addr >= 0x1000ul);
+                     (sig != 11 || si_addr >= 0x1000ul || guest_fn <= 1ul ||
+                      pc_peek_early < 0x10000ull ||
+                      (pc_peek_early >= 0x100000000ull && hybrid_exec_active() &&
+                       hybrid_exec_overlaps(0x1000ul, (size_t)-0x2000ul)));
     if (should_log && !__atomic_exchange_n(&g_fault_logging_busy, 1, __ATOMIC_ACQ_REL)) {
+        long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+        if (pid != g_fault_last_pid) {
+            g_fault_last_pid = pid;
+            g_fault_total_logged = 0;
+            g_fault_seen_next = 0;
+            memset(g_fault_seen, 0, sizeof(g_fault_seen));
+        }
+        uint64_t pc_peek = 0;
+        if (uctx_p)
+            memcpy(&pc_peek, (const char *)uctx_p + 440, 8);
+        uintptr_t fpage = (uintptr_t)pc_peek & ~(uintptr_t)4095ul;
+        int skip_dup = (g_fault_total_logged >= 64u);
+        if (!skip_dup) {
+            int found_slot = -1;
+            for (int si = 0; si < 32; si++) {
+                if (g_fault_seen[si].pid == pid && g_fault_seen[si].sig == sig &&
+                    g_fault_seen[si].page == fpage) {
+                    found_slot = si;
+                    break;
+                }
+            }
+            if (found_slot >= 0) {
+                if (g_fault_seen[found_slot].count >= 2u) {
+                    skip_dup = 1;
+                } else {
+                    g_fault_seen[found_slot].count++;
+                }
+            } else {
+                unsigned int idx = g_fault_seen_next++ & 31u;
+                g_fault_seen[idx].pid = pid;
+                g_fault_seen[idx].sig = sig;
+                g_fault_seen[idx].page = fpage;
+                g_fault_seen[idx].count = 1u;
+            }
+        }
+        if (skip_dup) {
+            __atomic_store_n(&g_fault_logging_busy, 0, __ATOMIC_RELEASE);
+            goto forward_sig;
+        }
+        g_fault_total_logged++;
         uint64_t regs[31];
         uint64_t pc = 0, lr = 0, sp = 0;
         memset(regs, 0, sizeof(regs));
@@ -288,71 +357,98 @@ static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
                     comm[--cn] = '\0';
             }
         }
-        long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
         long tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
-        char out[4096];
+        uint64_t rlim_stack[2] = {0, 0};
+        raw_syscall(__NR_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, (long)rlim_stack, 0, 0);
+        char *out = g_fault_out;
+        const size_t out_cap = sizeof(g_fault_out);
         size_t pos = 0;
-        pos = fl_append_str(out, sizeof(out), pos, "[FAULT] pid=");
-        pos = fl_append_dec(out, sizeof(out), pos, pid);
-        pos = fl_append_str(out, sizeof(out), pos, " tid=");
-        pos = fl_append_dec(out, sizeof(out), pos, tid);
-        pos = fl_append_str(out, sizeof(out), pos, " comm=");
-        pos = fl_append_str(out, sizeof(out), pos, comm[0] ? comm : "?");
-        pos = fl_append_str(out, sizeof(out), pos, " sig=");
-        pos = fl_append_dec(out, sizeof(out), pos, sig);
-        pos = fl_append_str(out, sizeof(out), pos, " code=");
-        pos = fl_append_dec(out, sizeof(out), pos, si_code);
-        pos = fl_append_str(out, sizeof(out), pos, " addr=");
-        pos = fl_append_hex(out, sizeof(out), pos, (uint64_t)si_addr);
-        pos = fl_append_str(out, sizeof(out), pos, " pc=");
-        pos = fl_append_hex(out, sizeof(out), pos, pc);
-        pos = fl_append_str(out, sizeof(out), pos, " lr=");
-        pos = fl_append_hex(out, sizeof(out), pos, lr);
-        pos = fl_append_str(out, sizeof(out), pos, " sp=");
-        pos = fl_append_hex(out, sizeof(out), pos, sp);
-        pos = fl_append_str(out, sizeof(out), pos, "\n");
+        pos = fl_append_str(out, out_cap, pos, "[FAULT] pid=");
+        pos = fl_append_dec(out, out_cap, pos, pid);
+        pos = fl_append_str(out, out_cap, pos, " tid=");
+        pos = fl_append_dec(out, out_cap, pos, tid);
+        pos = fl_append_str(out, out_cap, pos, " comm=");
+        pos = fl_append_str(out, out_cap, pos, comm[0] ? comm : "?");
+        pos = fl_append_str(out, out_cap, pos, " sig=");
+        pos = fl_append_dec(out, out_cap, pos, sig);
+        pos = fl_append_str(out, out_cap, pos, " code=");
+        pos = fl_append_dec(out, out_cap, pos, si_code);
+        pos = fl_append_str(out, out_cap, pos, " addr=");
+        pos = fl_append_hex(out, out_cap, pos, (uint64_t)si_addr);
+        pos = fl_append_str(out, out_cap, pos, " pc=");
+        pos = fl_append_hex(out, out_cap, pos, pc);
+        pos = fl_append_str(out, out_cap, pos, " lr=");
+        pos = fl_append_hex(out, out_cap, pos, lr);
+        pos = fl_append_str(out, out_cap, pos, " sp=");
+        pos = fl_append_hex(out, out_cap, pos, sp);
+        pos = fl_append_str(out, out_cap, pos, " rlim_stack=");
+        pos = fl_append_hex(out, out_cap, pos, rlim_stack[0]);
+        pos = fl_append_str(out, out_cap, pos, "\n");
         for (int r = 0; r < 30; r += 6) {
-            pos = fl_append_str(out, sizeof(out), pos, "  X");
-            pos = fl_append_dec(out, sizeof(out), pos, r);
-            pos = fl_append_str(out, sizeof(out), pos, "..:");
+            pos = fl_append_str(out, out_cap, pos, "  X");
+            pos = fl_append_dec(out, out_cap, pos, r);
+            pos = fl_append_str(out, out_cap, pos, "..:");
             for (int k = 0; k < 6 && r + k < 30; k++) {
-                pos = fl_append_str(out, sizeof(out), pos, " ");
-                pos = fl_append_hex(out, sizeof(out), pos, regs[r + k]);
+                pos = fl_append_str(out, out_cap, pos, " ");
+                pos = fl_append_hex(out, out_cap, pos, regs[r + k]);
             }
-            pos = fl_append_str(out, sizeof(out), pos, "\n");
+            pos = fl_append_str(out, out_cap, pos, "\n");
         }
-        int pc_readable = 0, lr_readable = 0;
-        uintptr_t pc_lo = 0, lr_lo = 0;
-        pos = fl_append_map_for(out, sizeof(out), pos, "PC_MAP", (uintptr_t)pc, &pc_readable, &pc_lo);
+        int pc_readable = 0, lr_readable = 0, sp_readable = 0;
+        uintptr_t pc_lo = 0, lr_lo = 0, sp_lo = 0, sp_hi = 0;
+        pos = fl_append_map_for(out, out_cap, pos, "ADDR_MAP", si_addr, NULL, NULL, NULL);
+        pos = fl_append_map_for(out, out_cap, pos, "SP_MAP", (uintptr_t)sp, &sp_readable, &sp_lo, &sp_hi);
+        pos = fl_append_map_for(out, out_cap, pos, "PC_MAP", (uintptr_t)pc, &pc_readable, &pc_lo, NULL);
         if (pc_readable && (pc & 3u) == 0) {
             uint32_t insn = 0;
             memcpy(&insn, (const void *)(uintptr_t)pc, 4);
-            pos = fl_append_str(out, sizeof(out), pos, "  PC_INSN: ");
-            pos = fl_append_hex(out, sizeof(out), pos, insn);
-            pos = fl_append_str(out, sizeof(out), pos, "\n");
+            pos = fl_append_str(out, out_cap, pos, "  PC_INSN: ");
+            pos = fl_append_hex(out, out_cap, pos, insn);
+            pos = fl_append_str(out, out_cap, pos, "\n");
         }
-        pos = fl_append_map_for(out, sizeof(out), pos, "LR_MAP", (uintptr_t)lr, &lr_readable, &lr_lo);
+        pos = fl_append_map_for(out, out_cap, pos, "LR_MAP", (uintptr_t)lr, &lr_readable, &lr_lo, NULL);
         if (lr_readable && (lr & 3u) == 0 && lr >= lr_lo + 48u) {
-            pos = fl_append_u32_words(out, sizeof(out), pos, "LR_INSNS(-48..+12)", (uintptr_t)(lr - 48u), 16);
+            pos = fl_append_u32_words(out, out_cap, pos, "LR_INSNS(-48..+12)", (uintptr_t)(lr - 48u), 16);
+        }
+        pos = fl_append_map_for(out, out_cap, pos, "X19_MAP", (uintptr_t)regs[19], NULL, NULL, NULL);
+        pos = fl_append_map_for(out, out_cap, pos, "X0_MAP", (uintptr_t)regs[0], NULL, NULL, NULL);
+        if (sp_readable && sp_hi > sp_lo) {
+            uint64_t fp = regs[29];
+            for (int f = 0; f < 16 && fp >= sp && fp >= sp_lo && fp + 16u <= sp_hi && (fp & 7u) == 0; f++) {
+                uint64_t next_fp = 0, saved_lr = 0;
+                memcpy(&next_fp, (const void *)(uintptr_t)fp, 8);
+                memcpy(&saved_lr, (const void *)(uintptr_t)(fp + 8u), 8);
+                if (!saved_lr) break;
+                pos = fl_append_map_for(out, out_cap, pos, "BT", (uintptr_t)saved_lr, NULL, NULL, NULL);
+                if (next_fp <= fp) break;
+                fp = next_fp;
+            }
         }
         long lfd = raw_syscall(__NR_openat, -100, (long)g_payload_config.fault_log,
                                0x80441 /* O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC */,
                                0666, 0, 0);
         if (lfd >= 0) {
-            raw_syscall(__NR_write, lfd, (long)out, (long)pos, 0, 0, 0);
+            long end_off = raw_syscall(__NR_lseek, lfd, 0, 2 /* SEEK_END */, 0, 0, 0);
+            if (end_off >= 0 && end_off < 262144)
+                raw_syscall(__NR_write, lfd, (long)out, (long)pos, 0, 0, 0);
             raw_syscall(__NR_close, lfd, 0, 0, 0, 0, 0);
         }
         __atomic_store_n(&g_fault_logging_busy, 0, __ATOMIC_RELEASE);
     }
 
+forward_sig:
     if (sig >= 1 && sig <= 64) {
         unsigned long fn = __atomic_load_n(&g_fault_sigact[sig].sa_handler, __ATOMIC_ACQUIRE);
         unsigned long fl = __atomic_load_n(&g_fault_sigact[sig].sa_flags, __ATOMIC_RELAXED);
         if (fl & SA_RESETHAND_) {
-            struct k_sigaction_rec dfl;
-            memset(&dfl, 0, sizeof(dfl));
-            __atomic_store_n(&g_fault_wrapped[sig], 0, __ATOMIC_RELEASE);
-            raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
+            if (sig == 11 && hybrid_exec_active()) {
+                __atomic_store_n(&g_fault_sigact[sig].sa_handler, 0ul, __ATOMIC_RELEASE);
+            } else {
+                struct k_sigaction_rec dfl;
+                memset(&dfl, 0, sizeof(dfl));
+                __atomic_store_n(&g_fault_wrapped[sig], 0, __ATOMIC_RELEASE);
+                raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
+            }
         }
         if (fn > 1ul) {
             if (fl & SA_SIGINFO_)
@@ -365,6 +461,29 @@ static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
     struct k_sigaction_rec dfl;
     memset(&dfl, 0, sizeof(dfl));
     raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
+}
+
+static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
+{
+    if (sig == 11 && hybrid_exec_active()) {
+        uintptr_t alt_prev = 0;
+        int entered_alt = 0;
+        if (uctx_p) {
+            uint64_t gsp = 0;
+            memcpy(&gsp, (const char *)uctx_p + 432, 8);
+            if (gsp >= 0x10000ul) {
+                alt_prev = payload_stack_enter_alt((uintptr_t)gsp);
+                entered_alt = 1;
+            }
+        }
+        int handled = hybrid_exec_handle_sigsegv(sig, info_p, uctx_p);
+        if (entered_alt)
+            payload_stack_leave_alt(alt_prev);
+        if (handled)
+            return;
+        hybrid_exec_translate_bridge_fault(uctx_p);
+    }
+    svbox_fault_log_slow(sig, info_p, uctx_p);
 }
 
 static long wrapped_fault_sigaction(const long a[6])
@@ -386,12 +505,28 @@ static long wrapped_fault_sigaction(const long a[6])
         memcpy(&new_act, (const void *)a[1], sizeof(new_act));
         if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
             new_act.sa_mask &= ~(1ul << (SIGSYS - 1));
-        if (new_act.sa_handler > 1ul) {
+        if (hybrid_exec_active())
+            new_act.sa_mask &= ~(1ul << (11 - 1));
+        if (new_act.sa_handler > 1ul || (sig == 11 && hybrid_exec_active())) {
             memcpy(&g_fault_sigact[sig], &new_act, sizeof(new_act));
             __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
             struct k_sigaction_rec wrap = new_act;
             wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
             wrap.sa_flags |= SA_SIGINFO_;
+            if (sig == 11 && hybrid_exec_active()) {
+                wrap.sa_flags |= SA_NODEFER_;
+                wrap.sa_flags &= ~SA_RESETHAND_;
+                /* Block async signals atomically during SIGSEGV entry/exit on
+                 * sigaltstack so stop-the-world GC signals never catch the thread
+                 * inside the kernel/vdso sigaltstack frame. Keep synchronous fault
+                 * signals unblocked; the bridge lazily restores uc_sigmask once on
+                 * payload_stack and re-blocks before rt_sigreturn. */
+                unsigned long sync_mask = (1ul << (4 - 1)) | (1ul << (5 - 1)) |
+                                          (1ul << (6 - 1)) | (1ul << (7 - 1)) |
+                                          (1ul << (8 - 1)) | (1ul << (11 - 1)) |
+                                          (1ul << (31 - 1));
+                wrap.sa_mask = ~sync_mask;
+            }
             rc = raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, (long)&host_old, 8, 0, 0);
             if (rc < 0)
                 __atomic_store_n(&g_fault_wrapped[sig], was_wrapped, __ATOMIC_RELEASE);
@@ -411,6 +546,35 @@ static long wrapped_fault_sigaction(const long a[6])
             memcpy((void *)a[2], &host_old, sizeof(host_old));
     }
     return rc;
+}
+
+void hybrid_exec_ensure_sigsegv(void)
+{
+    if (!hybrid_exec_active())
+        return;
+    if (__atomic_load_n(&g_fault_wrapped[11], __ATOMIC_ACQUIRE))
+        return;
+    struct k_sigaction_rec cur;
+    memset(&cur, 0, sizeof(cur));
+    if (raw_syscall(__NR_rt_sigaction, 11, 0, (long)&cur, 8, 0, 0) != 0)
+        return;
+    if (cur.sa_handler == (unsigned long)(uintptr_t)&svbox_fault_log_handler)
+        return;
+    if (cur.sa_handler > 1ul)
+        memcpy(&g_fault_sigact[11], &cur, sizeof(cur));
+    __atomic_store_n(&g_fault_wrapped[11], 1, __ATOMIC_RELEASE);
+    struct k_sigaction_rec wrap = cur;
+    wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
+    wrap.sa_flags |= SA_SIGINFO_ | SA_NODEFER_;
+    wrap.sa_flags &= ~SA_RESETHAND_;
+    {
+        unsigned long sync_mask = (1ul << (4 - 1)) | (1ul << (5 - 1)) |
+                                  (1ul << (6 - 1)) | (1ul << (7 - 1)) |
+                                  (1ul << (8 - 1)) | (1ul << (11 - 1)) |
+                                  (1ul << (31 - 1));
+        wrap.sa_mask = ~sync_mask;
+    }
+    raw_syscall(__NR_rt_sigaction, 11, (long)&wrap, 0, 8, 0, 0);
 }
 
 static int is_sync_fault_sig(int sig)
@@ -446,12 +610,17 @@ void integrity_sanitize_sigreturn_mask(void *uctx)
 {
     if (!uctx)
         return;
-    if (!g_payload_config.seccomp_backstop && !g_payload_config.trap_sigsys)
+    unsigned long unblock = 0;
+    if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
+        unblock |= (1ul << (SIGSYS - 1));
+    if (hybrid_exec_active())
+        unblock |= (1ul << (11 - 1));
+    if (!unblock)
         return;
-    /* Keep SIGSYS unblocked across rt_sigreturn even if the guest signal
-     * handler modified ucontext->uc_sigmask directly (offset 40 on AArch64). */
+    /* Keep SIGSYS / hybrid SIGSEGV unblocked across rt_sigreturn even if the guest
+     * signal handler modified ucontext->uc_sigmask directly (offset 40 on AArch64). */
     unsigned long *sigmask = (unsigned long *)((char *)uctx + 40);
-    *sigmask &= ~(1ul << (SIGSYS - 1));
+    *sigmask &= ~unblock;
 }
 
 static long wrapped_sigaction(const long a[6])
@@ -473,7 +642,10 @@ static long wrapped_sigaction(const long a[6])
         memcpy(&new_act, (const void *)a[1], sizeof(new_act));
         if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
             new_act.sa_mask &= ~(1ul << (SIGSYS - 1));
-        int want_wrap = (new_act.sa_handler > 1ul && !(new_act.sa_flags & SA_ONSTACK_));
+        if (hybrid_exec_active())
+            new_act.sa_mask &= ~(1ul << (11 - 1));
+        int want_wrap = (new_act.sa_handler > 1ul &&
+                         (!(new_act.sa_flags & SA_ONSTACK_) || hybrid_exec_active()));
         if (want_wrap) {
             /* Publish handler before installing trampoline so a concurrent
              * signal immediately sees a valid target. */
@@ -482,6 +654,13 @@ static long wrapped_sigaction(const long a[6])
             struct k_sigaction_rec wrap = new_act;
             wrap.sa_handler = (unsigned long)(uintptr_t)&payload_sig_trampoline;
             wrap.sa_flags |= SA_SIGINFO_;
+            /* When hybrid-exec fault dispatch runs on payload_stack (after switching
+             * off sigaltstack), an async signal with SA_ONSTACK would reset SP to the
+             * top of sigaltstack and clobber the suspended fault frame. Clearing
+             * SA_ONSTACK on wrapped async signals delivers them onto payload_stack
+             * (or guest stack), where payload_sig_trampoline safely switches to guest_sp. */
+            if (hybrid_exec_active())
+                wrap.sa_flags &= ~SA_ONSTACK_;
             rc = raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, (long)&host_old, 8, 0, 0);
             if (rc < 0)
                 __atomic_store_n(&g_sig_wrapped[sig], was_wrapped, __ATOMIC_RELEASE);
@@ -520,30 +699,57 @@ int integrity_check(long number, const long a[6], long *result)
         *result = wrapped_sigaction(a);
         return 1;
     }
-    if (g_payload_config.fault_log[0] && number == __NR_rt_sigaction &&
-        ((int)a[0] == 4 /* SIGILL */ || (int)a[0] == 7 /* SIGBUS */ || (int)a[0] == 11 /* SIGSEGV */)) {
+    if ((g_payload_config.fault_log[0] || hybrid_exec_active()) && number == __NR_rt_sigaction &&
+        ((int)a[0] == 11 /* SIGSEGV */ ||
+         (g_payload_config.fault_log[0] &&
+          ((int)a[0] == 4 /* SIGILL */ || (int)a[0] == 5 /* SIGTRAP */ ||
+           (int)a[0] == 6 /* SIGABRT */ || (int)a[0] == 7 /* SIGBUS */ ||
+           (int)a[0] == 8 /* SIGFPE */)))) {
         *result = wrapped_fault_sigaction(a);
         return 1;
     }
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys) &&
+    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
         number == __NR_rt_sigaction && a[1] && a[3] == 8) {
         struct k_sigaction_rec na;
         memcpy(&na, (const void *)a[1], sizeof(na));
-        unsigned long sigsys_bit = 1ul << (SIGSYS - 1);
-        if (na.sa_mask & sigsys_bit) {
-            na.sa_mask &= ~sigsys_bit;
+        unsigned long unblock = 0;
+        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
+            unblock |= (1ul << (SIGSYS - 1));
+        if (hybrid_exec_active())
+            unblock |= (1ul << (11 - 1));
+        if (na.sa_mask & unblock) {
+            na.sa_mask &= ~unblock;
             *result = raw_syscall(__NR_rt_sigaction, a[0], (long)&na, a[2], a[3], 0, 0);
             return 1;
         }
     }
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys) &&
+    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
+        number == __NR_rt_sigsuspend && a[0] && a[1] == 8) {
+        unsigned long set = 0;
+        memcpy(&set, (const void *)a[0], sizeof(set));
+        unsigned long unblock = 0;
+        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
+            unblock |= (1ul << (SIGSYS - 1));
+        if (hybrid_exec_active())
+            unblock |= (1ul << (11 - 1));
+        if (set & unblock) {
+            set &= ~unblock;
+            *result = raw_syscall(__NR_rt_sigsuspend, (long)&set, 8, 0, 0, 0, 0);
+            return 1;
+        }
+    }
+    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
         number == __NR_rt_sigprocmask && a[1] && a[3] == 8 &&
         (a[0] == 0 /* SIG_BLOCK */ || a[0] == 2 /* SIG_SETMASK */)) {
         unsigned long set = 0;
         memcpy(&set, (const void *)a[1], sizeof(set));
-        unsigned long sigsys_bit = 1ul << (SIGSYS - 1);
-        if (set & sigsys_bit) {
-            set &= ~sigsys_bit;
+        unsigned long unblock = 0;
+        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
+            unblock |= (1ul << (SIGSYS - 1));
+        if (hybrid_exec_active())
+            unblock |= (1ul << (11 - 1));
+        if (set & unblock) {
+            set &= ~unblock;
             *result = raw_syscall(__NR_rt_sigprocmask, a[0], (long)&set, a[2], a[3], 0, 0);
             return 1;
         }

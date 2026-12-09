@@ -4,6 +4,7 @@
 #include "hook_runtime.h"
 #include "config.h"
 #include "platform.h"
+#include "sigsafe_lock.h"
 #include "stub.h"
 #include "syscall_nums.h"
 
@@ -110,17 +111,16 @@ static int protected_add(uintptr_t lo, uintptr_t hi)
 #define INTERNAL_ARENA_MAX_PAGES 65536u /* 256 MiB / 4 KiB */
 #define INTERNAL_ARENA_WORDS     (INTERNAL_ARENA_MAX_PAGES / 64u)
 static uint64_t g_arena_bits[INTERNAL_ARENA_WORDS];
-static volatile int g_arena_lock;
+static struct svbox_sigsafe_lock g_arena_lock;
 static unsigned g_arena_rover;
 
 static inline void arena_lock(void)
 {
-    while (__atomic_test_and_set(&g_arena_lock, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    svbox_sigsafe_lock(&g_arena_lock);
 }
 static inline void arena_unlock(void)
 {
-    __atomic_clear(&g_arena_lock, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_arena_lock);
 }
 
 static int arena_bit_get(unsigned p)
@@ -288,21 +288,20 @@ struct vma_slot {
 
 static struct vma_slot g_vmas[VMA_TRACK_MAX];
 static unsigned g_vma_hi; /* high-water slot index */
-static int g_vma_lock;
+static struct svbox_sigsafe_lock g_vma_lock;
 static uint32_t g_vma_seq; /* seqlock for lock-free fast-path checks */
 static uintptr_t g_vma_min_start = ~(uintptr_t)0;
 static uintptr_t g_vma_max_end = 0;
 
 static inline void vma_lock(void)
 {
-    while (__atomic_test_and_set(&g_vma_lock, __ATOMIC_ACQUIRE))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_vma_lock);
     __atomic_fetch_add(&g_vma_seq, 1u, __ATOMIC_RELEASE);
 }
 static inline void vma_unlock(void)
 {
     __atomic_fetch_add(&g_vma_seq, 1u, __ATOMIC_RELEASE);
-    __atomic_clear(&g_vma_lock, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_vma_lock);
 }
 
 static inline void vma_note_bounds_locked(uintptr_t s, uintptr_t e)
@@ -565,6 +564,79 @@ int vma_track_lookup(uintptr_t start, uintptr_t end, struct vma_info *out)
         }
     }
     return 0;
+}
+
+int vma_track_next_entry(uintptr_t start, uintptr_t end, struct vma_info *out)
+{
+    if (!out || end <= start)
+        return 0;
+    int found = 0;
+    struct vma_info best;
+    if (__atomic_load_n(&g_vma_hi, __ATOMIC_ACQUIRE) > 0) {
+        int need_lock = 1;
+        uint32_t seq0 = __atomic_load_n(&g_vma_seq, __ATOMIC_ACQUIRE);
+        if ((seq0 & 1u) == 0) {
+            uintptr_t bmin = __atomic_load_n(&g_vma_min_start, __ATOMIC_RELAXED);
+            uintptr_t bmax = __atomic_load_n(&g_vma_max_end, __ATOMIC_RELAXED);
+            if (end <= bmin || start >= bmax) {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&g_vma_seq, __ATOMIC_RELAXED) == seq0)
+                    need_lock = 0;
+            }
+        }
+        if (need_lock) {
+            vma_lock();
+            unsigned hi = g_vma_hi;
+            for (unsigned i = 0; i < hi; i++) {
+                uintptr_t s = g_vmas[i].start, e = g_vmas[i].end;
+                if (!e || !g_vmas[i].host_path[0] || e <= start || s >= end)
+                    continue;
+                if (!found || s < best.start || (s == best.start && e > best.end)) {
+                    best.start = s;
+                    best.end = e;
+                    best.file_off = g_vmas[i].file_off;
+                    best.dev = g_vmas[i].dev;
+                    best.ino = g_vmas[i].ino;
+                    best.is_guest_path = g_vmas[i].is_guest_path;
+                    best.is_exec_copy = g_vmas[i].is_exec_copy;
+                    __builtin_memcpy(best.path, g_vmas[i].host_path, sizeof(best.path));
+                    found = 1;
+                }
+            }
+            vma_unlock();
+        }
+    }
+    uint32_t icnt = g_payload_config.init_vma_count;
+    if (icnt > CONFIG_MAX_INIT_VMAS) icnt = CONFIG_MAX_INIT_VMAS;
+    for (uint32_t i = 0; i < icnt; i++) {
+        const struct init_vma *iv = &g_payload_config.init_vmas[i];
+        uintptr_t s = (uintptr_t)iv->start, e = (uintptr_t)iv->end;
+        if (!e || e <= start || s >= end)
+            continue;
+        const char *src = iv->is_interp ? g_payload_config.exec_interp_path
+                                        : g_payload_config.exec_exe;
+        if (!src[0])
+            continue;
+        if (!found || s < best.start || (s == best.start && e > best.end)) {
+            best.start = s;
+            best.end = e;
+            best.file_off = iv->file_off;
+            best.dev = iv->dev;
+            best.ino = iv->ino;
+            best.is_guest_path = iv->is_interp ? 0 : 1;
+            best.is_exec_copy = 1;
+            size_t n = 0;
+            while (src[n] && n + 1 < sizeof(best.path)) {
+                best.path[n] = src[n];
+                n++;
+            }
+            best.path[n] = '\0';
+            found = 1;
+        }
+    }
+    if (found)
+        *out = best;
+    return found;
 }
 
 int vma_track_next_overlap(uintptr_t start, uintptr_t end,

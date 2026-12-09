@@ -265,11 +265,13 @@ fast_path_sigreturn:
     .global payload_sig_trampoline
     .type payload_sig_trampoline, %function
 payload_sig_trampoline:
-    stp     x29, x30, [sp, #-64]!
+    stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
     stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    str     xzr, [sp, #80]      /* live_regs_ptr output slot */
 
     mov     x19, x0             /* sig */
     mov     x20, x1             /* siginfo_t * */
@@ -281,13 +283,36 @@ payload_sig_trampoline:
     cbz     x22, .Lsig_done
 
     mov     x0, sp
-    bl      payload_stack_lookup_guest_sp
+    add     x1, sp, #80
+    bl      payload_stack_lookup_guest_ctx
+    cbnz    x0, .Lsig_on_pstack
+    cbz     x21, .Lsig_direct
+    ldr     x0, [x21, #432]     /* ucontext->uc_mcontext.sp (e.g. SA_ONSTACK interrupting payload_stack) */
+    add     x1, sp, #80
+    bl      payload_stack_lookup_guest_ctx
     cbz     x0, .Lsig_direct
 
-    /* Interrupted on payload_stack: switch onto real guest stack (x0). */
+.Lsig_on_pstack:
+    /* Interrupted on payload_stack: switch onto real guest stack (x0).
+     * If live_regs_ptr is non-NULL (interrupted while interpreting guest code),
+     * spill all 31 live guest GPRs (x0..x30) onto the guest stack below guest SP
+     * so conservative stack scanners see every live register root. */
     mov     x23, sp             /* saved payload SP */
-    mov     x24, x0             /* saved guest SP */
+    and     x24, x0, #-16       /* 16-byte aligned real guest SP */
+    ldr     x25, [x23, #80]     /* live_regs_ptr (or 0) */
+    cbz     x25, .Lsig_no_spill
+    sub     sp, x24, #288       /* 32B scratch + 256B for 31 guest GPRs */
+    add     x9, sp, #32
+    mov     x10, #31
+.Lsig_spill_loop:
+    ldr     x11, [x25], #8
+    str     x11, [x9], #8
+    subs    x10, x10, #1
+    b.ne    .Lsig_spill_loop
+    b       .Lsig_sp_ready
+.Lsig_no_spill:
     sub     sp, x24, #32
+.Lsig_sp_ready:
     add     x0, sp, #8          /* &saved_tid */
     bl      reentry_suspend_current
     str     x0, [sp, #0]        /* saved reentry_slot */
@@ -321,6 +346,48 @@ payload_sig_trampoline:
 .Lsig_done:
     mov     x0, x21
     bl      integrity_sanitize_sigreturn_mask
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+/* Run fn(a0, a1, a2) on a dedicated 64 KiB payload stack so signal-context
+ * dispatch (e.g. hybrid-exec fault handling and nested guest syscalls like
+ * openat/walk) cannot overflow small thread sigaltstacks (8-16 KiB). */
+    .align 4
+    .global payload_call_on_stack
+    .type payload_call_on_stack, %function
+payload_call_on_stack:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+
+    mov     x19, x0             /* fn */
+    mov     x20, x1             /* a0 */
+    mov     x21, x2             /* a1 */
+    mov     x22, x3             /* a2 */
+    mov     x0, x4              /* guest_sp */
+    bl      payload_stack_claim
+    mov     x23, x0             /* claimed stack top (or 0) */
+    mov     x24, sp             /* saved caller sp */
+    cbz     x23, 1f
+    mov     sp, x23
+1:
+    mov     x0, x20
+    mov     x1, x21
+    mov     x2, x22
+    blr     x19
+    mov     x19, x0             /* return value */
+    mov     sp, x24             /* restore caller sp before releasing stack */
+    cbz     x23, 2f
+    mov     x0, x23
+    bl      payload_stack_release
+2:
+    mov     x0, x19
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]

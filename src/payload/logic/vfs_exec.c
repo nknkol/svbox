@@ -213,7 +213,7 @@ static int elf_interpreter(const char *path, long fd, ExecScratch *s)
 #define UEXEC_MAX_PROTS   32
 
 struct uexec_unmap { uint64_t addr, len; };
-struct uexec_seg   { uint64_t file_off, vaddr, filesz, memsz; };
+struct uexec_seg   { uint64_t file_off, vaddr, filesz, memsz, prot, direct_ok; };
 struct uexec_prot  { uint64_t addr, len, prot; };
 struct uexec_keep  { uint64_t lo, hi; };
 
@@ -493,7 +493,23 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
     if ((uint64_t)mapped != plan->map_base)
         uexec_syscall(__NR_exit_group, 126, 0, 0, 0, 0, 0);
 
+    uint8_t seg_direct[UEXEC_MAX_SEGS];
     for (size_t i = 0; i < plan->seg_count; i++) {
+        seg_direct[i] = 0;
+        if (plan->segs[i].direct_ok) {
+            uint64_t plo = plan->segs[i].vaddr & ~(uint64_t)(UEXEC_PAGE_SIZE - 1);
+            uint64_t phi = (plan->segs[i].vaddr + plan->segs[i].memsz + UEXEC_PAGE_SIZE - 1) &
+                           ~(uint64_t)(UEXEC_PAGE_SIZE - 1);
+            uint64_t off_pg = plan->segs[i].file_off & ~(uint64_t)(UEXEC_PAGE_SIZE - 1);
+            long dm = uexec_syscall(__NR_mmap, (long)plo, (long)(phi - plo),
+                                    (long)plan->segs[i].prot,
+                                    0x12 /* MAP_PRIVATE|MAP_FIXED */,
+                                    (long)plan->elf_fd, (long)off_pg);
+            if ((uint64_t)dm == plo) {
+                seg_direct[i] = 1;
+                continue;
+            }
+        }
         if (plan->segs[i].filesz > 0) {
             long r = uexec_pread_all((int)plan->elf_fd,
                                      (void *)(uintptr_t)plan->segs[i].vaddr,
@@ -506,6 +522,20 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
     uexec_syscall(__NR_close, (long)plan->elf_fd, 0, 0, 0, 0, 0);
 
     for (size_t i = 0; i < plan->prot_count; i++) {
+        int covered_direct = 0;
+        uint64_t pa = plan->prots[i].addr, pb = pa + plan->prots[i].len;
+        for (size_t s = 0; s < plan->seg_count; s++) {
+            if (!seg_direct[s]) continue;
+            uint64_t slo = plan->segs[s].vaddr & ~(uint64_t)(UEXEC_PAGE_SIZE - 1);
+            uint64_t shi = (plan->segs[s].vaddr + plan->segs[s].memsz + UEXEC_PAGE_SIZE - 1) &
+                           ~(uint64_t)(UEXEC_PAGE_SIZE - 1);
+            if (slo <= pa && pb <= shi && plan->segs[s].prot == plan->prots[i].prot) {
+                covered_direct = 1;
+                break;
+            }
+        }
+        if (covered_direct)
+            continue;
         int is_exec = (plan->prots[i].prot & 4 /* PROT_EXEC */) != 0;
         /* Fast path: try direct mprotect first (succeeds directly with
          * ALLOW_WRITABLE_CODE_MEMORY without touching PR_HM_JIT). */
@@ -631,6 +661,12 @@ static long userspace_reexec_loader(const char *loader_path, char *const argv[],
             segs[seg_count].vaddr = ph->p_vaddr;
             segs[seg_count].filesz = ph->p_filesz;
             segs[seg_count].memsz = ph->p_memsz;
+            segs[seg_count].prot = pr;
+            segs[seg_count].direct_ok =
+                ((g_payload_config.ro_file_map[0] || g_payload_config.payload_path[0]) &&
+                 !(pr & 2) && ph->p_filesz == ph->p_memsz &&
+                 (ph->p_offset & (UEXEC_PAGE_SIZE - 1)) ==
+                 (ph->p_vaddr & (UEXEC_PAGE_SIZE - 1))) ? 1 : 0;
             seg_lo[seg_count] = plo;
             seg_hi[seg_count] = phi;
             seg_prot[seg_count] = pr;
@@ -640,6 +676,16 @@ static long userspace_reexec_loader(const char *loader_path, char *const argv[],
     if (seg_count == 0 || min_pg >= max_pg) {
         uexec_syscall(__NR_close, elf_fd, 0, 0, 0, 0, 0);
         return -ENOEXEC;
+    }
+    /* Clear direct_ok if any two segments share a page. */
+    for (size_t i = 0; i < seg_count; i++) {
+        if (!segs[i].direct_ok) continue;
+        for (size_t j = 0; j < seg_count; j++) {
+            if (i != j && seg_lo[i] < seg_hi[j] && seg_lo[j] < seg_hi[i]) {
+                segs[i].direct_ok = 0;
+                break;
+            }
+        }
     }
 
     uint64_t bounds[UEXEC_MAX_SEGS * 2];
@@ -1111,7 +1157,15 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     s->handoff.cfg.guest_auxv_bytes = 0;
     s->handoff.cfg.protected_count = 0;
 
-    if ((ret = copy_bounded(s->handoff.exec_target, sizeof(s->handoff.exec_target), target)) < 0 ||
+    const char *final_guest = bf
+        ? ((bf->flags & BINFMT_FLAG_GUEST) ? s->binfmt_interp_guest : NULL)
+        : (script ? s->interpreter_guest : s->guest);
+    char mapped_target[CONFIG_MAX_PATH];
+    const char *exec_host = target;
+    if (final_guest && ro_file_map_lookup(final_guest, mapped_target, sizeof(mapped_target)))
+        exec_host = mapped_target;
+
+    if ((ret = copy_bounded(s->handoff.exec_target, sizeof(s->handoff.exec_target), exec_host)) < 0 ||
         (ret = copy_bounded(s->handoff.exec_path, sizeof(s->handoff.exec_path),
                             exec_fd >= 0 ? fd_guest : s->guest)) < 0 ||
         (ret = copy_bounded(s->handoff.exec_exe, sizeof(s->handoff.exec_exe),
@@ -1127,9 +1181,14 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
             goto done;
     }
 
-    if (dynamic && !cfg->isolate && cfg->guard == GUARD_READS) {
+    if (dynamic && !cfg->isolate && (cfg->guard == GUARD_READS || cfg->ro_file_map[0])) {
+        char mapped_interp[CONFIG_MAX_PATH];
+        const char *interp_host = s->elf_interp_host;
+        if (s->elf_interp_guest[0] &&
+            ro_file_map_lookup(s->elf_interp_guest, mapped_interp, sizeof(mapped_interp)))
+            interp_host = mapped_interp;
         if ((ret = copy_bounded(s->handoff.exec_interp, sizeof(s->handoff.exec_interp),
-                                s->elf_interp_host)) < 0)
+                                interp_host)) < 0)
             goto done;
     }
 

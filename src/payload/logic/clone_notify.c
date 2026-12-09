@@ -43,6 +43,9 @@ __attribute__((weak)) void broker_clone_finish(unsigned long flags, long result)
 /* The payload stacks (syscall_disp.c); absent in unit tests. */
 __attribute__((weak)) void payload_stack_clone_finish(unsigned long flags, long result)
 { (void)flags; (void)result; }
+/* The shared memory arena (hybrid_exec.c); absent in unit tests. */
+__attribute__((weak)) void hybrid_arena_clone_finish(unsigned long flags, long result)
+{ (void)flags; (void)result; }
 
 #include <stddef.h>
 __attribute__((weak)) long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
@@ -253,6 +256,7 @@ struct clone_return clone_notify_finish(void *transaction, long result)
     }
     broker_clone_finish(t->event.flags, result);
     payload_stack_clone_finish(t->event.flags, result);
+    hybrid_arena_clone_finish(t->event.flags, result);
     clone_observer_finish(&t->event, result);
     release(t, result < 0 ? PARENT_DONE | CHILD_DONE :
                result ? PARENT_DONE : CHILD_DONE, 0);

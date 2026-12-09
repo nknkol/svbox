@@ -295,6 +295,35 @@ typedef struct payload_config {
     char abstract_ns[24];
     uint64_t guest_auxv_bytes;
     uint64_t guest_auxv[CONFIG_AUXV_PAIRS * 2];
+    /* Optional external payload binary path (--payload) inherited across exec. */
+    char payload_path[CONFIG_MAX_PATH];
+    /* Optional read-only file overlay manifest (--ro-file-map FILE):
+     * host TSV lines "<guest_path>\t<host_path>\n" (whole-file),
+     * "<guest_path>\t<host_path>\t<off_hex>\t<len_hex>\n" (byte slice),
+     * "#sha256:<16hex>\t<host_path>\n" (content-hash match), or
+     * "#soname:<basename>\t<host_path>\n" (ABI-compatible basename match). */
+    char ro_file_map[CONFIG_MAX_PATH];
+    /* --ro-exec-policy compat|strict|hybrid:
+     *   0 = compat (allow anonymous exec copy fallback)
+     *   1 = strict (refuse any unmapped/unsigned executable mapping with -EACCES)
+     *   2 = hybrid (downgrade unmapped file PROT_EXEC to PROT_READ and dispatch
+     *               instruction-fetch faults to --hybrid-bridge) */
+    int32_t ro_exec_policy;
+    int32_t _ro_exec_pad;
+    /* --exec-deny-log FILE: append deduplicated records when strict policy denies exec. */
+    char exec_deny_log[CONFIG_MAX_PATH];
+    /* --hybrid-bridge FILE: optional read-only signed freestanding bridge ELF. */
+    char hybrid_bridge[CONFIG_MAX_PATH];
+    /* --hybrid-rpc-sock PATH: optional host Unix socket for external JIT service. */
+    char hybrid_rpc_sock[CONFIG_MAX_PATH];
+    /* --hybrid-arena-gb N: optional 1..4 GiB naturally aligned shared memfd
+     * low-VA window for managed allocations (0 = default 512 MiB window). */
+    uint32_t hybrid_arena_gb;
+    /* --hybrid-arena-min-uid UID: activate managed low-VA window only once
+     * process effective UID reaches >= UID (0 = immediate on first use). */
+    uint32_t hybrid_arena_min_uid;
+    /* --hybrid-arena-base HEX: optional preferred 4 GiB-aligned base VA. */
+    uint64_t hybrid_arena_base;
 } payload_config_t;
 
 extern payload_config_t g_payload_config;

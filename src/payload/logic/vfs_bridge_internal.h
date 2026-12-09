@@ -175,6 +175,14 @@ int pb_union_fd(Bridge *b, int fd);
 bool pb_lexical_path(const char *path);
 int pb_resolve(Bridge *b, int dirfd, const char *path, bool follow);
 
+/* ro_file_map.c */
+int ro_file_map_lookup(const char *guest, char *host_out, size_t cap);
+int ro_file_map_reverse(const char *host, char *guest_out, size_t cap);
+int ro_file_map_lookup_slice(const char *guest, uint64_t file_off, uint64_t map_len,
+                             char *host_out, size_t cap, uint64_t *slice_off_out);
+int ro_file_map_lookup_by_fd(int fd, const char *guest_path, char *host_out, size_t cap,
+                             int *match_kind_out);
+
 /* vfs_ops.c */
 long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *origin);
 
@@ -199,6 +207,7 @@ long pb_proc_cpuinfo(Bridge *b, int flags);
 long pb_proc_meminfo(Bridge *b, int flags);
 long pb_proc_fallback(Bridge *b, int flags);
 long pb_proc_readlink(Bridge *b, long a[6]);
+long pb_proc_peer_call(Bridge *b, long number, long a[6], const char *path);
 int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc);
 void pb_vfd_record(int fd, const char *guest_path);
 int pb_vfd_guest_path(int fd, char *out, size_t cap);

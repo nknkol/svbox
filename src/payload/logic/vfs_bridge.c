@@ -3,6 +3,7 @@
  * isolation optimistic retry loop, getdents visibility filter, and public
  * proot_* entry points (see vfs_bridge_internal.h for sibling modules). */
 #include "vfs_bridge_internal.h"
+#include "sigsafe_lock.h"
 
 size_t proot_bridge_scratch_size(void) { return sizeof(Bridge); }
 
@@ -330,14 +331,11 @@ static struct dir_name {
     unsigned long dev, ino;
     char guest[PATH_MAX];
 } dir_names[DIR_NAMES];
-static int dir_names_lock, dir_names_next;
+static struct svbox_sigsafe_lock dir_names_lock;
+static int dir_names_next;
 
-static void dir_names_take(void)
-{
-    while (__atomic_exchange_n(&dir_names_lock, 1, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
-}
-static void dir_names_drop(void) { __atomic_store_n(&dir_names_lock, 0, __ATOMIC_RELEASE); }
+static void dir_names_take(void) { svbox_sigsafe_lock(&dir_names_lock); }
+static void dir_names_drop(void) { svbox_sigsafe_unlock(&dir_names_lock); }
 
 static int cached_dir_name(int fd, char *guest, struct stat *st, bool store)
 {

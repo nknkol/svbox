@@ -14,7 +14,9 @@
 #include "bpf_emu.h"
 #include "hook_runtime.h"
 #include "host_syscall.h"
+#include "hybrid_exec.h"
 #include "platform.h"
+#include "sigsafe_lock.h"
 #include "vdev.h"
 #include "vfs_bridge.h"
 
@@ -28,6 +30,8 @@
 #define MAP_PRIVATE   0x02
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
+extern int ro_file_map_lookup_slice(const char *guest, uint64_t file_off, uint64_t map_len,
+                                    char *host_out, size_t cap, uint64_t *slice_off_out);
 extern void _start(void);
 extern void fast_passthrough_svc(void);
 extern void fast_passthrough_after(void);
@@ -172,6 +176,128 @@ static int parse_maps_dec(const char **pp, const char *end, uint64_t *out)
     return 1;
 }
 
+/* Lightweight tracker for non-executable private file-backed VMAs.
+ * Calling mprotect(..., PROT_EXEC) directly on an unsigned private file
+ * mapping can stall in host kernel code-signing verification before failing
+ * with -EPERM/-EACCES/-EINVAL; detecting the overlap up front lets us
+ * materialize the private file pages as anonymous copies immediately while
+ * keeping the hot anonymous-JIT mprotect path zero-syscall. */
+struct file_priv_vma {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+#define FILE_PRIV_VMA_MAX 2048
+static struct file_priv_vma g_file_priv_vmas[FILE_PRIV_VMA_MAX];
+static uint32_t g_file_priv_count = 0;
+static struct svbox_sigsafe_lock g_file_priv_lock;
+
+static inline void file_priv_lock(void)
+{
+    svbox_sigsafe_lock(&g_file_priv_lock);
+}
+
+static inline void file_priv_unlock(void)
+{
+    svbox_sigsafe_unlock(&g_file_priv_lock);
+}
+
+static void file_priv_vma_remove_locked(uintptr_t lo, uintptr_t hi)
+{
+    uint32_t i = 0;
+    while (i < g_file_priv_count) {
+        uintptr_t s = g_file_priv_vmas[i].start;
+        uintptr_t e = g_file_priv_vmas[i].end;
+        if (e <= lo || s >= hi) {
+            i++;
+            continue;
+        }
+        if (s >= lo && e <= hi) {
+            g_file_priv_vmas[i] = g_file_priv_vmas[--g_file_priv_count];
+            continue;
+        }
+        if (s < lo && e > hi) {
+            g_file_priv_vmas[i].end = lo;
+            if (g_file_priv_count < FILE_PRIV_VMA_MAX) {
+                g_file_priv_vmas[g_file_priv_count].start = hi;
+                g_file_priv_vmas[g_file_priv_count].end = e;
+                g_file_priv_count++;
+            }
+            i++;
+        } else if (s < lo) {
+            g_file_priv_vmas[i].end = lo;
+            i++;
+        } else {
+            g_file_priv_vmas[i].start = hi;
+            i++;
+        }
+    }
+}
+
+static void file_priv_vma_add(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    file_priv_lock();
+    file_priv_vma_remove_locked(lo, hi);
+    if (g_file_priv_count >= FILE_PRIV_VMA_MAX) {
+        /* Evict oldest entry to keep bounded memory. */
+        for (uint32_t j = 1; j < FILE_PRIV_VMA_MAX; j++)
+            g_file_priv_vmas[j - 1] = g_file_priv_vmas[j];
+        g_file_priv_count = FILE_PRIV_VMA_MAX - 1;
+    }
+    g_file_priv_vmas[g_file_priv_count].start = lo;
+    g_file_priv_vmas[g_file_priv_count].end = hi;
+    g_file_priv_count++;
+    file_priv_unlock();
+}
+
+static void file_priv_vma_remove(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_file_priv_count, __ATOMIC_RELAXED))
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    file_priv_lock();
+    file_priv_vma_remove_locked(lo, hi);
+    file_priv_unlock();
+}
+
+static int file_priv_vma_overlaps(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_file_priv_count, __ATOMIC_RELAXED))
+        return 0;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return 0;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return 0;
+    int hit = 0;
+    file_priv_lock();
+    for (uint32_t i = 0; i < g_file_priv_count; i++) {
+        if (g_file_priv_vmas[i].end > lo && g_file_priv_vmas[i].start < hi) {
+            hit = 1;
+            break;
+        }
+    }
+    file_priv_unlock();
+    return hit;
+}
+
 static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
 {
     if (!len)
@@ -181,7 +307,7 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     if (raw_end < (uintptr_t)addr)
         return -EACCES;
     uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
-    if (hi <= lo || (hi - lo) > (256ul << 20))
+    if (hi <= lo || (hi - lo) > (512ul << 20))
         return -EACCES;
     size_t plen = (size_t)(hi - lo);
 
@@ -193,11 +319,12 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     struct {
         uintptr_t lo, hi;
         int readable;
+        int is_file_backed;
         int has_meta;
         int is_guest_path;
         uint64_t file_off, dev, ino;
         char path[256];
-    } subs[16];
+    } subs[64];
     int nsubs = 0;
     uintptr_t covered = lo;
     int ok = 1;
@@ -231,7 +358,7 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                 (++p, parse_maps_hex(&p, lend, &vhi)) && p + 5 <= lend && *p == ' ') {
                 const char *perms = p + 1;
                 if (vhi > covered && vlo < hi) {
-                    if (vlo > covered || perms[3] != 'p' || nsubs >= 16) {
+                    if (vlo > covered || perms[3] != 'p' || nsubs >= 64) {
                         ok = 0;
                     } else {
                         uintptr_t ov_lo = vlo > lo ? vlo : lo;
@@ -239,6 +366,7 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                         subs[nsubs].lo = ov_lo;
                         subs[nsubs].hi = ov_hi;
                         subs[nsubs].readable = (perms[0] == 'r');
+                        subs[nsubs].is_file_backed = 0;
                         subs[nsubs].has_meta = 0;
                         subs[nsubs].is_guest_path = 0;
                         subs[nsubs].file_off = 0;
@@ -257,6 +385,8 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                             const char *pe = lend;
                             while (pe > q && (pe[-1] == '\n' || pe[-1] == '\r')) pe--;
                             size_t pl = (size_t)(pe - q);
+                            if (ino != 0 || (pl > 0 && q[0] == '/'))
+                                subs[nsubs].is_file_backed = 1;
                             if (pl > 0 && q[0] == '/' && pl < sizeof(subs[nsubs].path) &&
                                 !(pl >= 7 && q[1] == 'm' && q[2] == 'e' && q[3] == 'm' &&
                                   q[4] == 'f' && q[5] == 'd' && q[6] == ':')) {
@@ -271,7 +401,7 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
                                 subs[nsubs].ino = ino;
                                 memcpy(subs[nsubs].path, q, pl);
                                 subs[nsubs].path[pl] = '\0';
-                            } else if (pl == 0) {
+                            } else if (pl == 0 && subs[nsubs].is_file_backed) {
                                 struct vma_info existing;
                                 if (vma_track_lookup(ov_lo, ov_hi, &existing) && existing.path[0]) {
                                     subs[nsubs].has_meta = 1;
@@ -300,44 +430,160 @@ static long mprotect_private_exec_copy(unsigned long addr, size_t len, int prot)
     if (!ok || covered < hi)
         return -EACCES;
 
-    long tmp = raw_syscall(__NR_mmap, 0, (long)plen, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (tmp < 0)
-        return tmp;
+    /* Only materialize private file-backed sub-VMAs; leave already-anonymous
+     * sub-VMAs untouched in place to avoid redundant copies or disrupting
+     * concurrent execution in adjacent code segments. */
     for (int i = 0; i < nsubs; i++) {
+        if (!subs[i].is_file_backed)
+            continue;
+        size_t slen = (size_t)(subs[i].hi - subs[i].lo);
+        long tmp = raw_syscall(__NR_mmap, 0, (long)slen, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tmp < 0)
+            return tmp;
         if (!subs[i].readable) {
             long mrc = raw_syscall(__NR_mprotect, (long)subs[i].lo,
-                                   (long)(subs[i].hi - subs[i].lo), PROT_READ, 0, 0, 0);
+                                   (long)slen, PROT_READ, 0, 0, 0);
             if (mrc < 0) {
-                raw_syscall(__NR_munmap, tmp, (long)plen, 0, 0, 0, 0);
+                raw_syscall(__NR_munmap, tmp, (long)slen, 0, 0, 0, 0);
                 return -EACCES;
             }
         }
-    }
-    memcpy((void *)tmp, (const void *)lo, plen);
-    long mapped = raw_syscall(__NR_mmap, (long)lo, (long)plen, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (mapped != (long)lo) {
-        raw_syscall(__NR_munmap, tmp, (long)plen, 0, 0, 0, 0);
-        return mapped < 0 ? mapped : -EACCES;
-    }
-    memcpy((void *)lo, (const void *)tmp, plen);
-    raw_syscall(__NR_munmap, tmp, (long)plen, 0, 0, 0, 0);
-    long rc = platform_mprotect_exec(lo, plen, prot);
-    if (rc == 0) {
-        vma_track_remove(lo, plen);
-        for (int i = 0; i < nsubs; i++) {
-            if (!subs[i].has_meta)
-                continue;
+        memcpy((void *)tmp, (const void *)subs[i].lo, slen);
+        long mapped = raw_syscall(__NR_mmap, (long)subs[i].lo, (long)slen, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (mapped != (long)subs[i].lo) {
+            raw_syscall(__NR_munmap, tmp, (long)slen, 0, 0, 0, 0);
+            return mapped < 0 ? mapped : -EACCES;
+        }
+        memcpy((void *)subs[i].lo, (const void *)tmp, slen);
+        raw_syscall(__NR_munmap, tmp, (long)slen, 0, 0, 0, 0);
+        if (subs[i].has_meta) {
+            vma_track_remove(subs[i].lo, slen);
             if (subs[i].is_guest_path)
-                vma_track_add_guest(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                vma_track_add_guest(subs[i].lo, slen,
                                     subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
             else
-                vma_track_add_host(subs[i].lo, (size_t)(subs[i].hi - subs[i].lo),
+                vma_track_add_host(subs[i].lo, slen,
                                    subs[i].file_off, subs[i].dev, subs[i].ino, subs[i].path);
         }
     }
-    return rc;
+    file_priv_vma_remove(lo, plen);
+    return platform_mprotect_exec(lo, plen, prot);
+}
+
+static long map_exec_ro_slice(const long a[6])
+{
+    int fd = (int)a[4];
+    size_t len = (size_t)a[1];
+    uint64_t file_off = (uint64_t)a[5];
+    if (fd < 0 || len == 0 || (file_off & 4095ull))
+        return -ENOENT;
+    char gpath[512];
+    if (proot_fd_guest_path(fd, gpath, sizeof(gpath)) < 0)
+        return -ENOENT;
+    char hpath[512];
+    uint64_t slice_off = 0;
+    if (!ro_file_map_lookup_slice(gpath, file_off, (uint64_t)len, hpath, sizeof(hpath), &slice_off))
+        return -ENOENT;
+    long sfd = raw_syscall(__NR_openat, -100 /* AT_FDCWD */, (long)hpath,
+                           0x80000 /* O_RDONLY | O_CLOEXEC */, 0, 0, 0);
+    if (sfd < 0)
+        return sfd;
+    long ret = raw_syscall(__NR_mmap, a[0], a[1], a[2], a[3], sfd, (long)slice_off);
+    raw_syscall(__NR_close, sfd, 0, 0, 0, 0, 0);
+    if (ret >= 0)
+        vma_track_add((uintptr_t)ret, len, file_off, fd);
+    return ret;
+}
+
+static int fd_is_ro_mapped(int fd)
+{
+    if (fd < 0 || !g_payload_config.ro_file_map[0])
+        return 0;
+    char link_path[48];
+    memcpy(link_path, "/proc/self/fd/", 14);
+    char num[16];
+    int n = 0;
+    unsigned v = (unsigned)fd;
+    do {
+        num[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v && n < 15);
+    size_t pos = 14;
+    while (n > 0)
+        link_path[pos++] = num[--n];
+    link_path[pos] = '\0';
+    char host_path[512];
+    long r = raw_syscall(__NR_readlinkat, -100 /* AT_FDCWD */, (long)link_path,
+                         (long)host_path, (long)(sizeof(host_path) - 1), 0, 0);
+    if (r <= 0 || r >= (long)sizeof(host_path))
+        return 0;
+    host_path[r] = '\0';
+    char dummy[512];
+    if (ro_file_map_reverse(host_path, dummy, sizeof(dummy)) != 0)
+        return 1;
+    if (strncmp(host_path, "/lib/", 5) == 0 ||
+        strncmp(host_path, "/usr/", 5) == 0 ||
+        strncmp(host_path, "/system/", 8) == 0)
+        return 1;
+    return 0;
+}
+
+static int vma_range_has_exec(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return 0;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return 1;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return 1;
+    long mfd = raw_syscall(__NR_openat, -100 /* AT_FDCWD */, (long)"/proc/self/maps",
+                           0x80000 /* O_RDONLY | O_CLOEXEC */, 0, 0, 0);
+    if (mfd < 0)
+        return 1;
+    char rbuf[4096], line[512];
+    size_t line_len = 0;
+    int eof = 0, has_exec = 0;
+    while (!eof && !has_exec) {
+        long nr = raw_syscall(__NR_read, mfd, (long)rbuf, sizeof(rbuf), 0, 0, 0);
+        if (nr <= 0) {
+            eof = 1;
+            if (!line_len) break;
+        }
+        size_t ri = 0;
+        while (!has_exec && (ri < (size_t)(nr > 0 ? nr : 0) || (eof && line_len > 0))) {
+            int got = 0;
+            if (!eof) {
+                while (ri < (size_t)nr) {
+                    char ch = rbuf[ri++];
+                    if (line_len + 1 < sizeof(line))
+                        line[line_len++] = ch;
+                    if (ch == '\n') { got = 1; break; }
+                }
+            } else {
+                got = 1;
+            }
+            if (!got) break;
+            const char *p = line, *lend = line + line_len;
+            uintptr_t vlo = 0, vhi = 0;
+            if (parse_maps_hex(&p, lend, &vlo) && p < lend && *p == '-' &&
+                (++p, parse_maps_hex(&p, lend, &vhi)) && p + 5 <= lend && *p == ' ') {
+                if (vhi > lo && vlo < hi && p[3] == 'x') {
+                    has_exec = 1;
+                } else if (vlo >= hi) {
+                    eof = 1;
+                }
+            }
+            line_len = 0;
+            if (eof) break;
+        }
+    }
+    raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+    return has_exec;
 }
 
 /* Executable memory is readable (the hook scanner reads it) and hooked
@@ -353,8 +599,127 @@ static long map_exec(long number, long a[6])
     if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
         (a[3] & MAP_TYPE) != MAP_PRIVATE)
         return -EACCES;
-    if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0)
+    if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0) {
+        /* When code pages are kept unmodified (--no-inline-patch with
+         * --seccomp-backstop) and executing from an immutable --ro-file-map
+         * store, prefer direct file-backed mmap(PROT_READ|PROT_EXEC) before
+         * falling back to an anonymous copy. Under strict/hybrid policy, only
+         * issue direct PROT_EXEC mmap for verified --ro-file-map targets so
+         * unmapped files never block in kernel signature verification. */
+        if (g_payload_config.seccomp_backstop && g_payload_config.no_inline_patch_all &&
+            g_payload_config.ro_file_map[0] && !(a[2] & PROT_WRITE)) {
+            if (g_payload_config.ro_exec_policy == 0 || fd_is_ro_mapped((int)a[4])) {
+                long direct = passthrough(number, a);
+                if (direct >= 0)
+                    return direct;
+            }
+            long sliced = map_exec_ro_slice(a);
+            if (sliced >= 0)
+                return sliced;
+            if (g_payload_config.ro_exec_policy == 1) {
+                char gpath[512];
+                gpath[0] = '\0';
+                proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                hybrid_exec_log_deny(gpath[0] ? gpath : "<file>", (uint64_t)a[5], (uint64_t)a[1]);
+                return -EACCES;
+            }
+            if (g_payload_config.ro_exec_policy == 2) {
+                int ro_prot = ((int)a[2] & ~PROT_EXEC) | PROT_READ;
+                long mret = hybrid_arena_mmap_file((uintptr_t)a[0], (size_t)a[1],
+                                                   ro_prot, (int)a[3], (int)a[4], (uint64_t)a[5]);
+                if (mret == -ENOSYS) {
+                    long ro_a[6] = { a[0], a[1], ro_prot, a[3], a[4], a[5] };
+                    mret = passthrough(number, ro_a);
+                }
+                if (mret >= 0) {
+                    char gpath[512];
+                    gpath[0] = '\0';
+                    proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                    hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
+                                    gpath[0] ? gpath : "<file>");
+                    vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
+                    return mret;
+                }
+                return mret;
+            }
+        }
+        if (g_payload_config.ro_exec_policy == 1) {
+            char gpath[512];
+            gpath[0] = '\0';
+            proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+            hybrid_exec_log_deny(gpath[0] ? gpath : "<file-rw>", (uint64_t)a[5], (uint64_t)a[1]);
+            return -EACCES;
+        }
+        if (g_payload_config.ro_exec_policy == 2) {
+            int ro_prot = ((int)a[2] & ~PROT_EXEC) | PROT_READ;
+            long mret = hybrid_arena_mmap_file((uintptr_t)a[0], (size_t)a[1],
+                                               ro_prot, (int)a[3], (int)a[4], (uint64_t)a[5]);
+            if (mret == -ENOSYS) {
+                long ro_a[6] = { a[0], a[1], ro_prot, a[3], a[4], a[5] };
+                mret = passthrough(number, ro_a);
+            }
+            if (mret >= 0) {
+                char gpath[512];
+                gpath[0] = '\0';
+                proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
+                                gpath[0] ? gpath : "<file-rw>");
+                vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
+            }
+            return mret;
+        }
         return map_exec_copy(a);
+    }
+    if (g_payload_config.ro_exec_policy == 1 || g_payload_config.ro_exec_policy == 2) {
+        if (number == __NR_mprotect) {
+            /* Allow read+exec mprotect on already-signed immutable file mappings
+             * (e.g. linker / crypto self-check segment re-protection) at 1.0x native
+             * before applying strict or hybrid policy to unsigned/writable memory. */
+            if (!(a[2] & PROT_WRITE) &&
+                !file_priv_vma_overlaps((uintptr_t)a[0], (size_t)a[1]) &&
+                !hybrid_exec_overlaps((uintptr_t)a[0], (size_t)a[1])) {
+                long direct_mp = raw_syscall(__NR_mprotect, a[0], a[1], a[2], 0, 0, 0);
+                if (direct_mp == 0)
+                    return 0;
+            }
+            if (g_payload_config.ro_exec_policy == 1) {
+                hybrid_exec_log_deny("<mprotect-rx>", (uint64_t)a[0], (uint64_t)a[1]);
+                return -EACCES;
+            }
+            /* In hybrid mode, never strip PROT_EXEC off an already-executable
+             * signed mapping when a caller requests RWX. If the range is already
+             * tracked as hybrid_exec or currently has no PROT_EXEC pages (e.g.
+             * private RO data segments unpacked in-place or RW JIT arenas), grant
+             * PROT_READ|PROT_WRITE and register it for hybrid execution. */
+            if (a[2] & PROT_WRITE) {
+                if (hybrid_exec_overlaps((uintptr_t)a[0], (size_t)a[1]) ||
+                    !vma_range_has_exec((uintptr_t)a[0], (size_t)a[1])) {
+                    long wrc = raw_syscall(__NR_mprotect, a[0], a[1], PROT_READ | PROT_WRITE, 0, 0, 0);
+                    if (wrc == 0)
+                        hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, "<mprotect-rwx>");
+                    return wrc;
+                }
+                /* Silently deny RWX on already-executable signed code pages in hybrid
+                 * mode (e.g. inline-hook probes) without logging a strict-mode DENY. */
+                return -EACCES;
+            }
+            long rc = raw_syscall(__NR_mprotect, a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ, 0, 0, 0);
+            if (rc == 0)
+                hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, "<mprotect-jit>");
+            return rc;
+        }
+        if (g_payload_config.ro_exec_policy == 1) {
+            hybrid_exec_log_deny("<anon-mmap-rx>", (uint64_t)a[0], (uint64_t)a[1]);
+            return -EACCES;
+        }
+        if (number == __NR_mmap && (a[3] & MAP_ANONYMOUS)) {
+            long rw_a[6] = { a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ, a[3], a[4], a[5] };
+            long mret = passthrough(number, rw_a);
+            if (mret >= 0)
+                hybrid_exec_add((uintptr_t)mret, (size_t)a[1], 0, "<anon-jit>");
+            return mret;
+        }
+    }
     long ret;
     if (number == __NR_mmap) {
         ret = passthrough(number, a);
@@ -377,9 +742,13 @@ static long map_exec(long number, long a[6])
         if (ret >= 0 && (a[3] & MAP_ANONYMOUS))
             return ret;
     } else {
-        ret = platform_mprotect_exec(a[0], (unsigned long)a[1], (int)a[2]);
-        if (ret == -EACCES && platform_is_harmonyos())
+        if (file_priv_vma_overlaps((uintptr_t)a[0], (size_t)a[1])) {
             ret = mprotect_private_exec_copy((unsigned long)a[0], (size_t)a[1], (int)a[2]);
+        } else {
+            ret = platform_mprotect_exec(a[0], (unsigned long)a[1], (int)a[2]);
+            if (ret == -EACCES || ret == -EPERM || ret == -EINVAL)
+                ret = mprotect_private_exec_copy((unsigned long)a[0], (size_t)a[1], (int)a[2]);
+        }
     }
     if (ret < 0)
         return ret;
@@ -507,6 +876,12 @@ long dispatch_syscall(long number, long a[6])
         return proot_get_auxv(a);
     if (number == __NR_prctl && a[0] == SVBOX_PR_GET_GUEST_SECCOMP_TRAPS)
         return (long)__atomic_load_n(&g_guest_seccomp_trap_flags, __ATOMIC_ACQUIRE);
+    if (number == __NR_prctl && a[0] == SVBOX_PR_POST_FORK_ARENA) {
+        if (a[1] == -1L)
+            return (long)hybrid_arena_is_active();
+        hybrid_arena_clone_finish((unsigned long)a[1], 0);
+        return 0;
+    }
     if (number == __NR_execve || number == __NR_execveat)
         return proot_execve(number, a);
     if (proot_handles_syscall(number))
@@ -624,15 +999,68 @@ long dispatch_syscall(long number, long a[6])
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
         {
+            long arena_rc = -ENOSYS;
+            if ((a[3] & MAP_ANONYMOUS) && a[1] > 0) {
+                arena_rc = hybrid_arena_mmap_anon((uintptr_t)a[0], (size_t)a[1],
+                                                  (int)a[2], (int)a[3]);
+            } else if (!(a[3] & MAP_ANONYMOUS) && (a[3] & MAP_FIXED) &&
+                       (int)a[4] >= 0 && (a[3] & MAP_TYPE) == MAP_PRIVATE &&
+                       a[1] > 0 && !fd_is_ro_mapped((int)a[4]) &&
+                       hybrid_arena_contains((uintptr_t)a[0], (size_t)a[1])) {
+                arena_rc = hybrid_arena_mmap_file((uintptr_t)a[0], (size_t)a[1],
+                                                  (int)a[2], (int)a[3],
+                                                  (int)a[4], (uint64_t)a[5]);
+            }
+            if (arena_rc != -ENOSYS) {
+                if (arena_rc >= 0) {
+                    if (a[3] & MAP_FIXED) {
+                        vma_track_remove((uintptr_t)arena_rc, (size_t)a[1]);
+                        hybrid_exec_remove((uintptr_t)arena_rc, (size_t)a[1]);
+                        file_priv_vma_remove((uintptr_t)arena_rc, (size_t)a[1]);
+                    }
+                    if (!(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
+                        (a[3] & MAP_TYPE) == MAP_PRIVATE && a[1] > 0) {
+                        vma_track_add((uintptr_t)arena_rc, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
+                        file_priv_vma_add((uintptr_t)arena_rc, (size_t)a[1]);
+                    }
+                }
+                return arena_rc;
+            }
             long rc = passthrough(number, a);
-            if (rc >= 0 && (a[3] & MAP_FIXED))
-                vma_track_remove((uintptr_t)rc, (size_t)a[1]);
+            if (rc >= 0) {
+                if (a[3] & MAP_FIXED) {
+                    vma_track_remove((uintptr_t)rc, (size_t)a[1]);
+                    hybrid_exec_remove((uintptr_t)rc, (size_t)a[1]);
+                    file_priv_vma_remove((uintptr_t)rc, (size_t)a[1]);
+                }
+                if (!(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
+                    (a[3] & MAP_TYPE) == MAP_PRIVATE && a[1] > 0)
+                    file_priv_vma_add((uintptr_t)rc, (size_t)a[1]);
+            }
             return rc;
         }
     case __NR_mprotect:
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
         return passthrough(number, a);
+    case __NR_munmap: {
+        long arena_rc = 0;
+        if (a[1] > 0 && hybrid_arena_munmap((uintptr_t)a[0], (size_t)a[1], &arena_rc)) {
+            if (arena_rc == 0) {
+                vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
+                hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
+                file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+            }
+            return arena_rc;
+        }
+        long rc = passthrough(number, a);
+        if (rc == 0 && a[1] > 0) {
+            vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
+            hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
+            file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+        }
+        return rc;
+    }
 #ifdef __NR_mremap
     case __NR_mremap: {
         /* On Linux, mremap(..., MREMAP_DONTUNMAP) on a file-backed MAP_PRIVATE
@@ -700,6 +1128,9 @@ long dispatch_syscall(long number, long a[6])
                 return -EINVAL;
             if (!len)
                 return passthrough(number, a);
+            long arena_rc = 0;
+            if (hybrid_arena_madvise(addr, len, advice, &arena_rc))
+                return arena_rc;
             uintptr_t end = addr + len;
             if (end < addr)
                 return -EINVAL;
