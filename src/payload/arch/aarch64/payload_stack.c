@@ -49,6 +49,48 @@ struct ext_live_slot {
 static struct ext_live_slot ext_live_slots[PAYLOAD_STACKS];
 static int ext_live_used;
 
+/* Zero-syscall tpidr_el0-keyed fast cache for external interpreter stacks.
+ * Cleared on fork() (non-CLONE_VM) in payload_stack_clone_finish(). */
+#define TPIDR_LIVE_SLOTS 512
+#define TPIDR_LIVE_MASK  (TPIDR_LIVE_SLOTS - 1)
+struct tpidr_live_slot {
+    uint64_t tpidr;
+    uint64_t *live_sp_ptr;
+    const uint64_t *live_regs_ptr;
+};
+static struct tpidr_live_slot tpidr_live_slots[TPIDR_LIVE_SLOTS];
+
+static inline uint64_t read_tpidr_el0(void)
+{
+    uint64_t tp = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    return tp;
+}
+
+static inline struct tpidr_live_slot *find_or_claim_tpidr_slot(uint64_t tp, int create)
+{
+    if (!tp)
+        return (struct tpidr_live_slot *)0;
+    uint32_t h = (uint32_t)((tp >> 4) ^ (tp >> 13)) & TPIDR_LIVE_MASK;
+    for (uint32_t p = 0; p < 8u; p++) {
+        struct tpidr_live_slot *sl = &tpidr_live_slots[(h + p) & TPIDR_LIVE_MASK];
+        uint64_t cur = __atomic_load_n(&sl->tpidr, __ATOMIC_ACQUIRE);
+        if (cur == tp)
+            return sl;
+        if (cur == 0ul) {
+            if (!create)
+                return (struct tpidr_live_slot *)0;
+            uint64_t zero = 0ul;
+            if (__atomic_compare_exchange_n(&sl->tpidr, &zero, tp, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return sl;
+            if (zero == tp)
+                return sl;
+        }
+    }
+    return (struct tpidr_live_slot *)0;
+}
+
 struct k_sigaltstack_rec {
     void *ss_sp;
     int ss_flags;
@@ -276,6 +318,27 @@ void *payload_stack_lookup_guest_ctx(uintptr_t cur_sp, const uint64_t **regs_out
                 return (void *)agsp;
         }
     }
+    {
+        uint64_t tp = read_tpidr_el0();
+        struct tpidr_live_slot *tsl = find_or_claim_tpidr_slot(tp, 0);
+        if (tsl) {
+            uint64_t *lsp = __atomic_load_n(&tsl->live_sp_ptr, __ATOMIC_ACQUIRE);
+            const uint64_t *lrp = __atomic_load_n(&tsl->live_regs_ptr, __ATOMIC_ACQUIRE);
+            if (lsp) {
+                uint64_t cur = __atomic_load_n(lsp, __ATOMIC_RELAXED);
+                if (cur >= 0x10000ul) {
+                    uintptr_t diff = (cur_sp >= (uintptr_t)cur)
+                        ? (cur_sp - (uintptr_t)cur)
+                        : ((uintptr_t)cur - cur_sp);
+                    if (diff > (4ul << 20)) {
+                        if (regs_out)
+                            *regs_out = lrp;
+                        return (void *)(uintptr_t)cur;
+                    }
+                }
+            }
+        }
+    }
     int eused = __atomic_load_n(&ext_live_used, __ATOMIC_ACQUIRE);
     if (eused > 0) {
         long tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
@@ -318,6 +381,21 @@ void payload_stack_bind_live_cpu(uint64_t *sp_ptr, const uint64_t *regs_ptr,
         *prev_sp_out = (uint64_t *)0;
     if (prev_regs_out)
         *prev_regs_out = (const uint64_t *)0;
+    /* Zero-syscall fast path when running on an external interpreter stack (not a payload_stack). */
+    uintptr_t cur_sp = (uintptr_t)&sp_ptr;
+    if (!sp_is_on_payload_stack(cur_sp)) {
+        uint64_t tp = read_tpidr_el0();
+        struct tpidr_live_slot *tsl = find_or_claim_tpidr_slot(tp, (sp_ptr || regs_ptr) ? 1 : 0);
+        if (tsl) {
+            if (prev_sp_out)
+                *prev_sp_out = __atomic_load_n(&tsl->live_sp_ptr, __ATOMIC_RELAXED);
+            if (prev_regs_out)
+                *prev_regs_out = __atomic_load_n(&tsl->live_regs_ptr, __ATOMIC_RELAXED);
+            __atomic_store_n(&tsl->live_regs_ptr, regs_ptr, __ATOMIC_RELAXED);
+            __atomic_store_n(&tsl->live_sp_ptr, sp_ptr, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     long tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
     if (tid <= 0)
         return;
@@ -393,6 +471,11 @@ void payload_stack_clone_finish(unsigned long flags, long result)
             ext_live_slots[i].tid = 0;
             ext_live_slots[i].live_sp_ptr = (uint64_t *)0;
             ext_live_slots[i].live_regs_ptr = (const uint64_t *)0;
+        }
+        for (int i = 0; i < TPIDR_LIVE_SLOTS; i++) {
+            tpidr_live_slots[i].tpidr = 0;
+            tpidr_live_slots[i].live_sp_ptr = (uint64_t *)0;
+            tpidr_live_slots[i].live_regs_ptr = (const uint64_t *)0;
         }
     }
 }

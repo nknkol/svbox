@@ -256,6 +256,108 @@ fast_path_sigreturn:
     svc     #0
     br      x30
 
+/* Pre-signed offline SVC trampoline entry (0-WCM compliant):
+ *   Entry: x16 = exact return PC (site_va + 4), x30 = authentic guest LR,
+ *          x0..x5 = syscall args, x8 = syscall number, sp = guest SP, x18 = SCS.
+ *   Fast path (non-intercepted syscalls): zero stack touch, direct `svc #0; br x16`
+ *   inside seccomp-allowlisted payload RX (0 SIGSYS).
+ *   Slow path (intercepted syscalls): preserves {x16, x30} in 16B on guest stack,
+ *   routes through shared `slow_path` -> `syscall_dispatcher`, restores authentic
+ *   x30 & sp, and branches back to x16. */
+    .align 4
+    .global offline_svc_entry
+    .type offline_svc_entry, %function
+offline_svc_entry:
+    mov     w8, w8
+    cmp     x8, #__NR_rt_sigreturn
+    b.eq    .Loff_direct_svc
+
+    /* Tier 1 fast-path: mirror seccomp backstop's fast_io allowlist so hot I/O
+     * and synchronization syscalls execute direct `svc #0` without entering
+     * slow_path or scanning the full slow_syscalls table. */
+    adrp    x17, g_offline_svc_fast_io
+    ldr     w17, [x17, :lo12:g_offline_svc_fast_io]
+    cbz     w17, .Loff_slow_check
+    /* Hot contiguous I/O block: lseek(62), read(63), write(64), readv(65),
+     * writev(66), pread64(67), pwrite64(68). */
+    sub     x17, x8, #62
+    cmp     x17, #6
+    b.ls    .Loff_direct_svc
+    cmp     x8, #98             /* futex */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #113            /* clock_gettime */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #22             /* epoll_pwait */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #21             /* epoll_ctl */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #172            /* getpid */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #173            /* getppid */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #178            /* gettid */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #124            /* sched_yield */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #73             /* ppoll */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #101            /* nanosleep */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #115            /* clock_nanosleep */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #278            /* getrandom */
+    b.eq    .Loff_direct_svc
+    cmp     x8, #283            /* membarrier */
+    b.eq    .Loff_direct_svc
+    /* Connected sendto(206)/recvfrom(207) with addr == NULL */
+    sub     x17, x8, #206
+    cmp     x17, #1
+    b.hi    .Loff_slow_check
+    cbz     x4, .Loff_direct_svc
+
+.Loff_slow_check:
+    /* Stackless self-teardown mmap(own_stack, len, PROT_NONE, MAP_FIXED|MAP_ANON, -1, 0):
+     * execute directly without touching guest SP. */
+    cmp     x8, #__NR_mmap
+    b.ne    .Loff_not_self_prot_none
+    cbnz    x2, .Loff_not_self_prot_none
+    cmn     x4, #1
+    b.ne    .Loff_not_self_prot_none
+    and     x17, x3, #0x30
+    cmp     x17, #0x30
+    b.ne    .Loff_not_self_prot_none
+    mov     x17, sp
+    sub     x17, x17, x0
+    cmp     x17, x1
+    b.lo    .Loff_direct_svc
+.Loff_not_self_prot_none:
+
+    adrp    x17, g_payload_config
+    ldr     w17, [x17, :lo12:g_payload_config]
+    cmp     x8, #__NR_clone
+    b.ne    .Loff_not_clone
+    cbnz    w17, .Loff_slow
+    b       .Loff_direct_svc
+.Loff_not_clone:
+    cbz     w17, .Loff_check_slow
+#define SLOW_SYSCALL(n) cmp x8, n; b.eq .Loff_slow
+#include "fd_runtime_syscalls.inc"
+.Loff_check_slow:
+#include "slow_syscalls.inc"
+#undef SLOW_SYSCALL
+.Loff_direct_svc:
+    svc     #0
+    br      x16
+
+.Loff_slow:
+    stp     x16, x30, [sp, #-16]!
+    adr     x30, .Loff_slow_ret
+    b       slow_path
+
+.Loff_slow_ret:
+    ldp     x16, x30, [sp], #16
+    br      x16
+
 /* Generic async signal trampoline: if a guest signal handler (installed without
  * SA_ONSTACK) interrupts a thread while SP is on svbox's payload_stack, switch
  * SP back onto the thread's saved real guest stack (right below pt_regs), patch

@@ -345,6 +345,30 @@ static uint32_t arena_bm_alloc_pages(uint32_t n_pages)
     return 0u;
 }
 
+static uint32_t arena_bm_try_alloc_at(uint32_t first, uint32_t n_pages)
+{
+    if (!n_pages || first < HYBRID_ARENA_CTRL_PAGES ||
+        first > g_arena_total_pages || n_pages > g_arena_total_pages - first)
+        return 0u;
+    uint32_t p = first;
+    uint32_t end = first + n_pages;
+    while (p < end) {
+        uint32_t w = p >> 6;
+        uint32_t b = p & 63u;
+        uint32_t rem = end - p;
+        uint32_t take = 64u - b;
+        if (take > rem) take = rem;
+        uint64_t mask = (take == 64u) ? ~0ull : (((1ull << take) - 1ull) << b);
+        if (g_arena_page_bm[w] & mask)
+            return 0u;
+        p += take;
+    }
+    arena_bm_set_range(first, n_pages);
+    if (end > g_arena_cursor && end < g_arena_total_pages)
+        g_arena_cursor = end;
+    return first;
+}
+
 static uintptr_t arena_reserve_aligned(int mfd, size_t sz, uintptr_t preferred)
 {
     static const uintptr_t k_cands[] = {
@@ -575,13 +599,21 @@ long hybrid_arena_mmap_anon(uintptr_t hint, size_t len, int prot, int flags)
         return r;
     }
 
-    /* Case 2: Unhinted (or non-fixed) private anonymous mapping -> allocate inside arena.
-     * Leave PROT_NONE|MAP_NORESERVE virtual-only guard/stack reservations to the kernel
-     * so guard pages never merge with unallocated arena holes and self-unmapping thread
-     * teardowns stay decoupled from shared arena munmap/PUNCH_HOLE locking. */
-    if (hint != 0 || (prot == 0 && (flags & 0x4000 /* MAP_NORESERVE */)))
+    /* Case 2: Non-fixed private anonymous mapping -> allocate inside 4 GiB arena.
+     * - Leave PROT_NONE|MAP_NORESERVE virtual-only guard/stack reservations to the kernel
+     *   so guard pages never merge with unallocated arena holes and self-unmapping thread
+     *   teardowns stay decoupled from shared arena munmap/PUNCH_HOLE locking.
+     * - Preserve explicit low-32-bit (< 4 GiB) hints (e.g. compressed-pointer heaps
+     *   that explicitly reject addresses >= 4 GiB).
+     * - For all other non-fixed hints (hint == 0 or hint >= 4 GiB, e.g. Boehm GC /
+     *   contiguous heap allocators passing hint = prev_end), POSIX treats hint as
+     *   advisory: try allocating right at hint if inside arena & free, otherwise
+     *   allocate anywhere free inside the 4 GiB arena! */
+    if (prot == 0 && (flags & 0x4000 /* MAP_NORESERVE */))
         return -ENOSYS;
     if (flags & MAP_FIXED_NOREPLACE_)
+        return -ENOSYS;
+    if (hint != 0 && hint < 0x100000000ull)
         return -ENOSYS;
     uint32_t npages = (uint32_t)(alen >> 12);
     spin_lock(&g_arena_lock);
@@ -589,7 +621,15 @@ long hybrid_arena_mmap_anon(uintptr_t hint, size_t len, int prot, int flags)
         spin_unlock(&g_arena_lock);
         return -ENOSYS;
     }
-    uint32_t first = arena_bm_alloc_pages(npages);
+    uint32_t first = 0u;
+    if (hint != 0) {
+        uintptr_t h = hint & ~4095ul;
+        if (h >= g_arena_base + HYBRID_ARENA_CTRL_BYTES && h < g_arena_base + g_arena_size) {
+            first = arena_bm_try_alloc_at((uint32_t)((h - g_arena_base) >> 12), npages);
+        }
+    }
+    if (!first)
+        first = arena_bm_alloc_pages(npages);
     if (!first) {
         spin_unlock(&g_arena_lock);
         return -ENOSYS; /* arena full -> fall back gracefully to kernel mmap */
@@ -674,7 +714,9 @@ long hybrid_arena_mmap_file(uintptr_t hint, size_t len, int prot, int flags,
         return (long)hint;
     }
 
-    if (hint != 0 || (flags & MAP_FIXED_NOREPLACE_))
+    if (flags & MAP_FIXED_NOREPLACE_)
+        return -ENOSYS;
+    if (hint != 0 && hint < 0x100000000ull)
         return -ENOSYS;
     uint32_t npages = (uint32_t)(alen >> 12);
     spin_lock(&g_arena_lock);
@@ -682,7 +724,15 @@ long hybrid_arena_mmap_file(uintptr_t hint, size_t len, int prot, int flags,
         spin_unlock(&g_arena_lock);
         return -ENOSYS;
     }
-    uint32_t first = arena_bm_alloc_pages(npages);
+    uint32_t first = 0u;
+    if (hint != 0) {
+        uintptr_t h = hint & ~4095ul;
+        if (h >= g_arena_base + HYBRID_ARENA_CTRL_BYTES && h < g_arena_base + g_arena_size) {
+            first = arena_bm_try_alloc_at((uint32_t)((h - g_arena_base) >> 12), npages);
+        }
+    }
+    if (!first)
+        first = arena_bm_alloc_pages(npages);
     if (!first) {
         spin_unlock(&g_arena_lock);
         return -ENOSYS;

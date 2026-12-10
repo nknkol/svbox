@@ -679,13 +679,228 @@ int pb_resolve(Bridge *b, int dirfd, const char *path, bool follow)
     return rc;
 }
 
+#define PARENT_DENTRY_SLOTS 32u
+#define PARENT_DENTRY_GMAX  256u
+#define PARENT_DENTRY_HMAX  384u
+
+struct parent_dentry_slot {
+    uint32_t seq;
+    uint32_t gen;
+    uint64_t hash;
+    uint64_t mount_ver;
+    uint16_t glen;
+    uint16_t clen;
+    uint16_t hlen;
+    uint16_t _pad;
+    char guest[PARENT_DENTRY_GMAX];
+    char canon[PARENT_DENTRY_GMAX];
+    char host[PARENT_DENTRY_HMAX];
+};
+
+static struct parent_dentry_slot g_parent_dentry[PARENT_DENTRY_SLOTS];
+static uint32_t g_parent_dentry_gen = 1u;
+
+void pb_dentry_invalidate(void)
+{
+    __atomic_fetch_add(&g_parent_dentry_gen, 1u, __ATOMIC_RELEASE);
+}
+
+static inline bool dentry_bytes_eq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i])
+            return false;
+    }
+    return true;
+}
+
+static uint64_t dentry_hash(const char *s, size_t n)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Split a clean canonical absolute path into parent [0..plen) and final basename [base..path_len).
+ * Rejects any "//", "/.", "/..", trailing '/', or non-canonical form so symlink/dotdot semantics
+ * always take the full resolver. */
+static bool split_canonical_parent(const char *path, size_t *plen_out,
+                                   const char **base_out, size_t *blen_out)
+{
+    if (!path || path[0] != '/')
+        return false;
+    size_t last_slash = 0;
+    size_t i = 1;
+    while (path[i]) {
+        if (path[i] == '/') {
+            if (path[i - 1] == '/')
+                return false;
+            last_slash = i;
+        } else if (path[i] == '.' && path[i - 1] == '/') {
+            char next = path[i + 1];
+            if (next == '\0' || next == '/' ||
+                (next == '.' && (path[i + 2] == '\0' || path[i + 2] == '/')))
+                return false;
+        }
+        i++;
+    }
+    if (last_slash == 0 || last_slash + 1 >= i)
+        return false;
+    if (last_slash >= PARENT_DENTRY_GMAX)
+        return false;
+    *plen_out = last_slash;
+    *base_out = path + last_slash + 1;
+    *blen_out = i - last_slash - 1;
+    return true;
+}
+
+static bool parent_dentry_lookup(const Bridge *b, const char *parent, size_t plen,
+                                 char *canon_out, size_t *clen_out,
+                                 char *host_out, size_t *hlen_out)
+{
+    uint64_t h = dentry_hash(parent, plen);
+    uint32_t gen = __atomic_load_n(&g_parent_dentry_gen, __ATOMIC_ACQUIRE);
+    uint64_t mver = b->cached_mount_ver;
+    struct parent_dentry_slot *slot = &g_parent_dentry[h & (PARENT_DENTRY_SLOTS - 1u)];
+    uint32_t s1 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+    if ((s1 & 1u) != 0u || s1 == 0u)
+        return false;
+    if (slot->gen != gen || slot->mount_ver != mver || slot->hash != h || slot->glen != plen)
+        return false;
+    uint16_t clen = slot->clen;
+    uint16_t hlen = slot->hlen;
+    if (clen == 0u || clen >= PARENT_DENTRY_GMAX || hlen == 0u || hlen >= PARENT_DENTRY_HMAX)
+        return false;
+    if (!dentry_bytes_eq(slot->guest, parent, plen))
+        return false;
+    memcpy(canon_out, slot->canon, clen);
+    canon_out[clen] = '\0';
+    memcpy(host_out, slot->host, hlen);
+    host_out[hlen] = '\0';
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) != s1)
+        return false;
+    *clen_out = clen;
+    *hlen_out = hlen;
+    return true;
+}
+
+static bool parent_is_cacheable(const Bridge *b, const char *parent, size_t plen)
+{
+    if (b->reads || b->secure || b->optimistic || b->final_view != NULL ||
+        g_payload_config.guard != GUARD_NONE)
+        return false;
+    /* Never cache /proc or /dev subtrees. */
+    if ((plen >= 5 && dentry_bytes_eq(parent, "/proc", 5) && (plen == 5 || parent[5] == '/')) ||
+        (plen >= 4 && dentry_bytes_eq(parent, "/dev", 4) && (plen == 4 || parent[4] == '/')))
+        return false;
+    /* Reject if any child mount sits under parent, or an overlapping mount uses case-folding. */
+    for (size_t i = 0; i < b->table.count; i++) {
+        const char *g = b->table.entries[i].guest;
+        if (!g || g == UNMOUNTED) continue;
+        size_t gl = strlen(g);
+        if (gl > plen && dentry_bytes_eq(g, parent, plen) && g[plen] == '/')
+            return false;
+        if (i < (size_t)g_payload_config.bind_count && g_payload_config.binds[i].fold) {
+            if (gl <= plen && dentry_bytes_eq(parent, g, gl) && (gl == plen || parent[gl] == '/'))
+                return false;
+        }
+    }
+    char pbuf[PARENT_DENTRY_GMAX];
+    memcpy(pbuf, parent, plen);
+    pbuf[plen] = '\0';
+    if (pb_glue_ancestor(b, pbuf))
+        return false;
+    return true;
+}
+
+static void parent_dentry_store(const Bridge *b, const char *parent, size_t plen,
+                                const char *canon_parent, size_t clen,
+                                const char *host_parent, size_t hlen)
+{
+    if (plen == 0 || plen >= PARENT_DENTRY_GMAX ||
+        clen == 0 || clen >= PARENT_DENTRY_GMAX ||
+        hlen == 0 || hlen >= PARENT_DENTRY_HMAX)
+        return;
+    uint64_t h = dentry_hash(parent, plen);
+    uint32_t gen = __atomic_load_n(&g_parent_dentry_gen, __ATOMIC_ACQUIRE);
+    struct parent_dentry_slot *slot = &g_parent_dentry[h & (PARENT_DENTRY_SLOTS - 1u)];
+    uint32_t s = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+    if (s & 1u)
+        return;
+    if (!__atomic_compare_exchange_n(&slot->seq, &s, s + 1u, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    slot->gen = gen;
+    slot->hash = h;
+    slot->mount_ver = b->cached_mount_ver;
+    slot->glen = (uint16_t)plen;
+    slot->clen = (uint16_t)clen;
+    slot->hlen = (uint16_t)hlen;
+    memcpy(slot->guest, parent, plen);
+    slot->guest[plen] = '\0';
+    memcpy(slot->canon, canon_parent, clen);
+    slot->canon[clen] = '\0';
+    memcpy(slot->host, host_parent, hlen);
+    slot->host[hlen] = '\0';
+    __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
+}
+
 static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
 {
     if (!path)
         return -EFAULT;
     b->umemo.valid = false;
     b->last_map_valid = false;
+    b->dentry_hit = false;
     b->union_layer = -1;
+    b->follow_final = follow;
+    b->final_valid = false;
+    b->map_view = NULL;
+    b->final_view = NULL;
+
+    /* Fast path: verified non-union bind-mount parent directory dentry cache.
+     * Eliminates O(depth) ancestor newfstatat + mount-table scans on hot small-file I/O. */
+    size_t plen = 0, blen = 0;
+    const char *base = NULL;
+    bool can_cache_parent = !b->reads && !b->secure && !b->optimistic &&
+                            g_payload_config.guard == GUARD_NONE &&
+                            split_canonical_parent(path, &plen, &base, &blen);
+    if (can_cache_parent) {
+        size_t clen = 0, hlen = 0;
+        if (parent_dentry_lookup(b, path, plen, b->guest, &clen, b->host, &hlen) &&
+            clen + 1 + blen < PATH_MAX && hlen + 1 + blen < PATH_MAX) {
+            b->guest[clen] = '/';
+            memcpy(b->guest + clen + 1, base, blen + 1);
+            b->host[hlen] = '/';
+            memcpy(b->host + hlen + 1, base, blen + 1);
+            if (!follow || b->defer_final) {
+                b->dentry_hit = true;
+                return 0;
+            }
+            struct stat st;
+            long sret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st,
+                                    AT_SYMLINK_NOFOLLOW, 0, 0);
+            if (sret == 0) {
+                unsigned int ft = st.st_mode & S_IFMT;
+                if (ft != S_IFLNK && !(ft == S_IFREG && owners_is_symlink(&st))) {
+                    b->final_stat = st;
+                    strcpy(b->final_host, b->host);
+                    b->final_valid = true;
+                    b->dentry_hit = true;
+                    return 0;
+                }
+                /* Final component is a symlink: fall through to full resolver. */
+            } else if (sret == -ENOENT) {
+                b->dentry_hit = true;
+                return 0;
+            }
+        }
+    }
+
     strcpy(b->cwd, "/");
     if (path[0] != '/' && dirfd == AT_FDCWD) {
         long ret = pb_guest_cwd(b);
@@ -700,9 +915,6 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
     ops.respell = respell;
     PathResolver resolver = {{b, &ops, b->path_frames, BRIDGE_FRAMES, deep_frames}, b->cwd,
                              pb_host_fd, pb_host_map, b->resolve_scratch};
-    b->follow_final = follow;
-    b->final_valid = false;
-    b->map_view = NULL;
     int rc = resolve_path_core(&resolver, dirfd, path, follow, b->guest, b->host);
     b->final_view = b->map_view;
     if (rc >= 0) {
@@ -737,6 +949,26 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
     if (rc >= 0 && b->union_on) {
         int u = union_prepare(b);
         if (u < 0) return u;
+    }
+    /* Populate parent dentry cache when full resolution proved final basename is not a symlink
+     * (both b->guest and b->host end with "/" + base) and both requested & canonical parents are cacheable. */
+    if (rc == 0 && can_cache_parent && b->union_layer < 0) {
+        size_t total_glen = strlen(b->guest);
+        size_t total_hlen = strlen(b->host);
+        if (total_glen > blen + 1 && total_hlen > blen + 1 &&
+            b->guest[total_glen - blen - 1] == '/' &&
+            b->host[total_hlen - blen - 1] == '/' &&
+            dentry_bytes_eq(b->guest + total_glen - blen, base, blen) &&
+            dentry_bytes_eq(b->host + total_hlen - blen, base, blen)) {
+            size_t canon_plen = total_glen - blen - 1;
+            if (canon_plen < PARENT_DENTRY_GMAX &&
+                parent_is_cacheable(b, path, plen) &&
+                (canon_plen == plen && dentry_bytes_eq(b->guest, path, plen)
+                     ? true
+                     : parent_is_cacheable(b, b->guest, canon_plen))) {
+                parent_dentry_store(b, path, plen, b->guest, canon_plen, b->host, total_hlen - blen - 1);
+            }
+        }
     }
     return rc;
 }

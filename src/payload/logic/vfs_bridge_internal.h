@@ -97,6 +97,7 @@ typedef struct {
     struct stat final_stat;
     /* Per-resolve last host_map dedup (eliminates redundant resolve_core final map). */
     bool last_map_valid;
+    bool dentry_hit;
     const struct union_view *last_map_view;
     char last_map_guest[PATH_MAX];
     char last_map_host[PATH_MAX];
@@ -174,6 +175,7 @@ long pb_guest_cwd(Bridge *b);
 int pb_union_fd(Bridge *b, int fd);
 bool pb_lexical_path(const char *path);
 int pb_resolve(Bridge *b, int dirfd, const char *path, bool follow);
+void pb_dentry_invalidate(void);
 
 /* ro_file_map.c */
 int ro_file_map_lookup(const char *guest, char *host_out, size_t cap);

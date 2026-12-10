@@ -458,6 +458,7 @@ static long mutate(Bridge *b, long number, long a[6])
         ret = raw_syscall(number, a[0], AT_FDCWD, (long)b->host, 0, 0, 0);
         if (!ret) {
             if (b->union_on) vfs_upper_note_mutation();
+            pb_dentry_invalidate();
             owners_new_name(b);
             return 0;
         }
@@ -491,6 +492,7 @@ static long mutate(Bridge *b, long number, long a[6])
                 return wrc;
             }
             if (b->union_on) vfs_upper_note_mutation();
+            pb_dentry_invalidate();
             return 0;
         }
         /* Fallback when owner.db is not active: materialize a bind mount. */
@@ -548,6 +550,10 @@ static long mutate(Bridge *b, long number, long a[6])
             return ret;
         }
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2], 0, 0, 0);
+        if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
+            pb_dentry_invalidate();
+        if (!ret && number == __NR_unlinkat && (a[2] & AT_REMOVEDIR))
+            pb_dentry_invalidate();
         if (!ret && b->union_on) vfs_upper_note_mutation();
         if (!ret && number == __NR_mkdirat && b->union_layer >= 0 && b->union_opaque)
             union_make_opaque(b->uv, b->union_rel);
@@ -606,6 +612,7 @@ static long mutate(Bridge *b, long number, long a[6])
     }
     if (!ret) {
         if (b->union_on) vfs_upper_note_mutation();
+        if (!hardlink) pb_dentry_invalidate();
         owners_last_name(&old, known);
     }
     return ret;
@@ -803,10 +810,14 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (!(a[2] & O_PATH)) { b->union_op = UOP_OPEN; b->open_flags = a[2]; }
         break;
     }
-    if (number == __NR_mount)
+    if (number == __NR_mount) {
+        pb_dentry_invalidate();
         return pb_mount_call(b, a);
-    if (number == __NR_umount2)
+    }
+    if (number == __NR_umount2) {
+        pb_dentry_invalidate();
         return pb_umount_call(b, a);
+    }
     if (number == __NR_bind || number == __NR_connect ||
         number == __NR_sendto || number == __NR_sendmsg)
         return socket_address(b, number, a);
@@ -1245,6 +1256,8 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
                 return ((a[2] & O_CREAT) && (a[2] & O_EXCL)) ? -EEXIST : -ELOOP;
         }
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, arg2, a[3], a[4], a[5]);
+        if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
+            pb_dentry_invalidate();
         if (number == __NR_readlinkat && ret == -EINVAL && owners_has_symlinks())
             ret = pb_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
     }

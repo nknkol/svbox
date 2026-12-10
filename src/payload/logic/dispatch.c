@@ -33,6 +33,114 @@ extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5
 extern int ro_file_map_lookup_slice(const char *guest, uint64_t file_off, uint64_t map_len,
                                     char *host_out, size_t cap, uint64_t *slice_off_out);
 extern void _start(void);
+extern void offline_svc_entry(void);
+
+/* Pre-signed offline SVC trampoline activation (0-WCM compliant).
+ * When a signed system library (e.g. libc.so) contains a page-aligned SVBXSVC1
+ * header at the start of the last 4 KiB page of its RX PT_LOAD, record its
+ * .bss RW hook_slot VA on RX mmap and populate it with &offline_svc_entry as
+ * soon as the writable .bss mapping arrives — zero mprotect, zero RX writes. */
+#define SVBX_SVC_MAGIC   0x5356425853564331ULL /* "SVBXSVC1" */
+#define SVBX_SVC_VERSION 1ULL
+#define OFFLINE_SVC_MAX_PENDING 16
+
+struct offline_svc_hdr {
+    uint64_t magic;
+    uint64_t version;
+    int64_t  hook_slot_rel;
+    uint64_t site_count;
+};
+
+static uintptr_t g_offline_svc_pending[OFFLINE_SVC_MAX_PENDING];
+static int g_offline_svc_pending_cnt;
+uint32_t g_offline_svc_fast_io;
+
+static void offline_svc_update_fast_io(void)
+{
+    int fast_io = (g_payload_config.guard == 0 && !g_payload_config.isolate);
+    for (int i = 0; fast_io && i < g_payload_config.lower_count; i++) {
+        if (g_payload_config.lower_image[i][0])
+            fast_io = 0;
+    }
+    __atomic_store_n(&g_offline_svc_fast_io, (uint32_t)fast_io, __ATOMIC_RELEASE);
+}
+
+static void offline_svc_scan_rx(uintptr_t base, size_t len)
+{
+    if (!base || len < 4096ul)
+        return;
+    size_t alen = (len + 4095ul) & ~4095ul;
+    if (alen < 4096ul || base + alen < base)
+        return;
+    uintptr_t last_pg = base + alen - 4096ul;
+    const struct offline_svc_hdr *hdr = (const struct offline_svc_hdr *)last_pg;
+    if (hdr->magic != SVBX_SVC_MAGIC || hdr->version != SVBX_SVC_VERSION)
+        return;
+    int64_t rel = hdr->hook_slot_rel;
+    if (rel == 0 || rel < -(int64_t)(256 * 1024 * 1024) || rel > (int64_t)(256 * 1024 * 1024))
+        return;
+    uintptr_t slot_va = (uintptr_t)((int64_t)last_pg + rel);
+    if ((slot_va & 7ul) != 0 || slot_va < 0x10000ul)
+        return;
+    for (int i = 0; i < OFFLINE_SVC_MAX_PENDING; i++) {
+        uintptr_t cur = __atomic_load_n(&g_offline_svc_pending[i], __ATOMIC_ACQUIRE);
+        if (cur == slot_va)
+            return;
+    }
+    for (int i = 0; i < OFFLINE_SVC_MAX_PENDING; i++) {
+        uintptr_t zero = 0;
+        if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &zero, slot_va, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+static void offline_svc_try_activate(uintptr_t lo, size_t len)
+{
+    if (__builtin_expect(__atomic_load_n(&g_offline_svc_pending_cnt, __ATOMIC_ACQUIRE) <= 0, 1))
+        return;
+    if (!lo || !len)
+        return;
+    size_t alen = (len + 4095ul) & ~4095ul;
+    uintptr_t hi = lo + alen;
+    if (hi <= lo)
+        return;
+    uint64_t target = (uint64_t)(uintptr_t)&offline_svc_entry;
+    for (int i = 0; i < OFFLINE_SVC_MAX_PENDING; i++) {
+        uintptr_t slot_va = __atomic_load_n(&g_offline_svc_pending[i], __ATOMIC_ACQUIRE);
+        if (slot_va && slot_va >= lo && slot_va + sizeof(uint64_t) <= hi) {
+            if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &slot_va, 0, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_sub(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+                offline_svc_update_fast_io();
+                __atomic_store_n((uint64_t *)slot_va, target, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+static void offline_svc_drop_pending(uintptr_t lo, size_t len)
+{
+    if (__builtin_expect(__atomic_load_n(&g_offline_svc_pending_cnt, __ATOMIC_ACQUIRE) <= 0, 1))
+        return;
+    if (!lo || !len)
+        return;
+    size_t alen = (len + 4095ul) & ~4095ul;
+    uintptr_t hi = lo + alen;
+    if (hi <= lo)
+        return;
+    for (int i = 0; i < OFFLINE_SVC_MAX_PENDING; i++) {
+        uintptr_t slot_va = __atomic_load_n(&g_offline_svc_pending[i], __ATOMIC_ACQUIRE);
+        if (slot_va && slot_va >= lo && slot_va < hi) {
+            if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &slot_va, 0, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_sub(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
 extern void fast_passthrough_svc(void);
 extern void fast_passthrough_after(void);
 
@@ -610,8 +718,10 @@ static long map_exec(long number, long a[6])
             g_payload_config.ro_file_map[0] && !(a[2] & PROT_WRITE)) {
             if (g_payload_config.ro_exec_policy == 0 || fd_is_ro_mapped((int)a[4])) {
                 long direct = passthrough(number, a);
-                if (direct >= 0)
+                if (direct >= 0) {
+                    offline_svc_scan_rx((uintptr_t)direct, (size_t)a[1]);
                     return direct;
+                }
             }
             long sliced = map_exec_ro_slice(a);
             if (sliced >= 0)
@@ -1023,6 +1133,8 @@ long dispatch_syscall(long number, long a[6])
                         vma_track_add((uintptr_t)arena_rc, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
                         file_priv_vma_add((uintptr_t)arena_rc, (size_t)a[1]);
                     }
+                    if (a[2] & PROT_WRITE)
+                        offline_svc_try_activate((uintptr_t)arena_rc, (size_t)a[1]);
                 }
                 return arena_rc;
             }
@@ -1036,13 +1148,20 @@ long dispatch_syscall(long number, long a[6])
                 if (!(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
                     (a[3] & MAP_TYPE) == MAP_PRIVATE && a[1] > 0)
                     file_priv_vma_add((uintptr_t)rc, (size_t)a[1]);
+                if (a[2] & PROT_WRITE)
+                    offline_svc_try_activate((uintptr_t)rc, (size_t)a[1]);
             }
             return rc;
         }
     case __NR_mprotect:
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
-        return passthrough(number, a);
+        {
+            long mp_rc = passthrough(number, a);
+            if (mp_rc == 0 && (a[2] & PROT_WRITE))
+                offline_svc_try_activate((uintptr_t)a[0], (size_t)a[1]);
+            return mp_rc;
+        }
     case __NR_munmap: {
         long arena_rc = 0;
         if (a[1] > 0 && hybrid_arena_munmap((uintptr_t)a[0], (size_t)a[1], &arena_rc)) {
@@ -1050,6 +1169,7 @@ long dispatch_syscall(long number, long a[6])
                 vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
                 hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
                 file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+                offline_svc_drop_pending((uintptr_t)a[0], (size_t)a[1]);
             }
             return arena_rc;
         }
@@ -1058,6 +1178,7 @@ long dispatch_syscall(long number, long a[6])
             vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
             hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
             file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+            offline_svc_drop_pending((uintptr_t)a[0], (size_t)a[1]);
         }
         return rc;
     }

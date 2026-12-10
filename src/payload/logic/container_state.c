@@ -872,6 +872,13 @@ static long update(const struct stat *st, uint32_t set, uint32_t clear,
     struct owner_db_header *h = db();
     if (!h)
         return 0;
+    /* Lock-free seqlock fast path: when only clearing (owners_forget or default 0:0
+     * owners_created), skip the cross-process write lock if the inode has no record. */
+    if (!set) {
+        struct owner_record existing;
+        if (!find(st, &existing))
+            return 0;
+    }
     long rc = 0, slot;
     write_begin(&h->lock, &h->version);
     struct owner_record *r = probe(h, st->st_dev, st->st_ino, &slot);

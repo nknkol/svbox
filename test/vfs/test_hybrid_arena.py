@@ -225,6 +225,56 @@ int main(void) {
         fprintf(stderr, "FAIL: /proc/self/maps split check failed!\n");
         return 36;
     }
+
+    /* 8. Non-fixed advisory hint != 0 allocation inside 4 GiB arena:
+     *    a) hint = prev_end (contiguous Boehm GC / heap growth) lands at exact prev_end;
+     *    b) hint = occupied addr falls back to free pages inside arena;
+     *    c) hint = high-VA (>= 4 GiB) outside arena ignores hint and lands inside arena;
+     *    d) hint = low-32-bit (< 4 GiB) passes through to kernel (not forced >= 4 GiB). */
+    void *h1 = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (h1 == MAP_FAILED) return 37;
+    uintptr_t u_h1 = (uintptr_t)h1;
+    void *h2 = mmap((char *)h1 + 65536, 65536, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (h2 == MAP_FAILED) return 38;
+    uintptr_t u_h2 = (uintptr_t)h2;
+    if (u_h2 != u_h1 + 65536) {
+        fprintf(stderr, "FAIL: contiguous hint expected 0x%lx got 0x%lx\n",
+                (unsigned long)(u_h1 + 65536), (unsigned long)u_h2);
+        return 39;
+    }
+    void *h3 = mmap(h1, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (h3 == MAP_FAILED) return 40;
+    uintptr_t u_h3 = (uintptr_t)h3;
+    if (u_h3 == u_h1 || u_h3 < arena_base || u_h3 >= arena_base + (4ull << 30)) {
+        fprintf(stderr, "FAIL: occupied hint fallback outside arena: 0x%lx\n", (unsigned long)u_h3);
+        return 41;
+    }
+    void *h4 = mmap((void *)0x7f12340000ull, 65536, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (h4 == MAP_FAILED) return 42;
+    uintptr_t u_h4 = (uintptr_t)h4;
+    if (u_h4 < arena_base || u_h4 >= arena_base + (4ull << 30)) {
+        fprintf(stderr, "FAIL: high-VA advisory hint escaped arena: 0x%lx\n", (unsigned long)u_h4);
+        return 43;
+    }
+    void *h5 = mmap((void *)0x60000000ull, 65536, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (h5 == MAP_FAILED) return 44;
+    uintptr_t u_h5 = (uintptr_t)h5;
+    if (u_h5 >= arena_base && u_h5 < arena_base + (4ull << 30)) {
+        fprintf(stderr, "FAIL: low-32-bit hint was hijacked into >=4GiB arena: 0x%lx\n",
+                (unsigned long)u_h5);
+        return 45;
+    }
+    printf("HINT_ALLOC=OK h1=0x%lx h2=0x%lx h3=0x%lx h4=0x%lx h5=0x%lx\n",
+           (unsigned long)u_h1, (unsigned long)u_h2, (unsigned long)u_h3,
+           (unsigned long)u_h4, (unsigned long)u_h5);
+    munmap(h1, 65536);
+    munmap(h2, 65536);
+    munmap(h3, 65536);
+    munmap(h4, 65536);
+    munmap(h5, 65536);
     return 0;
 }
 """
