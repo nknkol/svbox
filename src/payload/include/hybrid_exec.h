@@ -37,7 +37,7 @@ struct svbox_hybrid_host_api {
 };
 
 int hybrid_exec_active(void);
-void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, const char *path);
+void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, int fd, const char *path);
 void hybrid_exec_remove(uintptr_t lo, size_t len);
 int hybrid_exec_find(uintptr_t pc, struct hybrid_exec_range *out);
 int hybrid_exec_overlaps(uintptr_t lo, size_t len);

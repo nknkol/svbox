@@ -49,5 +49,7 @@ int  vma_track_lookup(uintptr_t start, uintptr_t end, struct vma_info *out);
 int  vma_track_next_entry(uintptr_t start, uintptr_t end, struct vma_info *out);
 int  vma_track_next_overlap(uintptr_t start, uintptr_t end,
                             uintptr_t *ov_lo, uintptr_t *ov_hi);
+uintptr_t vma_track_find_elf_base(uintptr_t text_lo, size_t text_len,
+                                  uint64_t text_file_off, int fd);
 
 #endif /* PAYLOAD_HOOK_RUNTIME_H */

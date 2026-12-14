@@ -1,3 +1,4 @@
+#include <elf.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -692,6 +693,103 @@ int vma_track_next_overlap(uintptr_t start, uintptr_t end,
         if (ov_hi) *ov_hi = best_hi;
     }
     return found;
+}
+
+static int verify_elf64_covers_text(uintptr_t base, uintptr_t map_end, uintptr_t text_lo)
+{
+    if (base < 0x10000ul || map_end < base + sizeof(Elf64_Ehdr))
+        return 0;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+    if (eh->e_ident[0] != 0x7fu || eh->e_ident[1] != 'E' ||
+        eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
+        eh->e_ident[4] != ELFCLASS64 || eh->e_phnum == 0 || eh->e_phnum > 64)
+        return 0;
+    uint64_t ph_end = eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr);
+    if (eh->e_phoff < sizeof(Elf64_Ehdr) || ph_end > (uint64_t)(map_end - base))
+        return 0;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + (uintptr_t)eh->e_phoff);
+    uintptr_t min_vaddr = ~(uintptr_t)0;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr < min_vaddr)
+            min_vaddr = (uintptr_t)ph[i].p_vaddr;
+    }
+    if (min_vaddr == ~(uintptr_t)0)
+        return 0;
+    uintptr_t bias = base - (min_vaddr & ~4095ul);
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0)
+            continue;
+        uintptr_t seg_lo = bias + ((uintptr_t)ph[i].p_vaddr & ~4095ul);
+        uintptr_t seg_hi = bias + (((uintptr_t)ph[i].p_vaddr + (uintptr_t)ph[i].p_memsz + 4095ul) & ~4095ul);
+        if (text_lo >= seg_lo && text_lo < seg_hi)
+            return 1;
+    }
+    return 0;
+}
+
+uintptr_t vma_track_find_elf_base(uintptr_t text_lo, size_t text_len,
+                                  uint64_t text_file_off, int fd)
+{
+    /* Fast path: PT_LOAD[0] itself is executable (starts directly with \x7fELF). */
+    if (text_lo >= 0x10000ul && text_len >= sizeof(Elf64_Ehdr)) {
+        const unsigned char *p = (const unsigned char *)text_lo;
+        if (p[0] == 0x7fu && p[1] == 'E' && p[2] == 'L' && p[3] == 'F' &&
+            p[4] == ELFCLASS64)
+            return text_lo;
+    }
+    if (fd < 0 || text_lo < 0x10000ul)
+        return 0;
+
+    unsigned char st[128];
+    if (raw_syscall(__NR_fstat, fd, (long)st, 0, 0, 0, 0) != 0)
+        return 0;
+    uint64_t dev = 0, ino = 0;
+    __builtin_memcpy(&dev, st + 0, 8);
+    __builtin_memcpy(&ino, st + 8, 8);
+
+    /* Collect up to 8 closest tracked readable VMAs of the same file (dev, ino)
+     * mapped below text_lo; handles both standalone .so (zip_off=0) and
+     * APK-embedded .so (extractNativeLibs=false, non-zero zip_off). */
+    uintptr_t cand_s[8];
+    uintptr_t cand_e[8];
+    unsigned cand_n = 0;
+
+    vma_lock();
+    unsigned hi = g_vma_hi;
+    for (unsigned i = 0; i < hi; i++) {
+        uintptr_t s = g_vmas[i].start, e = g_vmas[i].end;
+        if (!e || s >= text_lo || e > text_lo)
+            continue;
+        if (text_lo - s > (64ul * 1024ul * 1024ul))
+            continue;
+        if (e - s < sizeof(Elf64_Ehdr))
+            continue;
+        if (g_vmas[i].dev != dev || g_vmas[i].ino != ino)
+            continue;
+        if (g_vmas[i].file_off > text_file_off)
+            continue;
+        /* Insert sorted by descending start (closest below text_lo first). */
+        unsigned pos = cand_n;
+        while (pos > 0 && cand_s[pos - 1] < s) {
+            if (pos < 8) {
+                cand_s[pos] = cand_s[pos - 1];
+                cand_e[pos] = cand_e[pos - 1];
+            }
+            pos--;
+        }
+        if (pos < 8) {
+            cand_s[pos] = s;
+            cand_e[pos] = e;
+            if (cand_n < 8) cand_n++;
+        }
+    }
+    vma_unlock();
+
+    for (unsigned i = 0; i < cand_n; i++) {
+        if (verify_elf64_covers_text(cand_s[i], cand_e[i], text_lo))
+            return cand_s[i];
+    }
+    return 0;
 }
 
 int hook_fixed_runtime_overlap(uintptr_t addr, size_t len)

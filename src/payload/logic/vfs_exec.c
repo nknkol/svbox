@@ -764,6 +764,13 @@ static long userspace_reexec_loader(const char *loader_path, char *const argv[],
         if (t == AT_NULL) break;
         if (t == AT_HWCAP || t == AT_CLKTCK || t == AT_FLAGS || t == 26 /* AT_HWCAP2 */ ||
             t == 33 /* AT_SYSINFO_EHDR */ || t == 19 || t == 20 || t == 21 || t == 51) {
+            if (g_payload_config.ro_exec_policy == 2) {
+                const uint64_t kHybridHwcapClear =
+                    (1ULL << 13) | (1ULL << 14) | (1ULL << 17) | (1ULL << 18) |
+                    (1ULL << 19) | (1ULL << 21) | (1ULL << 22) | (1ULL << 23);
+                if (t == AT_HWCAP) v &= ~kHybridHwcapClear;
+                else if (t == 26 /* AT_HWCAP2 */) v = 0;
+            }
             scalar_aux[scalar_count][0] = t;
             scalar_aux[scalar_count][1] = v;
             scalar_count++;

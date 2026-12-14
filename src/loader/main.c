@@ -726,6 +726,21 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		 opt.exec_path ? opt.exec_path :
 		 bf_argv ? bf_guest_path :
 		 opt.target < argc ? argv[opt.target] : file);
+	if (cfg.ro_exec_policy == 2) {
+		/* In 0-WCM hybrid mode, hide exotic ARMv8.2+ ISA extensions not translated
+		 * by Wasm AOT / MT-SB (JSCVT, FCMA, SHA3, SM3, SM4, SHA512, SVE, ASIMDFHM,
+		 * and HWCAP2 SVE2/BF16/I8MM/MTE/BTI) so BoringSSL/Cronet/Skia stay on fast
+		 * standard ARMv8.0+AES+SHA2+NEON+CRC32+ATOMICS paths. */
+		const uint64_t kHybridHwcapClear =
+			(1ULL << 13) | (1ULL << 14) | (1ULL << 17) | (1ULL << 18) |
+			(1ULL << 19) | (1ULL << 21) | (1ULL << 22) | (1ULL << 23);
+		for (size_t ai = 0; ai < CONFIG_AUXV_PAIRS && guest_auxv[ai].a_type != AT_NULL; ai++) {
+			if (guest_auxv[ai].a_type == AT_HWCAP)
+				guest_auxv[ai].a_un.a_val &= ~kHybridHwcapClear;
+			else if (guest_auxv[ai].a_type == 26 /* AT_HWCAP2 */)
+				guest_auxv[ai].a_un.a_val = 0;
+		}
+	}
 	if (!bf_argv && opt.target < argc && argv[opt.target]) {
 		cfg.guest_argv0_addr = (uint64_t)(uintptr_t)argv[opt.target];
 		const char *last = argv[argc - 1];

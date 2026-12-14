@@ -746,7 +746,7 @@ static long map_exec(long number, long a[6])
                     gpath[0] = '\0';
                     proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
                     hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
-                                    gpath[0] ? gpath : "<file>");
+                                    (int)a[4], gpath[0] ? gpath : "<file>");
                     vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
                     return mret;
                 }
@@ -773,7 +773,7 @@ static long map_exec(long number, long a[6])
                 gpath[0] = '\0';
                 proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
                 hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
-                                gpath[0] ? gpath : "<file-rw>");
+                                (int)a[4], gpath[0] ? gpath : "<file-rw>");
                 vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
             }
             return mret;
@@ -806,7 +806,7 @@ static long map_exec(long number, long a[6])
                     !vma_range_has_exec((uintptr_t)a[0], (size_t)a[1])) {
                     long wrc = raw_syscall(__NR_mprotect, a[0], a[1], PROT_READ | PROT_WRITE, 0, 0, 0);
                     if (wrc == 0)
-                        hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, "<mprotect-rwx>");
+                        hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, -1, "<mprotect-rwx>");
                     return wrc;
                 }
                 /* Silently deny RWX on already-executable signed code pages in hybrid
@@ -815,7 +815,7 @@ static long map_exec(long number, long a[6])
             }
             long rc = raw_syscall(__NR_mprotect, a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ, 0, 0, 0);
             if (rc == 0)
-                hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, "<mprotect-jit>");
+                hybrid_exec_add((uintptr_t)a[0], (size_t)a[1], 0, -1, "<mprotect-jit>");
             return rc;
         }
         if (g_payload_config.ro_exec_policy == 1) {
@@ -826,7 +826,7 @@ static long map_exec(long number, long a[6])
             long rw_a[6] = { a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ, a[3], a[4], a[5] };
             long mret = passthrough(number, rw_a);
             if (mret >= 0)
-                hybrid_exec_add((uintptr_t)mret, (size_t)a[1], 0, "<anon-jit>");
+                hybrid_exec_add((uintptr_t)mret, (size_t)a[1], 0, -1, "<anon-jit>");
             return mret;
         }
     }

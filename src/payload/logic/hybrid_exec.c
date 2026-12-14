@@ -21,7 +21,7 @@ extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5
 #define HYBRID_ARENA_LEGACY_BYTES (512ul * 1024ul * 1024ul)
 #define HYBRID_ARENA_CTRL_BYTES   (4ul * 1024ul * 1024ul)
 #define HYBRID_ARENA_CTRL_PAGES   (HYBRID_ARENA_CTRL_BYTES >> 12)
-#define HYBRID_ARENA_MAX_ALLOC    (256ul * 1024ul * 1024ul)
+#define HYBRID_ARENA_MAX_ALLOC    (512ul * 1024ul * 1024ul)
 #define HYBRID_ARENA_MAX_PAGES    (1048576u) /* 4 GiB / 4 KiB */
 #define HYBRID_ARENA_BM_WORDS     (HYBRID_ARENA_MAX_PAGES / 64u) /* 16384 words = 128 KiB */
 #define HYBRID_ARENA_SUM_WORDS    (HYBRID_ARENA_BM_WORDS / 64u)  /* 256 words = 2 KiB */
@@ -609,7 +609,12 @@ long hybrid_arena_mmap_anon(uintptr_t hint, size_t len, int prot, int flags)
      *   contiguous heap allocators passing hint = prev_end), POSIX treats hint as
      *   advisory: try allocating right at hint if inside arena & free, otherwise
      *   allocate anywhere free inside the 4 GiB arena! */
-    if (prot == 0 && (flags & 0x4000 /* MAP_NORESERVE */))
+    /* Leave small PROT_NONE|MAP_NORESERVE (< 4 MiB, e.g. Bionic 1 MiB thread stacks
+     * & guard pages) to the kernel so self-unmapping thread teardowns stay decoupled
+     * from shared arena locking, while allowing large virtual heap arenas
+     * (4 MiB..256 MiB, e.g. Unity / IL2CPP Boehm GC reservations) into the 4 GiB Arena! */
+    if (prot == 0 && (flags & 0x4000 /* MAP_NORESERVE */) &&
+        (alen < (4ul * 1024ul * 1024ul) || alen > (256ul * 1024ul * 1024ul)))
         return -ENOSYS;
     if (flags & MAP_FIXED_NOREPLACE_)
         return -ENOSYS;
@@ -1265,7 +1270,7 @@ static void range_snap_recompute_bounds(struct hybrid_range_snap *snap)
     snap->max_hi = mx;
 }
 
-void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, const char *path)
+void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, int fd, const char *path)
 {
     if (!len || !hybrid_exec_active())
         return;
@@ -1277,7 +1282,9 @@ void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, const char *pa
     rec.lo = lo;
     rec.hi = hi;
     rec.file_off = file_off;
-    rec.elf_base = (lo >= file_off) ? (lo - (uintptr_t)file_off) : lo;
+    /* Never compute lo - file_off blindly: for APK-embedded .so (extractNativeLibs=false),
+     * file_off includes the ZIP member offset and lo - file_off lands in PROT_NONE! */
+    rec.elf_base = vma_track_find_elf_base(lo, len, file_off, fd);
     if (path && path[0]) {
         size_t pl = strlen(path);
         if (pl >= sizeof(rec.path)) pl = sizeof(rec.path) - 1;
@@ -1296,6 +1303,11 @@ void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, const char *pa
     int replaced = 0;
     for (uint32_t i = 0; i < nxt->count; i++) {
         if (nxt->items[i].lo == lo && nxt->items[i].hi == hi) {
+            /* Preserve verified ELF base & file path on synthetic <mprotect-*> updates. */
+            if (!rec.elf_base && nxt->items[i].elf_base)
+                rec.elf_base = nxt->items[i].elf_base;
+            if (rec.path[0] == '<' && nxt->items[i].path[0] && nxt->items[i].path[0] != '<')
+                memcpy(rec.path, nxt->items[i].path, sizeof(rec.path));
             nxt->items[i] = rec;
             replaced = 1;
             break;
