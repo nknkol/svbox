@@ -1081,15 +1081,23 @@ long dispatch_syscall(long number, long a[6])
          * it with -EINVAL. Strip it uniformly across all hosts so standard
          * Linux ELF loaders behave identically everywhere. */
         a[3] &= ~0x1000L;
-        /* On hosts with bottom-up anonymous mmap placement, a large unhinted
-         * anonymous mmap(NULL, ...) (e.g. Android Bionic Scudo's 8 GiB primary
-         * arena) exhausts the low 4 GiB space required by 32-bit compressed
-         * heaps. Hint anonymous mappings above 4 GiB; NEVER alter file/device
-         * mappings (e.g. /dev/hvgr0 GPU VA apertures require addr==0). */
-        if (platform_has_cap(PLAT_CAP_HIGH_ANON_HINT) && a[0] == 0 &&
+        /* On hosts with constrained 39-bit (512 GiB) user VA and top-down / bottom-up
+         * placement quirks:
+         *  1) Large unhinted anonymous mmap(NULL, ...) (e.g. Android Bionic Scudo's 8 GiB
+         *     arena) must avoid the low 4 GiB space needed by 32-bit compressed heaps.
+         *  2) Large PROT_NONE anonymous reservations (e.g. V8 Sandbox's partially-reserved
+         *     EmulatedVirtualAddressSubspace) hinted at >=192 GiB (including 46-bit Linux
+         *     GetRandomMmapAddr() hints >512 GiB that the kernel ignores and falls back to
+         *     ~401-421 GiB) leave <100 GiB below the 512 GiB ceiling, causing subsequent
+         *     WebGPU AllocateSharedPages() hints >512 GiB to fall back below base_ and fail.
+         * Hint both into the 32 GiB window (0x0800000000) so low 4 GiB stays free AND
+         * 480 GiB of valid 39-bit VA headroom (including the ~401 GiB fallback) remains
+         * above base_. NEVER alter file/device mappings (e.g. /dev/hvgr0 GPU VA apertures). */
+        if (platform_has_cap(PLAT_CAP_HIGH_ANON_HINT) &&
+            (a[0] == 0 || (a[2] == 0 /* PROT_NONE */ && (unsigned long)a[0] >= 0x3000000000UL)) &&
             (unsigned long)a[1] >= (1UL << 28) &&
             (a[3] & MAP_ANONYMOUS) && !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
-            a[0] = 0x1000000000L;
+            a[0] = 0x0800000000L;
         if (a[2] & PROT_EXEC)
             return map_exec(number, a);
         {
