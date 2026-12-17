@@ -8,11 +8,35 @@ void *z_memset(void *s, int c, size_t n)
 	return s;
 }
 
+typedef unsigned char z_u8x16 __attribute__((vector_size(16)));
+
 void *z_memcpy(void *dest, const void *src, size_t n)
 {
 	unsigned char *d = dest;
-	const unsigned char *p = src, *e = p + n;
-	while (p < e)
+	const unsigned char *p = src;
+	while (n >= 64) {
+		z_u8x16 v0, v1, v2, v3;
+		__builtin_memcpy(&v0, p + 0, 16);
+		__builtin_memcpy(&v1, p + 16, 16);
+		__builtin_memcpy(&v2, p + 32, 16);
+		__builtin_memcpy(&v3, p + 48, 16);
+		__builtin_memcpy(d + 0, &v0, 16);
+		__builtin_memcpy(d + 16, &v1, 16);
+		__builtin_memcpy(d + 32, &v2, 16);
+		__builtin_memcpy(d + 48, &v3, 16);
+		d += 64;
+		p += 64;
+		n -= 64;
+	}
+	while (n >= 16) {
+		z_u8x16 v0;
+		__builtin_memcpy(&v0, p, 16);
+		__builtin_memcpy(d, &v0, 16);
+		d += 16;
+		p += 16;
+		n -= 16;
+	}
+	while (n--)
 		*d++ = *p++;
 	return dest;
 }

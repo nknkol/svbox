@@ -157,9 +157,67 @@ static long passthrough(long number, const long a[6])
     return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
+typedef unsigned char disp_u8x16 __attribute__((vector_size(16)));
+
+static void fast_copy_bytes(unsigned char *d, const unsigned char *s, size_t n)
+{
+    while (n >= 64) {
+        disp_u8x16 v0, v1, v2, v3;
+        __builtin_memcpy(&v0, s + 0, 16);
+        __builtin_memcpy(&v1, s + 16, 16);
+        __builtin_memcpy(&v2, s + 32, 16);
+        __builtin_memcpy(&v3, s + 48, 16);
+        __builtin_memcpy(d + 0, &v0, 16);
+        __builtin_memcpy(d + 16, &v1, 16);
+        __builtin_memcpy(d + 32, &v2, 16);
+        __builtin_memcpy(d + 48, &v3, 16);
+        d += 64;
+        s += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        disp_u8x16 v0;
+        __builtin_memcpy(&v0, s, 16);
+        __builtin_memcpy(d, &v0, 16);
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    while (n--)
+        *d++ = *s++;
+}
+
 /* Reads [off, off+len) of fd into dst; the tail past end of file is zero. */
 static long read_region(int fd, unsigned char *dst, unsigned long len, long off)
 {
+    /* Fast page-cache copy for large regular-file segments: avoids VFS/HMDFS
+     * pread64 bounce buffers while keeping tail past EOF zero-filled. */
+    if (len >= 65536 && off >= 0) {
+        unsigned char st[128];
+        if (raw_syscall(__NR_fstat, fd, (long)st, 0, 0, 0, 0) == 0) {
+            uint32_t mode = 0;
+            uint64_t fsz = 0;
+            __builtin_memcpy(&mode, st + 16, 4);
+            __builtin_memcpy(&fsz, st + 48, 8);
+            if ((mode & 0170000u) == 0100000u) {
+                uint64_t uoff = (uint64_t)off;
+                if (uoff >= fsz)
+                    return 0;
+                unsigned long copy_len = (unsigned long)(fsz - uoff);
+                if (copy_len > len)
+                    copy_len = len;
+                unsigned long pg_rem = uoff & 4095ul;
+                unsigned long map_len = (copy_len + pg_rem + 4095ul) & ~4095ul;
+                long view = raw_syscall(__NR_mmap, 0, (long)map_len, PROT_READ,
+                                        MAP_PRIVATE, fd, (long)(uoff & ~4095ul));
+                if (!(view < 0 && view > -4096)) {
+                    fast_copy_bytes(dst, (const unsigned char *)view + pg_rem, copy_len);
+                    raw_syscall(__NR_munmap, view, (long)map_len, 0, 0, 0, 0);
+                    return 0;
+                }
+            }
+        }
+    }
     /* Fresh MAP_ANONYMOUS pages are already zero-initialized by the kernel,
      * so we can read in large 1 MiB chunks and stop immediately on EOF. */
     while (len) {

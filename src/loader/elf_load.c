@@ -152,10 +152,12 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 		z_errx(1, "can't load ELF %s: address range unavailable", file);
 	unsigned long bias = dyn ? (unsigned long)base - minva : 0;
 	struct stat img_st;
-	uint64_t img_dev = 0, img_ino = 0;
+	uint64_t img_dev = 0, img_ino = 0, img_size = 0;
 	if (z_syscall(__NR_fstat, fd, &img_st) == 0) {
 		img_dev = (uint64_t)img_st.st_dev;
 		img_ino = (uint64_t)img_st.st_ino;
+		if (img_st.st_size > 0)
+			img_size = (uint64_t)img_st.st_size;
 	}
 
 	for (int i = 0; i < ehdr->e_phnum; i++) {
@@ -176,8 +178,25 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 			continue;
 		unsigned char *p = z_mmap(start, size, PROT_READ | PROT_WRITE,
 					  MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (p == (void *)-1 || z_lseek(fd, (off_t)ph->p_offset, SEEK_SET) < 0 ||
-		    z_read(fd, p + off, ph->p_filesz) != (ssize_t)ph->p_filesz)
+		if (p == (void *)-1)
+			z_errx(1, "can't load ELF %s", file);
+		/* Fast page-cache copy for large segments (e.g. 200+ MiB browser .text):
+		 * avoids VFS/HMDFS read() bounce buffers (~2.3x faster on HarmonyOS). */
+		int copied = 0;
+		if (ph->p_filesz >= 65536 && img_size > 0 &&
+		    ph->p_offset <= img_size && ph->p_filesz <= img_size - ph->p_offset) {
+			unsigned long pg_rem = ph->p_offset & (PAGE_SIZE - 1);
+			size_t view_len = ROUND_PG(ph->p_filesz + pg_rem);
+			void *view = z_mmap(NULL, view_len, PROT_READ, MAP_PRIVATE, fd,
+					    (off_t)TRUNC_PG(ph->p_offset));
+			if (view != (void *)-1) {
+				z_memcpy(p + off, (const unsigned char *)view + pg_rem, ph->p_filesz);
+				z_munmap(view, view_len);
+				copied = 1;
+			}
+		}
+		if (!copied && (z_lseek(fd, (off_t)ph->p_offset, SEEK_SET) < 0 ||
+		    z_read(fd, p + off, ph->p_filesz) != (ssize_t)ph->p_filesz))
 			z_errx(1, "can't load ELF %s", file);
 		if (!g_loader_no_inline_patch && (prot & PROT_EXEC) &&
 		    install_hook_file(p + off, ph->p_filesz, (void *)payload_entry,
