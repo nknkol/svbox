@@ -1560,7 +1560,7 @@ static int parse_proc_map_files(const char *path, int *is_self_out,
 
 static int proc_map_files_capable(void)
 {
-    if (!g_payload_config.fake_ids)
+    if (g_payload_config.mode != CONFIG_MODE_CONTAINER)
         return 1;
     return fake_ids_capable(21 /* CAP_SYS_ADMIN */) ||
            fake_ids_capable(40 /* CAP_CHECKPOINT_RESTORE */);

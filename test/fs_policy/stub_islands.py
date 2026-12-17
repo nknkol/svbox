@@ -26,22 +26,56 @@ for line in open("/proc/self/maps").read().splitlines():
     lo, hi = (int(x, 16) for x in p[0].split("-")); regions += 1
     w = struct.unpack("<%dI" % ((hi - lo) // 4), ctypes.string_at(lo, hi - lo))
     if 0x484F4F4B in w: continue                     # The payload ("HOOK" magic).
-    if w[0] == 0xd503245f and w[1] == 0x71022d1f:     # A stub island (bti c; cmp w8):
+    if len(w) >= 4 and w[0] == 0xd503245f and w[3] == 0x7103711f:     # A stub island (bti c; ...; cmp w8, clone):
         continue                                      # its svc is the rt_sigreturn path.
     left += sum(1 for x in w if x == 0xd4000001)
 print("regions", regions, "unpatched", left)
 # Islands and the payload are sealed against the guest's own mm calls.
+# /proc/self/maps hides protected runtime mappings; when hidden, locate the
+# payload at its fixed address (0x3f80000000) and an island by decoding a
+# patched `b <imm26>` branch from an executable guest segment.
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
 island = payload = None
+exec_ranges = []
 for line in open("/proc/self/maps").read().splitlines():
     p = line.split(); name = p[5] if len(p) > 5 else ""
-    if "x" not in p[1] or name: continue
+    if "x" not in p[1] or "r" not in p[1]: continue
     lo, hi = (int(x, 16) for x in p[0].split("-"))
-    w = struct.unpack("<%dI" % ((hi - lo) // 4), ctypes.string_at(lo, hi - lo))
-    if 0x484F4F4B in w: payload = lo
-    elif w[0] == 0xd503245f and w[1] == 0x71022d1f: island = lo
+    exec_ranges.append((lo, hi, name))
+    if not name:
+        w = struct.unpack("<%dI" % ((hi - lo) // 4), ctypes.string_at(lo, hi - lo))
+        if 0x484F4F4B in w: payload = lo
+        elif len(w) >= 4 and w[0] == 0xd503245f and w[3] == 0x7103711f: island = lo
+if payload is None:
+    payload = 0x3f80000000
+if island is None:
+    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.msync.restype = ctypes.c_int
+    for lo, hi, _ in exec_ranges:
+        words = struct.unpack("<%dI" % ((hi - lo) // 4), ctypes.string_at(lo, hi - lo))
+        for idx, ins in enumerate(words):
+            if (ins & 0xfc000000) != 0x14000000:
+                continue
+            imm = ins & 0x03ffffff
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            target = lo + idx * 4 + (imm << 2)
+            if lo <= target < hi:
+                continue
+            page = target & ~0xfff
+            if page < 0x10000 or any(rlo <= page < rhi for rlo, rhi, _ in exec_ranges):
+                continue
+            if libc.msync(ctypes.c_void_p(page), 4096, 1) != 0:
+                continue
+            hdr = struct.unpack("<4I", ctypes.string_at(page, 16))
+            if hdr[0] == 0xd503245f and hdr[3] == 0x7103711f:
+                island = page
+                break
+        if island is not None:
+            break
+assert island is not None and payload is not None
 calls = [libc.munmap(ctypes.c_void_p(island), 4096), libc.mprotect(ctypes.c_void_p(island), 4096, 3),
          libc.madvise(ctypes.c_void_p(island), 4096, 4), libc.munmap(ctypes.c_void_p(payload), 4096)]
 errors = [ctypes.get_errno()]

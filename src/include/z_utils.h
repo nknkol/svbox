@@ -23,7 +23,7 @@ void	z_printf(const char *fmt, ...)
 void	z_fdprintf(int fd, const char *fmt, ...)
 	__attribute__ ((format (printf, 2, 3)));
 void	z_errx(int eval, const char *fmt, ...)
-	__attribute__ ((format (printf, 2, 3)));
+	__attribute__ ((noreturn, format (printf, 2, 3)));
 
 #ifdef Z_SMALL
 #  define z_errx(eval, fmt, ...) z_exit(eval)

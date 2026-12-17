@@ -10,5 +10,6 @@ void z_errx(int eval, const char *fmt, ...)
 	va_end(ap);
 	z_fdprintf(2, "\n");
 	z_exit(eval);
+	__builtin_unreachable();
 }
 

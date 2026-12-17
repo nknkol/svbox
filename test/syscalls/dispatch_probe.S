@@ -81,7 +81,30 @@ payload_stack_release:
 .global clone_entry
 clone_entry:
     brk #0
+/* Signal trampoline & offline fast-IO test doubles for entry.S. */
+.global integrity_get_sig_handler
+integrity_get_sig_handler:
+    mov x0, #0
+    ret
+.global payload_stack_lookup_guest_ctx
+payload_stack_lookup_guest_ctx:
+    mov x0, #0
+    ret
+.global reentry_suspend_current
+reentry_suspend_current:
+    mov x0, #0
+    ret
+.global reentry_resume_current
+reentry_resume_current:
+    ret
+.global integrity_sanitize_sigreturn_mask
+integrity_sanitize_sigreturn_mask:
+    ret
 .data
+.global g_offline_svc_fast_io
+g_offline_svc_fast_io:
+    .word 0
+.align 3
 .global g_payload_config
 g_payload_config:
     .quad 0
