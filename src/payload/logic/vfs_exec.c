@@ -50,7 +50,7 @@ typedef struct {
     svbox_handoff_t handoff;
 } ExecScratch;
 
-size_t proot_exec_scratch_size(void) { return sizeof(ExecScratch); }
+size_t vfs_exec_scratch_size(void) { return sizeof(ExecScratch); }
 
 static void fd_name(char *out, const char *prefix, int fd)
 {
@@ -903,7 +903,7 @@ static long userspace_reexec_loader(const char *loader_path, char *const argv[],
     return -ENOEXEC;
 }
 
-long proot_execve_context(long number, long a[6], const struct proot_path_context *context)
+long vfs_execve_context(long number, long a[6], const struct vfs_path_context *context)
 {
     int at = number == __NR_execveat;
     int dirfd = at ? (int)a[0] : AT_FDCWD;
@@ -941,7 +941,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         if (rc < 0)
             return rc;
         /* /proc/self/exe: the guest name, else the kernel's own link text. */
-        if (proot_fd_guest_path(object, named, sizeof(named)) < 0) {
+        if (vfs_fd_guest_path(object, named, sizeof(named)) < 0) {
             rc = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)fd_host, (long)named,
                              sizeof(named) - 1, 0, 0);
             named[rc > 0 ? rc : 0] = 0;
@@ -957,7 +957,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         if (++argc >= MAX_ARGS)
             return -E2BIG;
     }
-    long mem = proot_scratch_alloc(sizeof(ExecScratch));
+    long mem = vfs_scratch_alloc(sizeof(ExecScratch));
     if ((unsigned long)mem >= (unsigned long)-4095)
         return mem;
     ExecScratch *s = (void *)mem;
@@ -969,7 +969,7 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         argv_bytes = (argc + CHAIN_EXTRA) * sizeof(char *);
         long array = svbox_internal_mmap(argv_bytes, 3, 0x22, -1, 0);
         if ((unsigned long)array >= (unsigned long)-4095) {
-            proot_scratch_free((void *)mem, sizeof(ExecScratch));
+            vfs_scratch_free((void *)mem, sizeof(ExecScratch));
             return array;
         }
         s->argv = (char **)array;
@@ -992,11 +992,11 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         fd_name(s->host, "/proc/self/fd/", (int)fd_copy);
         strcpy(s->guest, named);
     } else if (cfg->isolate) {
-        target_fd = proot_open_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
+        target_fd = vfs_open_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
                                          s->guest, s->host, sizeof(s->host), context);
         if (target_fd < 0) { ret = target_fd; goto done; }
     } else {
-        ret = proot_resolve_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
+        ret = vfs_resolve_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
                                       s->guest, s->host, sizeof(s->host), context);
         if (ret < 0)
             goto done;
@@ -1052,12 +1052,12 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         long previous = target_fd;
         target_fd = -1;
         if (cfg->isolate) {
-            ret = target_fd = proot_open_exec_path(AT_FDCWD, interpreter, true, s->interpreter_guest,
+            ret = target_fd = vfs_open_exec_path(AT_FDCWD, interpreter, true, s->interpreter_guest,
                                                    s->interpreter_host, sizeof(s->interpreter_host),
                                                    context);
             if (ret >= 0) ret = 0;
         } else {
-            ret = proot_resolve_exec_path(AT_FDCWD, interpreter, true,
+            ret = vfs_resolve_exec_path(AT_FDCWD, interpreter, true,
                                           s->interpreter_guest, s->interpreter_host,
                                           sizeof(s->interpreter_host), context);
         }
@@ -1098,14 +1098,14 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         }
         if (bf->flags & BINFMT_FLAG_GUEST) {
             if (cfg->isolate) {
-                ret = target_fd = proot_open_exec_path(AT_FDCWD, bf->interp, true,
+                ret = target_fd = vfs_open_exec_path(AT_FDCWD, bf->interp, true,
                                                        s->binfmt_interp_guest,
                                                        s->binfmt_interp_host,
                                                        sizeof(s->binfmt_interp_host),
                                                        context);
                 if (ret >= 0) ret = 0;
             } else {
-                ret = proot_resolve_exec_path(AT_FDCWD, bf->interp, true,
+                ret = vfs_resolve_exec_path(AT_FDCWD, bf->interp, true,
                                               s->binfmt_interp_guest,
                                               s->binfmt_interp_host,
                                               sizeof(s->binfmt_interp_host),
@@ -1139,12 +1139,12 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
         if (dynamic < 0) { ret = dynamic; goto done; }
         if (dynamic) {
             if (cfg->isolate) {
-                ret = interp_fd = proot_open_exec_path(AT_FDCWD, s->elf_interp, true,
+                ret = interp_fd = vfs_open_exec_path(AT_FDCWD, s->elf_interp, true,
                                                        s->elf_interp_guest, s->elf_interp_host,
                                                        sizeof(s->elf_interp_host), context);
                 if (ret >= 0) ret = 0;
             } else {
-                ret = proot_resolve_exec_path(AT_FDCWD, s->elf_interp, true,
+                ret = vfs_resolve_exec_path(AT_FDCWD, s->elf_interp, true,
                                               s->elf_interp_guest, s->elf_interp_host,
                                               sizeof(s->elf_interp_host), context);
             }
@@ -1355,11 +1355,11 @@ long proot_execve_context(long number, long a[6], const struct proot_path_contex
     if (interp_fd >= 0) raw_syscall(__NR_close, interp_fd, 0, 0, 0, 0, 0);
     if (binfmt_open_fd >= 0) raw_syscall(__NR_close, binfmt_open_fd, 0, 0, 0, 0, 0);
     if (argv_bytes) svbox_internal_munmap(s->argv, argv_bytes);
-    proot_scratch_free((void *)mem,sizeof(ExecScratch));
+    vfs_scratch_free((void *)mem,sizeof(ExecScratch));
     return ret;
 }
 
-long proot_execve(long number, long args[6])
+long vfs_execve(long number, long args[6])
 {
-    return proot_execve_context(number, args, NULL);
+    return vfs_execve_context(number, args, NULL);
 }

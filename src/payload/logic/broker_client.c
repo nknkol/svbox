@@ -501,7 +501,7 @@ static void close_unreserved(unsigned long fd, unsigned flags)
         fd_runtime_dispatch(nr, a); /* The FD runtime keeps its records. */
     else {
         if (nr == __NR_close)
-            proot_vfd_close((int)fd);
+            vfs_vfd_close((int)fd);
         raw_syscall(nr, a[0], a[1], a[2], 0, 0, 0);
     }
 }
@@ -533,7 +533,7 @@ static long close_range_between(unsigned first, unsigned last, unsigned flags)
         if ((unsigned long)held[i] > from) {
             unsigned long to = (unsigned long)held[i] - 1 < last ? (unsigned long)held[i] - 1 : last;
             if (!(flags & CLOSE_RANGE_CLOEXEC_))
-                proot_vfd_close_range((unsigned)from, (unsigned)to);
+                vfs_vfd_close_range((unsigned)from, (unsigned)to);
             long rc = raw_syscall(__NR_close_range, (long)from, (long)to, flags, 0, 0, 0);
             if (rc < 0)
                 return rc;
@@ -542,7 +542,7 @@ static long close_range_between(unsigned first, unsigned last, unsigned flags)
     }
     if (from <= last) {
         if (!(flags & CLOSE_RANGE_CLOEXEC_))
-            proot_vfd_close_range((unsigned)from, last);
+            vfs_vfd_close_range((unsigned)from, last);
         return raw_syscall(__NR_close_range, (long)from, (long)last, flags, 0, 0, 0);
     }
     return 0;

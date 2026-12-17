@@ -198,7 +198,7 @@ static int should_skip_inline_patch_fd(int fd)
         return 0;
     if (cnt > 8) cnt = 8;
     char gpath[CONFIG_MAX_PATH];
-    if (proot_fd_guest_path(fd, gpath, sizeof(gpath)) < 0)
+    if (vfs_fd_guest_path(fd, gpath, sizeof(gpath)) < 0)
         return 0;
     for (uint32_t i = 0; i < cnt; i++) {
         if (guest_path_has_prefix(gpath, g_payload_config.no_inline_patch_prefixes[i]))
@@ -565,7 +565,7 @@ static long map_exec_ro_slice(const long a[6])
     if (fd < 0 || len == 0 || (file_off & 4095ull))
         return -ENOENT;
     char gpath[512];
-    if (proot_fd_guest_path(fd, gpath, sizeof(gpath)) < 0)
+    if (vfs_fd_guest_path(fd, gpath, sizeof(gpath)) < 0)
         return -ENOENT;
     char hpath[512];
     uint64_t slice_off = 0;
@@ -706,7 +706,7 @@ static long map_exec(long number, long a[6])
             if (g_payload_config.ro_exec_policy == 1) {
                 char gpath[512];
                 gpath[0] = '\0';
-                proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                vfs_fd_guest_path((int)a[4], gpath, sizeof(gpath));
                 hybrid_exec_log_deny(gpath[0] ? gpath : "<file>", (uint64_t)a[5], (uint64_t)a[1]);
                 return -EACCES;
             }
@@ -721,7 +721,7 @@ static long map_exec(long number, long a[6])
                 if (mret >= 0) {
                     char gpath[512];
                     gpath[0] = '\0';
-                    proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                    vfs_fd_guest_path((int)a[4], gpath, sizeof(gpath));
                     hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
                                     (int)a[4], gpath[0] ? gpath : "<file>");
                     vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
@@ -733,7 +733,7 @@ static long map_exec(long number, long a[6])
         if (g_payload_config.ro_exec_policy == 1) {
             char gpath[512];
             gpath[0] = '\0';
-            proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+            vfs_fd_guest_path((int)a[4], gpath, sizeof(gpath));
             hybrid_exec_log_deny(gpath[0] ? gpath : "<file-rw>", (uint64_t)a[5], (uint64_t)a[1]);
             return -EACCES;
         }
@@ -748,7 +748,7 @@ static long map_exec(long number, long a[6])
             if (mret >= 0) {
                 char gpath[512];
                 gpath[0] = '\0';
-                proot_fd_guest_path((int)a[4], gpath, sizeof(gpath));
+                vfs_fd_guest_path((int)a[4], gpath, sizeof(gpath));
                 hybrid_exec_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5],
                                 (int)a[4], gpath[0] ? gpath : "<file-rw>");
                 vma_track_add((uintptr_t)mret, (size_t)a[1], (uint64_t)a[5], (int)a[4]);
@@ -960,7 +960,7 @@ long dispatch_syscall(long number, long a[6])
         proctab_maybe_sync_live_argv();
     }
     if (number == __NR_prctl && a[0] == PR_GET_AUXV)
-        return proot_get_auxv(a);
+        return vfs_get_auxv(a);
     if (number == __NR_prctl && a[0] == SVBOX_PR_GET_GUEST_SECCOMP_TRAPS)
         return (long)__atomic_load_n(&g_guest_seccomp_trap_flags, __ATOMIC_ACQUIRE);
     if (number == __NR_prctl && a[0] == SVBOX_PR_POST_FORK_ARENA) {
@@ -970,9 +970,9 @@ long dispatch_syscall(long number, long a[6])
         return 0;
     }
     if (number == __NR_execve || number == __NR_execveat)
-        return proot_execve(number, a);
-    if (proot_handles_syscall(number))
-        return proot_syscall(number, a);
+        return vfs_execve(number, a);
+    if (vfs_handles_syscall(number))
+        return vfs_syscall(number, a);
     long routed;
     if (broker_route(number, a, &routed))
         return routed;
@@ -981,7 +981,7 @@ long dispatch_syscall(long number, long a[6])
         return faked;
     if (async_io_syscall(number, a, &faked)) {
         if (number == __NR_fcntl && a[1] == 3 /* F_GETFL */ && faked >= 0 &&
-            proot_vfd_is_procfs((int)a[0]))
+            vfs_vfd_is_procfs((int)a[0]))
             faked &= ~3L; /* virtualized read-only procfs memfd must report O_RDONLY */
         return faked;
     }
@@ -1339,7 +1339,7 @@ long dispatch_syscall(long number, long a[6])
         if (platform_is_harmonyos())
             return -ENOSYS;
         if (!(a[2] & 4 /* CLOSE_RANGE_CLOEXEC */))
-            proot_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
+            vfs_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
         return passthrough(number, a);
     case __NR_mount: case __NR_umount2: case __NR_pivot_root: case __NR_chroot:
     case __NR_setns: case __NR_kcmp: case __NR_fchmodat2:
@@ -1379,25 +1379,25 @@ long dispatch_syscall(long number, long a[6])
 #endif
         return platform_is_harmonyos() ? -EPERM : passthrough(number, a);
     case __NR_close:
-        proot_vfd_close((int)a[0]);
+        vfs_vfd_close((int)a[0]);
         return passthrough(number, a);
     case __NR_dup:
     case __NR_dup3: {
         long rc = passthrough(number, a);
         if (rc >= 0)
-            proot_vfd_dup((int)a[0], (int)rc);
+            vfs_vfd_dup((int)a[0], (int)rc);
         return rc;
     }
     case __NR_fcntl: {
         long rc = passthrough(number, a);
         if (rc >= 0 && (a[1] == 0 /* F_DUPFD */ || a[1] == 1030 /* F_DUPFD_CLOEXEC */))
-            proot_vfd_dup((int)a[0], (int)rc);
+            vfs_vfd_dup((int)a[0], (int)rc);
         return rc;
     }
     case __NR_fstat: {
         long rc = passthrough(number, a);
         if (rc == 0 && a[1])
-            proot_vfd_fix_fstat((int)a[0], (void *)a[1]);
+            vfs_vfd_fix_fstat((int)a[0], (void *)a[1]);
         return rc;
     }
     case __NR_ioctl: {
@@ -1405,7 +1405,7 @@ long dispatch_syscall(long number, long a[6])
         /* Virtualized procfs memfds: host LSMs can return -EACCES on ioctl
          * (e.g. FIONREAD from Java FileInputStream.available); real procfs
          * files return -ENOTTY. */
-        if (rc == -EACCES && proot_vfd_is_procfs((int)a[0]))
+        if (rc == -EACCES && vfs_vfd_is_procfs((int)a[0]))
             return -ENOTTY;
         return rc;
     }

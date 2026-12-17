@@ -116,9 +116,9 @@ typedef struct {
     /* Private getdents64 bounce: hidden names never reach guest memory. */
     unsigned char dirents[4096];
     char classified[PATH_MAX];
-    const struct proot_path_context *context;
+    const struct vfs_path_context *context;
     int anchor_fd;
-    struct proot_open_origin anchor;
+    struct vfs_open_origin anchor;
     PathBinding bindings[CONFIG_MOUNT_IDS - 1];
     /* R4: the mount table as this call sees it (bindings point into it). */
     struct mount_entry mounts[CONFIG_MAX_MOUNTS];
@@ -154,29 +154,29 @@ typedef struct {
 enum { UOP_READ, UOP_COPY, UOP_RECORD, UOP_CREATE, UOP_OPEN };
 
 /* Shared between the VFS modules (pb_: proot bridge). */
-extern const char pb_unmounted[];
-#define UNMOUNTED pb_unmounted
+extern const char vfs_unmounted[];
+#define UNMOUNTED vfs_unmounted
 
 /* vfs_glue.c */
-bool pb_glue_ancestor(const Bridge *b, const char *guest);
-int pb_glue_host(Bridge *b);
-bool pb_glue_guest(const char *host, char *guest);
+bool vfs_glue_ancestor(const Bridge *b, const char *guest);
+int vfs_glue_host(Bridge *b);
+bool vfs_glue_guest(const char *host, char *guest);
 
 /* vfs_walk.c */
-int pb_bridge_alias(Bridge *b, const char *host, char *out);
-int pb_host_map(void *opaque, const char *guest, char *host);
-int pb_path_visibility(Bridge *b, const char *guest);
-int pb_watch_hides_child(Bridge *b, const char *guest);
-int pb_host_readlink(void *opaque, const char *path, char *out, size_t size);
-int pb_guest_link_target(Bridge *b, char *target);
-int pb_observed_guest_path(Bridge *b, const char *host, char *guest);
-int pb_preferred_guest_path(Bridge *b, const char *host, char *guest);
-int pb_host_fd(void *opaque, int fd, char *guest);
-long pb_guest_cwd(Bridge *b);
-int pb_union_fd(Bridge *b, int fd);
-bool pb_lexical_path(const char *path);
-int pb_resolve(Bridge *b, int dirfd, const char *path, bool follow);
-void pb_dentry_invalidate(void);
+int vfs_bridge_alias(Bridge *b, const char *host, char *out);
+int vfs_host_map(void *opaque, const char *guest, char *host);
+int vfs_path_visibility(Bridge *b, const char *guest);
+int vfs_watch_hides_child(Bridge *b, const char *guest);
+int vfs_host_readlink(void *opaque, const char *path, char *out, size_t size);
+int vfs_guest_link_target(Bridge *b, char *target);
+int vfs_observed_guest_path(Bridge *b, const char *host, char *guest);
+int vfs_preferred_guest_path(Bridge *b, const char *host, char *guest);
+int vfs_host_fd(void *opaque, int fd, char *guest);
+long vfs_guest_cwd(Bridge *b);
+int vfs_union_fd(Bridge *b, int fd);
+bool vfs_lexical_path(const char *path);
+int vfs_resolve(Bridge *b, int dirfd, const char *path, bool follow);
+void vfs_dentry_invalidate(void);
 
 /* ro_file_map.c */
 int ro_file_map_lookup(const char *guest, char *host_out, size_t cap);
@@ -187,32 +187,32 @@ int ro_file_map_lookup_by_fd(int fd, const char *guest_path, char *host_out, siz
                              int *match_kind_out);
 
 /* vfs_ops.c */
-long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *origin);
+long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *origin);
 
 /* vfs_mounts.c */
-int pb_loop_device(const char *guest);
-long pb_loop_path_call(long number, long a[6], int device);
-long pb_mount_call(Bridge *b, long a[6]);
-long pb_umount_call(Bridge *b, long a[6]);
-long pb_proc_filesystems(Bridge *b, int flags);
+int vfs_loop_device(const char *guest);
+long vfs_loop_path_call(long number, long a[6], int device);
+long vfs_mount_call(Bridge *b, long a[6]);
+long vfs_umount_call(Bridge *b, long a[6]);
+long vfs_proc_filesystems(Bridge *b, int flags);
 
 /* vfs_procfs.c */
-long pb_proc_cmdline(Bridge *b, int flags);
-int pb_proc_link(void *opaque, char *out, const char *path, const char *component, Comparison comparison);
-long pb_proc_mounts(Bridge *b, int flags);
-long pb_proc_status(Bridge *b, int flags);
-long pb_proc_cgroup(Bridge *b, int flags);
-long pb_proc_environ(Bridge *b, int flags);
-long pb_proc_attr(Bridge *b, int flags);
-long pb_proc_maps(Bridge *b, int flags);
-long pb_proc_stat(Bridge *b, int flags);
-long pb_proc_cpuinfo(Bridge *b, int flags);
-long pb_proc_meminfo(Bridge *b, int flags);
-long pb_proc_fallback(Bridge *b, int flags);
-long pb_proc_readlink(Bridge *b, long a[6]);
-long pb_proc_peer_call(Bridge *b, long number, long a[6], const char *path);
-int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc);
-void pb_vfd_record(int fd, const char *guest_path);
-int pb_vfd_guest_path(int fd, char *out, size_t cap);
+long vfs_proc_cmdline(Bridge *b, int flags);
+int vfs_proc_link(void *opaque, char *out, const char *path, const char *component, Comparison comparison);
+long vfs_proc_mounts(Bridge *b, int flags);
+long vfs_proc_status(Bridge *b, int flags);
+long vfs_proc_cgroup(Bridge *b, int flags);
+long vfs_proc_environ(Bridge *b, int flags);
+long vfs_proc_attr(Bridge *b, int flags);
+long vfs_proc_maps(Bridge *b, int flags);
+long vfs_proc_stat(Bridge *b, int flags);
+long vfs_proc_cpuinfo(Bridge *b, int flags);
+long vfs_proc_meminfo(Bridge *b, int flags);
+long vfs_proc_fallback(Bridge *b, int flags);
+long vfs_proc_readlink(Bridge *b, long a[6]);
+long vfs_proc_peer_call(Bridge *b, long number, long a[6], const char *path);
+int vfs_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc);
+void vfs_vfd_record(int fd, const char *guest_path);
+int vfs_vfd_guest_path(int fd, char *out, size_t cap);
 
 #endif

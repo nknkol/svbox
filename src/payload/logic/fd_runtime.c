@@ -36,7 +36,7 @@ struct fd_runtime {
     struct fd_task_handle owner;
     int initialized, init_error;
     long owner_tid;
-    struct proot_open_origin cwd;
+    struct vfs_open_origin cwd;
     struct vm_write_guard mappings;
     uint64_t stdio_output[2]; /* Local description IDs, never serialized as grants. */
     /* Threads of one process share this runtime (CLONE_VM|CLONE_FILES|CLONE_FS). */
@@ -182,7 +182,7 @@ static void scratch_discard(struct vfork_state *v)
 }
 static int scratch_prepare(struct vfork_state *v)
 {
-    size_t sizes[]={proot_bridge_scratch_size(),proot_exec_scratch_size()};
+    size_t sizes[]={vfs_bridge_scratch_size(),vfs_exec_scratch_size()};
     for(int i=0;i<2;i++) {
         long mem=raw_syscall(__NR_mmap,0,sizes[i],3,0x22,-1,0);
         if((unsigned long)mem>=(unsigned long)-4095) { scratch_discard(v);return mem; }
@@ -475,8 +475,8 @@ static int start(struct fd_runtime *s)
             /* Serialized metadata is not permission authority. */
             record->origin=(struct fd_origin){0,FD_ACCESS_UNKNOWN};
             if(g_payload_config.revalidate_file_fds) {
-                struct proot_open_origin observed={0,false};
-                if(!proot_revalidate_regular_fd(record->fd,&observed) && observed.known)
+                struct vfs_open_origin observed={0,false};
+                if(!vfs_revalidate_regular_fd(record->fd,&observed) && observed.known)
                     record->origin=(struct fd_origin){observed.mount_id,FD_ACCESS_RW};
             }
         }
@@ -491,8 +491,8 @@ static int start(struct fd_runtime *s)
     if(g_payload_config.revalidate_file_fds) {
         /* exec does not carry cwd provenance; re-derive it like file FDs so
          * relative paths keep a known origin. Failure leaves cwd unknown. */
-        struct proot_open_origin cwd;
-        if(!proot_revalidate_cwd(&cwd))s->cwd=cwd;
+        struct vfs_open_origin cwd;
+        if(!vfs_revalidate_cwd(&cwd))s->cwd=cwd;
     }
     int admission=admit_stdio_output(s);
     if(!admission)admission=admit_passed_fds(s);
@@ -831,7 +831,7 @@ static long close_descriptor(struct fd_runtime *s,struct fd_table *t,int fd)
     /* No free tracking slot: concurrent closes of this number stay announced. */
     else if(generation) { announce_close(s,fd,0);s->untracked++; }
     unlock(s);
-    proot_vfd_close(fd);
+    vfs_vfd_close(fd);
     long result=raw_syscall(__NR_close,fd,0,0,0,0,0);
     if(!generation)return result;
     lock(s);
@@ -855,7 +855,7 @@ static long close_descriptor(struct fd_runtime *s,struct fd_table *t,int fd)
  * while the call ran is recorded as unknown, without provenance or grants. */
 static int record(struct fd_runtime *s,struct fd_table *t,long n,long a[6],long result,
                   uint64_t since,int create,int pair,int setfd,int ioctl_setfd,
-                  unsigned long openat2_flags,struct proot_open_origin opened,
+                  unsigned long openat2_flags,struct vfs_open_origin opened,
                   uint64_t source_generation)
 {
     int rc;
@@ -1043,12 +1043,12 @@ long fd_runtime_dispatch(long n,long a[6])
     if(rc<0) { unlock(s);return rc; }
     if(held>=0) {
         long result;
-        if(proot_handles_syscall(n)) {
-            struct proot_path_context context={.cwd=s->cwd,.fd={held,AT_FDCWD}};
+        if(vfs_handles_syscall(n)) {
+            struct vfs_path_context context={.cwd=s->cwd,.fd={held,AT_FDCWD}};
             const struct fd_record *r=fd_table_get(t,held);
             if(r && r->origin.access!=FD_ACCESS_UNKNOWN)
-                context.directory[0]=(struct proot_open_origin){r->origin.mount_id,true};
-            result=proot_context_syscall(n,a,&context);
+                context.directory[0]=(struct vfs_open_origin){r->origin.mount_id,true};
+            result=vfs_context_syscall(n,a,&context);
         } else result=dispatch_syscall(n,a);
         unlock(s);
         return result;
@@ -1056,22 +1056,22 @@ long fd_runtime_dispatch(long n,long a[6])
     if(n==__NR_getdents64 && g_payload_config.guard == GUARD_READS) {
         const struct fd_record *r=fd_table_get(t,(int)a[0]);
         if(r && r->passed) { unlock(s);return dispatch_syscall(n,a); } /* the caller's directory */
-        struct proot_open_origin anchor={0,false};
+        struct vfs_open_origin anchor={0,false};
         if(r && r->origin.access!=FD_ACCESS_UNKNOWN)
-            anchor=(struct proot_open_origin){r->origin.mount_id,true};
+            anchor=(struct vfs_open_origin){r->origin.mount_id,true};
         unlock(s);
-        return proot_getdents_visible((int)a[0],(void *)a[1],(unsigned int)a[2],&anchor);
+        return vfs_getdents_visible((int)a[0],(void *)a[1],(unsigned int)a[2],&anchor);
     }
     if(n==__NR_chdir || n==__NR_fchdir || n==__NR_getcwd) {
-        struct proot_open_origin anchor=s->cwd,next={0,false};
+        struct vfs_open_origin anchor=s->cwd,next={0,false};
         if(n==__NR_fchdir) {
-            anchor=(struct proot_open_origin){0,false};
+            anchor=(struct vfs_open_origin){0,false};
             const struct fd_record *r=fd_table_get(t,(int)a[0]);
             if(r && r->origin.access!=FD_ACCESS_UNKNOWN)
-                anchor=(struct proot_open_origin){r->origin.mount_id,true};
+                anchor=(struct vfs_open_origin){r->origin.mount_id,true};
         }
         unlock(s);
-        long result=proot_cwd(n,a,&anchor,&next);
+        long result=vfs_cwd(n,a,&anchor,&next);
         if(result>=0 && n!=__NR_getcwd) { lock(s);s->cwd=next;unlock(s); }
         return result;
     }
@@ -1116,8 +1116,8 @@ long fd_runtime_dispatch(long n,long a[6])
     int execute=n==__NR_execve || n==__NR_execveat;
     int receive=n==__NR_recvmsg || n==__NR_recvmmsg;
     if(!create && !pair && !duplicate && !setfd && !receive && !execute) {
-        if(proot_handles_syscall(n)) {
-            struct proot_path_context context={.fd={(int)a[n==__NR_symlinkat?1:0],AT_FDCWD}};
+        if(vfs_handles_syscall(n)) {
+            struct vfs_path_context context={.fd={(int)a[n==__NR_symlinkat?1:0],AT_FDCWD}};
             if(n==__NR_linkat || n==__NR_renameat || n==__NR_renameat2)
                 context.fd[1]=(int)a[2];
             lock(s);
@@ -1126,22 +1126,22 @@ long fd_runtime_dispatch(long n,long a[6])
                 if(context.fd[i]==AT_FDCWD)continue;
                 const struct fd_record *r=fd_table_get(t,context.fd[i]);
                 if(r && r->origin.access!=FD_ACCESS_UNKNOWN)
-                    context.directory[i]=(struct proot_open_origin){r->origin.mount_id,true};
+                    context.directory[i]=(struct vfs_open_origin){r->origin.mount_id,true};
             }
             unlock(s);
-            return proot_context_syscall(n,a,&context);
+            return vfs_context_syscall(n,a,&context);
         }
         return dispatch_syscall(n,a);
     }
     if(execute) {
-        struct proot_path_context context={.fd={AT_FDCWD,AT_FDCWD}};
+        struct vfs_path_context context={.fd={AT_FDCWD,AT_FDCWD}};
         lock(s);
         context.cwd=s->cwd;
         if(n==__NR_execveat && (int)a[0]!=AT_FDCWD) {
             context.fd[0]=(int)a[0];
             const struct fd_record *r=fd_table_get(t,context.fd[0]);
             if(r && r->origin.access!=FD_ACCESS_UNKNOWN)
-                context.directory[0]=(struct proot_open_origin){r->origin.mount_id,true};
+                context.directory[0]=(struct vfs_open_origin){r->origin.mount_id,true};
             /* fexecve loads the FD's object without any path check: under
              * the read guard it needs a known file origin the policy can
              * read (stream allowances do not cover program content). */
@@ -1162,7 +1162,7 @@ long fd_runtime_dispatch(long n,long a[6])
             }
         }
         unlock(s);
-        long result=proot_execve_context(n,a,&context);
+        long result=vfs_execve_context(n,a,&context);
         if(context.pinned)raw_syscall(__NR_close,context.pinned,0,0,0,0,0);
         return result;
     }
@@ -1175,12 +1175,12 @@ long fd_runtime_dispatch(long n,long a[6])
     lock(s);
     int reserved=room(s,t,n==__NR_dup3?(int)a[1]:setfd?(int)a[0]:-1,!setfd,pair?2:1);
     if(reserved<0) { unlock(s);return reserved; }
-    struct proot_open_origin opened={0,false},anchor=s->cwd;
+    struct vfs_open_origin opened={0,false},anchor=s->cwd;
     if((n==__NR_openat || n==__NR_openat2) && (int)a[0]!=AT_FDCWD) {
-        anchor=(struct proot_open_origin){0,false};
+        anchor=(struct vfs_open_origin){0,false};
         const struct fd_record *directory=fd_table_get(t,(int)a[0]);
         if(directory && directory->origin.access!=FD_ACCESS_UNKNOWN)
-            anchor=(struct proot_open_origin){directory->origin.mount_id,true};
+            anchor=(struct vfs_open_origin){directory->origin.mount_id,true};
     }
     /* dup3 replaces its target atomically; announce it like a close and
      * keep the number in transition until the replacement is recorded. */
@@ -1207,15 +1207,15 @@ long fd_runtime_dispatch(long n,long a[6])
     long result;
     if(n==__NR_openat2) {
         if(openat2_resolve==8)
-            result=proot_open_beneath((int)a[0],(const char *)a[1],openat2_flags,&anchor,&opened);
+            result=vfs_open_beneath((int)a[0],(const char *)a[1],openat2_flags,&anchor,&opened);
         else {
             /* resolve=0 adds no traversal constraints. Validated O_PATH flags
              * can use the existing guest path backend, including absolute
              * paths and bindings; never send the guest spelling to the host. */
             long open_args[6]={a[0],a[1],openat2_flags,0,0,0};
-            result=proot_openat(open_args,&anchor,&opened);
+            result=vfs_openat(open_args,&anchor,&opened);
         }
-    } else if(n==__NR_openat)result=proot_openat(a,&anchor,&opened);
+    } else if(n==__NR_openat)result=vfs_openat(a,&anchor,&opened);
     else result=dispatch_syscall(n,a);
     lock(s);
     s->reserved-=(size_t)reserved;

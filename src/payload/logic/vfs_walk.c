@@ -11,7 +11,7 @@ static const struct union_view *bridge_view(Bridge *b, const char *host, int *la
     return v < 0 ? NULL : &b->views[v];
 }
 
-int pb_bridge_alias(Bridge *b, const char *host, char *out)
+int vfs_bridge_alias(Bridge *b, const char *host, char *out)
 {
     return b->root_union ? union_alias(&b->views[0], host, out) : 0;
 }
@@ -71,7 +71,7 @@ static int host_map_hit(Bridge *b, const char *guest, char *host, struct union_h
     }
     int rc = binding_table_map(&b->table, GUEST, guest, host);
     if (rc >= 0 && b->union_on) {
-        pb_bridge_alias(b, host, host);
+        vfs_bridge_alias(b, host, host);
         const struct union_view *view = upper_view(b, host);
         b->map_view = view;
         if (view) {
@@ -96,13 +96,13 @@ static int host_map_hit(Bridge *b, const char *guest, char *host, struct union_h
     return rc;
 }
 
-int pb_host_map(void *opaque, const char *guest, char *host)
+int vfs_host_map(void *opaque, const char *guest, char *host)
 {
     return host_map_hit(opaque, guest, host, NULL);
 }
 
 /* Lexical decision for a canonical guest path, before any host lookup. */
-int pb_path_visibility(Bridge *b, const char *guest)
+int vfs_path_visibility(Bridge *b, const char *guest)
 {
     if (!b->reads) return FS_VISIBLE;
     size_t length = strnlen(guest, PATH_MAX);
@@ -121,7 +121,7 @@ int pb_path_visibility(Bridge *b, const char *guest)
     return fs_policy_visibility(&b->policy, mount, b->classified, b->exposed, b->exposed_count);
 }
 
-int pb_watch_hides_child(Bridge *b, const char *guest)
+int vfs_watch_hides_child(Bridge *b, const char *guest)
 {
     size_t length = strlen(guest);
     for (size_t i = 0; b->reads && i < b->table.count; i++) {
@@ -131,7 +131,7 @@ int pb_watch_hides_child(Bridge *b, const char *guest)
             if (child[j] == '/') parent = j;
         if (!parent) parent = 1; /* Direct child of "/". */
         if (parent != length || strncmp(child, guest, length)) continue;
-        int visibility = pb_path_visibility(b, child);
+        int visibility = vfs_path_visibility(b, child);
         if (visibility < 0) return visibility;
         if (visibility == FS_HIDDEN) return -EACCES;
     }
@@ -143,7 +143,7 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
 {
     (void)depth;
     Bridge *b = opaque;
-    int visibility = pb_path_visibility(b, guest);
+    int visibility = vfs_path_visibility(b, guest);
     if (visibility < 0) return visibility;
     if (visibility == FS_HIDDEN) return -EACCES;
 
@@ -155,7 +155,7 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
     if (rc < 0)
         return rc;
 
-    if (b->optimistic && (!strcmp(guest, "/") || !pb_glue_ancestor(b, guest))) {
+    if (b->optimistic && (!strcmp(guest, "/") || !vfs_glue_ancestor(b, guest))) {
         for (int i = 0; b->hints && i < b->hints->count; i++)
             if (!strcmp(b->hints->path[i], host))
                 return 1;
@@ -183,7 +183,7 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
             goto have_stat;
         }
         if (hit.layer == -1 && hit.dirs == 0) {
-            if (pb_glue_ancestor(b, guest))
+            if (vfs_glue_ancestor(b, guest))
                 return 0;
             return IS_FINAL(finality) ? 0 : -ENOENT;
         }
@@ -191,7 +191,7 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
 
     long ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)host, (long)&st,
                           AT_SYMLINK_NOFOLLOW, 0, 0);
-    if (ret == -ENOENT && pb_glue_ancestor(b, guest))
+    if (ret == -ENOENT && vfs_glue_ancestor(b, guest))
         return 0;
     if (ret == -EACCES) {
         char probe[1];
@@ -218,7 +218,7 @@ have_stat:;
     return type == S_IFLNK;
 }
 
-int pb_host_readlink(void *opaque, const char *path, char *out, size_t size)
+int vfs_host_readlink(void *opaque, const char *path, char *out, size_t size)
 {
     const Bridge *b = opaque;
     for (int i = 0; b->optimistic && b->hints && i < b->hints->count; i++)
@@ -253,7 +253,7 @@ int pb_host_readlink(void *opaque, const char *path, char *out, size_t size)
     return (int)rc;
 }
 
-int pb_guest_link_target(Bridge *b, char *target)
+int vfs_guest_link_target(Bridge *b, char *target)
 {
     if (target[0] != '/') return 0;
     if (ro_file_map_reverse(target, b->proc_guest, PATH_MAX)) {
@@ -261,9 +261,9 @@ int pb_guest_link_target(Bridge *b, char *target)
         return 0;
     }
     int guarded = g_payload_config.guard == GUARD_READS;
-    int rc = pb_preferred_guest_path(b, target, b->proc_guest);
+    int rc = vfs_preferred_guest_path(b, target, b->proc_guest);
     if (rc < 0) return guarded ? -EACCES : 0;
-    rc = pb_path_visibility(b, b->proc_guest);
+    rc = vfs_path_visibility(b, b->proc_guest);
     if (rc < 0) return rc;
     if (rc == FS_HIDDEN) return -EACCES;
     strcpy(target, b->proc_guest);
@@ -277,7 +277,7 @@ static int ordinary_link(void *opaque, char *path, const char *referrer)
         return 0;
     Comparison c = compare_paths(b->proc_link_host, referrer);
     if (c != PATH1_IS_PREFIX) return 0;
-    return pb_guest_link_target(b, path);
+    return vfs_guest_link_target(b, path);
 }
 
 static bool union_same(Bridge *b, const char *named, const char *mapped)
@@ -293,18 +293,18 @@ static bool union_same(Bridge *b, const char *named, const char *mapped)
 static int visible_guest_path(Bridge *b, const char *host, char *guest)
 {
     char *mapped = b->mapped;
-    if (pb_glue_guest(host, guest)) return 0;
+    if (vfs_glue_guest(host, guest)) return 0;
     const char *alias = NULL;
-    if (b->union_on && pb_bridge_alias(b, host, b->union_named))
+    if (b->union_on && vfs_bridge_alias(b, host, b->union_named))
         alias = b->union_named;
     if (binding_table_map(&b->table, HOST, host, guest) >= 0 &&
-        pb_host_map(b, guest, mapped) >= 0 &&
+        vfs_host_map(b, guest, mapped) >= 0 &&
         (!strcmp(host, mapped) || (alias && union_same(b, alias, mapped))))
         return 0;
     const char *named = alias ? alias : host;
     int rc = binding_table_map(&b->table, HOST, named, guest);
     if (rc < 0) return rc;
-    rc = pb_host_map(b, guest, mapped);
+    rc = vfs_host_map(b, guest, mapped);
     if (rc < 0) return rc;
     return strcmp(host, mapped) && !union_same(b, named, mapped) ? -EXDEV : 0;
 }
@@ -312,7 +312,7 @@ static int visible_guest_path(Bridge *b, const char *host, char *guest)
 static int observed_guest_path_len(Bridge *b, const char *host, char *guest, size_t *matched_out)
 {
     int rc;
-    if (pb_glue_guest(host, guest)) {
+    if (vfs_glue_guest(host, guest)) {
         if (matched_out) *matched_out = 0;
         return 0;
     }
@@ -324,7 +324,7 @@ static int observed_guest_path_len(Bridge *b, const char *host, char *guest, siz
     bool aliased = false;
     Comparison prefix_match = compare_paths(host_prefix, named);
     if (prefix_match != PATHS_ARE_EQUAL && prefix_match != PATH1_IS_PREFIX) {
-        if (b->union_on && pb_bridge_alias(b, host, b->union_named)) {
+        if (b->union_on && vfs_bridge_alias(b, host, b->union_named)) {
             named = b->union_named;
             aliased = true;
             prefix_match = compare_paths(host_prefix, named);
@@ -339,11 +339,11 @@ static int observed_guest_path_len(Bridge *b, const char *host, char *guest, siz
     if (rc < 0) return rc;
     if (mapped_id != id) return -EXDEV;
     char *mapped = b->mapped;
-    rc = pb_host_map(b, guest, mapped);
+    rc = vfs_host_map(b, guest, mapped);
     if (rc < 0) return rc;
     if (strcmp(host, mapped)) {
         const char *upper_form = aliased ? named : host;
-        if (!aliased && b->union_on && pb_bridge_alias(b, host, b->union_named))
+        if (!aliased && b->union_on && vfs_bridge_alias(b, host, b->union_named))
             upper_form = b->union_named;
         if (!union_same(b, upper_form, mapped))
             return -EXDEV;
@@ -364,22 +364,22 @@ static int observed_guest_path_len(Bridge *b, const char *host, char *guest, siz
     return 0;
 }
 
-int pb_observed_guest_path(Bridge *b, const char *host, char *guest)
+int vfs_observed_guest_path(Bridge *b, const char *host, char *guest)
 {
     return observed_guest_path_len(b, host, guest, NULL);
 }
 
-int pb_preferred_guest_path(Bridge *b, const char *host, char *guest)
+int vfs_preferred_guest_path(Bridge *b, const char *host, char *guest)
 {
-    struct proot_open_origin saved = b->anchor;
+    struct vfs_open_origin saved = b->anchor;
     size_t best = 0;
     int found = 0;
     for (size_t id = 0; id <= b->table.count; id++) {
-        b->anchor = (struct proot_open_origin){id, true};
+        b->anchor = (struct vfs_open_origin){id, true};
         size_t matched = 0;
         if (observed_guest_path_len(b, host, b->proc_candidate, &matched)) continue;
         if (found && matched <= best) continue;
-        if (pb_path_visibility(b, b->proc_candidate) == FS_HIDDEN) continue;
+        if (vfs_path_visibility(b, b->proc_candidate) == FS_HIDDEN) continue;
         strcpy(guest, b->proc_candidate);
         best = matched;
         found = 1;
@@ -392,13 +392,13 @@ static void select_anchor(Bridge *b, int fd)
 {
     if (!b->context) return;
     b->anchor_fd = fd;
-    b->anchor = (struct proot_open_origin){0, false};
+    b->anchor = (struct vfs_open_origin){0, false};
     if (fd == AT_FDCWD) b->anchor = b->context->cwd;
     else for (size_t i = 0; i < 2; i++)
         if (b->context->fd[i] == fd) { b->anchor = b->context->directory[i]; break; }
 }
 
-int pb_host_fd(void *opaque, int fd, char *guest)
+int vfs_host_fd(void *opaque, int fd, char *guest)
 {
     Bridge *b = opaque;
     select_anchor(b, fd);
@@ -420,25 +420,25 @@ int pb_host_fd(void *opaque, int fd, char *guest)
         link[pos++] = digits[--count];
     link[pos] = 0;
 
-    int rc = pb_host_readlink(opaque, link, host, PATH_MAX);
+    int rc = vfs_host_readlink(opaque, link, host, PATH_MAX);
     if (rc < 0)
         return rc;
     if (rc >= PATH_MAX)
         return -ENAMETOOLONG;
     host[rc] = 0;
     if (b->anchor.known && fd == b->anchor_fd)
-        return pb_observed_guest_path(b, host, guest);
+        return vfs_observed_guest_path(b, host, guest);
     return visible_guest_path(b, host, guest);
 }
 
-long pb_guest_cwd(Bridge *b)
+long vfs_guest_cwd(Bridge *b)
 {
     select_anchor(b, AT_FDCWD);
     long ret = raw_syscall(__NR_getcwd, (long)b->host, sizeof(b->host), 0, 0, 0, 0);
     if (ret < 0)
         return ret;
     if (b->anchor.known && b->anchor_fd == AT_FDCWD)
-        return pb_observed_guest_path(b, b->host, b->cwd);
+        return vfs_observed_guest_path(b, b->host, b->cwd);
     return visible_guest_path(b, b->host, b->cwd);
 }
 
@@ -573,7 +573,7 @@ static int secure_host(Bridge *b)
     return 0;
 }
 
-bool pb_lexical_path(const char *path)
+bool vfs_lexical_path(const char *path)
 {
     for (const char *p = path; *p;) {
         while (*p == '/') p++;
@@ -640,7 +640,7 @@ static int union_prepare(Bridge *b)
     return 0;
 }
 
-int pb_union_fd(Bridge *b, int fd)
+int vfs_union_fd(Bridge *b, int fd)
 {
     if (fd < 0) return -EBADF;
     char link[32] = "/proc/self/fd/", digits[12];
@@ -650,7 +650,7 @@ int pb_union_fd(Bridge *b, int fd)
     do { digits[count++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (count) link[at++] = digits[--count];
     link[at] = 0;
-    int n = pb_host_readlink(b, link, b->fd_host, PATH_MAX - 1);
+    int n = vfs_host_readlink(b, link, b->fd_host, PATH_MAX - 1);
     if (n < 0) return n == -ENOENT ? -EBADF : n;
     b->fd_host[n] = 0;
     const char *rel;
@@ -661,9 +661,9 @@ int pb_union_fd(Bridge *b, int fd)
     return layer;
 }
 
-int pb_resolve(Bridge *b, int dirfd, const char *path, bool follow)
+int vfs_resolve(Bridge *b, int dirfd, const char *path, bool follow)
 {
-    b->optimistic = b->optimistic_allowed && path && pb_lexical_path(path);
+    b->optimistic = b->optimistic_allowed && path && vfs_lexical_path(path);
     if (b->optimistic && !b->optimistic_used) {
         b->optimistic_used = true;
         broker_strict(1);
@@ -710,7 +710,7 @@ struct parent_dentry_slot {
 static struct parent_dentry_slot g_parent_dentry[PARENT_DENTRY_SLOTS];
 static uint32_t g_parent_dentry_gen = 1u;
 
-void pb_dentry_invalidate(void)
+void vfs_dentry_invalidate(void)
 {
     __atomic_fetch_add(&g_parent_dentry_gen, 1u, __ATOMIC_RELEASE);
 }
@@ -818,7 +818,7 @@ static bool parent_is_cacheable(const Bridge *b, const char *parent, size_t plen
     char pbuf[PARENT_DENTRY_GMAX];
     memcpy(pbuf, parent, plen);
     pbuf[plen] = '\0';
-    if (pb_glue_ancestor(b, pbuf))
+    if (vfs_glue_ancestor(b, pbuf))
         return false;
     return true;
 }
@@ -910,22 +910,22 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
 
     strcpy(b->cwd, "/");
     if (path[0] != '/' && dirfd == AT_FDCWD) {
-        long ret = pb_guest_cwd(b);
+        long ret = vfs_guest_cwd(b);
         if (ret < 0)
             return (int)ret;
     }
     PathOps ops;
     ops.lookup = host_lookup;
-    ops.readlink = pb_host_readlink;
+    ops.readlink = vfs_host_readlink;
     ops.detranslate = ordinary_link;
-    ops.proc_link = pb_proc_link;
+    ops.proc_link = vfs_proc_link;
     ops.respell = respell;
     PathResolver resolver = {{b, &ops, b->path_frames, BRIDGE_FRAMES, deep_frames}, b->cwd,
-                             pb_host_fd, pb_host_map, b->resolve_scratch};
+                             vfs_host_fd, vfs_host_map, b->resolve_scratch};
     int rc = resolve_path_core(&resolver, dirfd, path, follow, b->guest, b->host);
     b->final_view = b->map_view;
     if (rc >= 0) {
-        int glue = pb_glue_host(b);
+        int glue = vfs_glue_host(b);
         if (glue < 0) return glue;
         if (glue && b->mutation) {
             struct stat st;
@@ -936,13 +936,13 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
         }
     }
     if (rc >= 0 && b->reads) {
-        int visibility = pb_path_visibility(b, b->guest);
+        int visibility = vfs_path_visibility(b, b->guest);
         if (visibility < 0) return visibility;
         if (visibility == FS_HIDDEN || (visibility == FS_TRAVERSE && !b->traverse))
             return -EACCES;
     }
     if (rc >= 0 && b->mutation && g_payload_config.guard >= GUARD_PATHS &&
-        !(mounts_enabled() && pb_loop_device(b->guest) != -1)) {
+        !(mounts_enabled() && vfs_loop_device(b->guest) != -1)) {
         size_t mount;
         rc = binding_table_mount_id(&b->table, b->guest, &mount);
         if (rc < 0) return rc;

@@ -132,7 +132,7 @@ static void tmpfs_options(const char *data, unsigned *mode, long *uid, long *gid
 #define EROFS_MAGIC_ 0xE0F5E1E2u
 
 /* LOOP_CONTROL, a loop number, or -1 for any other guest path. */
-int pb_loop_device(const char *guest)
+int vfs_loop_device(const char *guest)
 {
     if (strncmp(guest, "/dev/loop", 9)) return -1;
     const char *p = guest + 9;
@@ -141,7 +141,7 @@ int pb_loop_device(const char *guest)
     return -1;
 }
 
-/* The device a FD of loop_open is, as pb_loop_device; -1 for another FD. */
+/* The device a FD of loop_open is, as vfs_loop_device; -1 for another FD. */
 static int loop_fd(int fd)
 {
     char link[32] = "/proc/self/fd/", target[64], digits[12];
@@ -180,7 +180,7 @@ static long guest_copy_in(void *to, const void *from, size_t n)
 }
 
 /* A path call on a loop device of the guest. */
-long pb_loop_path_call(long number, long a[6], int device)
+long vfs_loop_path_call(long number, long a[6], int device)
 {
     unsigned mode = device == LOOP_CONTROL ? 0020660 : 0060660;
     unsigned major = device == LOOP_CONTROL ? 10 : 7, minor = device == LOOP_CONTROL ? 237 : (unsigned)device;
@@ -230,7 +230,7 @@ long pb_loop_path_call(long number, long a[6], int device)
 /* Whether a live mount shows loop device n (its source is /dev/loopN). */
 static bool loop_mounted(int n)
 {
-    struct mount_entry *mounts = (struct mount_entry *)proot_scratch_alloc(sizeof(struct mount_entry) * CONFIG_MAX_MOUNTS);
+    struct mount_entry *mounts = (struct mount_entry *)vfs_scratch_alloc(sizeof(struct mount_entry) * CONFIG_MAX_MOUNTS);
     if ((unsigned long)mounts >= (unsigned long)-4095) return true; /* (keep it bound) */
     int count = mounts_snapshot(mounts, CONFIG_MAX_MOUNTS);
     char name[16] = "/dev/loop";
@@ -239,7 +239,7 @@ static bool loop_mounted(int n)
     bool found = false;
     for (int i = 0; i < count && !found; i++)
         found = mounts[i].guest[0] && !strcmp(mounts[i].source, name);
-    proot_scratch_free(mounts, sizeof(struct mount_entry) * CONFIG_MAX_MOUNTS);
+    vfs_scratch_free(mounts, sizeof(struct mount_entry) * CONFIG_MAX_MOUNTS);
     return found;
 }
 
@@ -301,7 +301,7 @@ static long loop_set_fd(int n, int file)
     return mounts_loop_bind(n, &l);
 }
 
-int proot_loop_ioctl(long fd, unsigned long cmd, long arg, long *result)
+int vfs_loop_ioctl(long fd, unsigned long cmd, long arg, long *result)
 {
     bool loop_cmd = (cmd & 0xff00) == 0x4c00;
     bool block_cmd = cmd == 0x80081272 /* BLKGETSIZE64 */ || cmd == 0x1260 /* BLKGETSIZE */ ||
@@ -418,9 +418,9 @@ static int loop_mount(Bridge *b, const char *guest, const char *source, const ch
                       unsigned long flags, unsigned long per_mount, struct mount_entry *e, long *result)
 {
     if (!source || !*source) return 0;
-    long ret = pb_resolve(b, AT_FDCWD, source, true);
+    long ret = vfs_resolve(b, AT_FDCWD, source, true);
     if (ret < 0) return 0;
-    int device = pb_loop_device(b->guest);
+    int device = vfs_loop_device(b->guest);
     char image[CONFIG_MAX_PATH], label[64];
     struct mount_loop l;
     if (device >= 0) {
@@ -464,7 +464,7 @@ static int loop_mount(Bridge *b, const char *guest, const char *source, const ch
  * last mount of is freed. */
 static void loop_unmounted(const char *source)
 {
-    int device = pb_loop_device(source);
+    int device = vfs_loop_device(source);
     struct mount_loop l;
     if (device < 0 || mounts_loop_get(device, &l) < 0 || !(l.flags & LO_FLAGS_AUTOCLEAR_) ||
         loop_mounted(device))
@@ -502,7 +502,7 @@ static long overlay_mount(Bridge *b, const char *guest, const char *source, cons
             if (lower && count > CONFIG_MAX_LOWERS) return -EINVAL;
             /* An upperdir in the root's lower layer is copied up first. */
             b->union_op = up ? UOP_COPY : UOP_READ;
-            long ret = pb_resolve(b, AT_FDCWD, value, true);
+            long ret = vfs_resolve(b, AT_FDCWD, value, true);
             b->union_op = UOP_READ;
             if (ret < 0) return ret;
             struct stat st;
@@ -538,7 +538,7 @@ static long overlay_mount(Bridge *b, const char *guest, const char *source, cons
     return mounts_add_overlay(e, (const char (*)[CONFIG_MAX_PATH])lowers[first], count - first, NULL);
 }
 
-long pb_mount_call(Bridge *b, long a[6])
+long vfs_mount_call(Bridge *b, long a[6])
 {
     const char *source = (const char *)a[0], *target = (const char *)a[1];
     const char *type = (const char *)a[2], *data = (const char *)a[4];
@@ -549,7 +549,7 @@ long pb_mount_call(Bridge *b, long a[6])
         (source && !guest_string(source, PATH_MAX)) || (data && !guest_string(data, 4096)))
         return -EFAULT;
     b->optimistic_allowed = false;
-    long ret = pb_resolve(b, AT_FDCWD, target, true);
+    long ret = vfs_resolve(b, AT_FDCWD, target, true);
     if (ret < 0)
         return ret;
     struct stat target_st;
@@ -584,7 +584,7 @@ long pb_mount_call(Bridge *b, long a[6])
     }
     if (flags & MS_MOVE_) {
         if (!source) return -EFAULT;
-        ret = pb_resolve(b, AT_FDCWD, source, true);
+        ret = vfs_resolve(b, AT_FDCWD, source, true);
         if (ret < 0) return ret;
         if (!strcmp(guest, "/") || !strcmp(b->guest, "/")) return -EINVAL;
         if (mounts_find(b->mounts, b->mount_count, b->guest) < 0) return -EINVAL;
@@ -596,7 +596,7 @@ long pb_mount_call(Bridge *b, long a[6])
     if (flags & MS_BIND_) {
         if (!source) return -EFAULT;
         if (!strcmp(guest, "/")) return -EINVAL; /* the root stays the root */
-        ret = pb_resolve(b, AT_FDCWD, source, true);
+        ret = vfs_resolve(b, AT_FDCWD, source, true);
         if (ret < 0) return ret;
         struct stat st;
         ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st, 0, 0, 0);
@@ -605,7 +605,7 @@ long pb_mount_call(Bridge *b, long a[6])
         if (((st.st_mode & S_IFMT) == S_IFDIR) != ((target_st.st_mode & S_IFMT) == S_IFDIR))
             return -ENOTDIR;
         /* R6: a bind of the merged view is merged too (named by the upper). */
-        if (b->union_on && pb_bridge_alias(b, b->host, b->union_named)) strcpy(b->host, b->union_named);
+        if (b->union_on && vfs_bridge_alias(b, b->host, b->union_named)) strcpy(b->host, b->union_named);
         if (strlen(b->host) >= CONFIG_MAX_PATH) return -ENAMETOOLONG;
         strcpy(e->host, b->host);
         strcpy(e->guest, guest);
@@ -705,7 +705,7 @@ long pb_mount_call(Bridge *b, long a[6])
     return mounts_add(e);
 }
 
-long pb_umount_call(Bridge *b, long a[6])
+long vfs_umount_call(Bridge *b, long a[6])
 {
     const char *target = (const char *)a[0];
     long flags = (int)a[1];
@@ -714,7 +714,7 @@ long pb_umount_call(Bridge *b, long a[6])
     if (!guest_string(target, PATH_MAX))
         return -EFAULT;
     b->optimistic_allowed = false;
-    long ret = pb_resolve(b, AT_FDCWD, target, !(flags & 8));
+    long ret = vfs_resolve(b, AT_FDCWD, target, !(flags & 8));
     if (ret < 0)
         return ret;
     if (mounts_find(b->mounts, b->mount_count, b->guest) < 0) {
@@ -734,7 +734,7 @@ long pb_umount_call(Bridge *b, long a[6])
 
 /* /proc/filesystems with emulated mounts: the types mount(2) takes here
  * (HongMeng has no such file; mount -o loop without -t reads it). */
-long pb_proc_filesystems(Bridge *b, int flags)
+long vfs_proc_filesystems(Bridge *b, int flags)
 {
     if (strcmp(b->guest, "/proc/filesystems")) return -ENOENT;
     long fd = raw_syscall(__NR_memfd_create, (long)"filesystems", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);

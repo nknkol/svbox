@@ -5,10 +5,10 @@
 #include "vfs_bridge_internal.h"
 #include "sigsafe_lock.h"
 
-size_t proot_bridge_scratch_size(void) { return sizeof(Bridge); }
+size_t vfs_bridge_scratch_size(void) { return sizeof(Bridge); }
 
 /* A free or hidden mount slot: a prefix no path has. */
-const char pb_unmounted[] = "/\001elf-unmounted";
+const char vfs_unmounted[] = "/\001elf-unmounted";
 
 /* ---- Bridge Pool & Table Caching ---- */
 
@@ -19,7 +19,7 @@ static int bridge_used[BRIDGE_POOL];
 static long bridge_acquire(void)
 {
     if (g_payload_config.guard != GUARD_NONE && !fd_runtime_shared_scratch())
-        return proot_scratch_alloc(sizeof(Bridge));
+        return vfs_scratch_alloc(sizeof(Bridge));
     for (int i = 0; i < BRIDGE_POOL; i++) {
         int free_slot = 0;
         if (!__atomic_compare_exchange_n(&bridge_used[i], &free_slot, 1, 0,
@@ -27,7 +27,7 @@ static long bridge_acquire(void)
             continue;
         Bridge *b = __atomic_load_n(&bridge_pool[i], __ATOMIC_ACQUIRE);
         if (!b) {
-            long mem = proot_scratch_alloc(sizeof(Bridge));
+            long mem = vfs_scratch_alloc(sizeof(Bridge));
             if ((unsigned long)mem >= (unsigned long)-4095) {
                 __atomic_store_n(&bridge_used[i], 0, __ATOMIC_RELEASE);
                 return mem;
@@ -37,7 +37,7 @@ static long bridge_acquire(void)
         }
         return (long)b;
     }
-    return proot_scratch_alloc(sizeof(Bridge));
+    return vfs_scratch_alloc(sizeof(Bridge));
 }
 
 static void bridge_release(Bridge *b)
@@ -52,7 +52,7 @@ static void bridge_release(Bridge *b)
         }
     if (b->deep_frames)
         svbox_internal_munmap(b->deep_frames, DEEP_FRAMES_SIZE);
-    proot_scratch_free(b, sizeof(Bridge));
+    vfs_scratch_free(b, sizeof(Bridge));
 }
 
 static long bridge_create(Bridge **out)
@@ -86,7 +86,7 @@ static long bridge_create(Bridge **out)
     b->union_layer = b->first_union_layer = -1;
     b->umemo.valid = false;
     b->anchor_fd = AT_FDCWD;
-    b->anchor = (struct proot_open_origin){0, false};
+    b->anchor = (struct vfs_open_origin){0, false};
 
     /* Reuse validated binding/mount/view tables across calls when the container
      * mount table version has not changed (and read-guard access policy is off). */
@@ -149,17 +149,17 @@ static long bridge_create(Bridge **out)
 static int unique_mount(Bridge *b, const char *host, size_t *selected)
 {
     size_t matches = 0;
-    if (pb_glue_guest(host, b->guest)) {
-        int visibility = pb_path_visibility(b, b->guest);
+    if (vfs_glue_guest(host, b->guest)) {
+        int visibility = vfs_path_visibility(b, b->guest);
         if (visibility < 0) return visibility;
         if (visibility == FS_HIDDEN) return -EXDEV;
         *selected = 0;
         return 0;
     }
     for (size_t id = 0; id <= b->table.count; id++) {
-        b->anchor = (struct proot_open_origin){id, true};
-        if (pb_observed_guest_path(b, host, b->guest)) continue;
-        int visibility = pb_path_visibility(b, b->guest);
+        b->anchor = (struct vfs_open_origin){id, true};
+        if (vfs_observed_guest_path(b, host, b->guest)) continue;
+        int visibility = vfs_path_visibility(b, b->guest);
         if (visibility < 0) return visibility;
         if (visibility == FS_HIDDEN) continue;
         *selected = id;
@@ -168,7 +168,7 @@ static int unique_mount(Bridge *b, const char *host, size_t *selected)
     return matches == 1 ? 0 : -EXDEV;
 }
 
-int proot_fd_guest_path(int fd, char *guest, size_t capacity)
+int vfs_fd_guest_path(int fd, char *guest, size_t capacity)
 {
     if (!guest || !capacity) return -EINVAL;
     Bridge *b;
@@ -183,14 +183,14 @@ int proot_fd_guest_path(int fd, char *guest, size_t capacity)
     do { digits[count++] = '0' + value % 10; value /= 10; } while (value);
     while (count) link[at++] = digits[--count];
     link[at] = 0;
-    ret = pb_host_readlink(b, link, b->proc_host, sizeof(b->proc_host) - 1);
+    ret = vfs_host_readlink(b, link, b->proc_host, sizeof(b->proc_host) - 1);
     if (ret >= 0) {
         b->proc_host[ret] = 0;
         size_t length = (size_t)ret;
         if (b->proc_host[0] != '/' ||
             (length >= 10 && !strcmp(b->proc_host + length - 10, " (deleted)")))
             ret = -EOPNOTSUPP;
-        else if (pb_preferred_guest_path(b, b->proc_host, b->proc_guest) < 0)
+        else if (vfs_preferred_guest_path(b, b->proc_host, b->proc_guest) < 0)
             ret = -EACCES;
         else if (strlen(b->proc_guest) >= capacity)
             ret = -ENAMETOOLONG;
@@ -203,7 +203,7 @@ int proot_fd_guest_path(int fd, char *guest, size_t capacity)
     return (int)ret;
 }
 
-void proot_socket_name(long number, long fd, void *address, unsigned *length,
+void vfs_socket_name(long number, long fd, void *address, unsigned *length,
                        unsigned capacity)
 {
     size_t prefix = offsetof(struct sockaddr_un, sun_path);
@@ -237,7 +237,7 @@ void proot_socket_name(long number, long fd, void *address, unsigned *length,
         size_t size = strnlen(b->address.sun_path, *length - prefix);
         memcpy(b->proc_host, b->address.sun_path, size);
         b->proc_host[size] = 0;
-        int rc = pb_preferred_guest_path(b, b->proc_host, b->proc_guest);
+        int rc = vfs_preferred_guest_path(b, b->proc_host, b->proc_guest);
         if (rc < 0 && g_payload_config.guard == GUARD_READS) {
             *length = (unsigned)sizeof(b->address.sun_family);
             bridge_release(b);
@@ -255,10 +255,10 @@ void proot_socket_name(long number, long fd, void *address, unsigned *length,
     bridge_release(b);
 }
 
-int proot_revalidate_cwd(struct proot_open_origin *origin)
+int vfs_revalidate_cwd(struct vfs_open_origin *origin)
 {
     if (!origin) return -EINVAL;
-    *origin = (struct proot_open_origin){0, false};
+    *origin = (struct vfs_open_origin){0, false};
     Bridge *b;
     long ret = bridge_create(&b);
     if (ret < 0) return (int)ret;
@@ -266,16 +266,16 @@ int proot_revalidate_cwd(struct proot_open_origin *origin)
     if (ret >= 0) {
         size_t selected;
         ret = unique_mount(b, b->first_host, &selected);
-        if (!ret) *origin = (struct proot_open_origin){selected, true};
+        if (!ret) *origin = (struct vfs_open_origin){selected, true};
     }
     bridge_release(b);
     return (int)ret;
 }
 
-int proot_revalidate_regular_fd(int fd, struct proot_open_origin *origin)
+int vfs_revalidate_regular_fd(int fd, struct vfs_open_origin *origin)
 {
     if (!origin) return -EINVAL;
-    *origin = (struct proot_open_origin){0, false};
+    *origin = (struct vfs_open_origin){0, false};
     struct stat live, named, again;
     long ret = raw_syscall(__NR_fstat, fd, (long)&live, 0, 0, 0, 0);
     if (ret < 0) return (int)ret;
@@ -289,7 +289,7 @@ int proot_revalidate_regular_fd(int fd, struct proot_open_origin *origin)
     do { digits[count++] = '0' + value % 10; value /= 10; } while (value);
     while (count) link[pos++] = digits[--count];
     link[pos] = 0;
-    ret = pb_host_readlink(b, link, b->first_host, sizeof(b->first_host));
+    ret = vfs_host_readlink(b, link, b->first_host, sizeof(b->first_host));
     if (ret < 0) goto done;
     if (ret >= PATH_MAX) { ret = -ENAMETOOLONG; goto done; }
     b->first_host[ret] = 0;
@@ -314,7 +314,7 @@ int proot_revalidate_regular_fd(int fd, struct proot_open_origin *origin)
         ret = -ESTALE;
         goto done;
     }
-    *origin = (struct proot_open_origin){selected, true};
+    *origin = (struct vfs_open_origin){selected, true};
     ret = 0;
 done:
     bridge_release(b);
@@ -361,8 +361,8 @@ static int cached_dir_name(int fd, char *guest, struct stat *st, bool store)
     return found;
 }
 
-long proot_getdents_visible(int fd, void *buffer, unsigned long count,
-                            const struct proot_open_origin *anchor)
+long vfs_getdents_visible(int fd, void *buffer, unsigned long count,
+                            const struct vfs_open_origin *anchor)
 {
     if (!anchor) return -EINVAL;
     Bridge *b;
@@ -376,7 +376,7 @@ long proot_getdents_visible(int fd, void *buffer, unsigned long count,
     if (cacheable && cached_dir_name(fd, b->first_guest, &dir, false))
         ret = 0;
     else {
-        ret = pb_host_fd(b, fd, b->first_guest);
+        ret = vfs_host_fd(b, fd, b->first_guest);
         if (ret >= 0 && cacheable && strlen(b->first_guest) < PATH_MAX)
             cached_dir_name(fd, b->first_guest, &dir, true);
     }
@@ -386,7 +386,7 @@ long proot_getdents_visible(int fd, void *buffer, unsigned long count,
     }
     if (ret == -EXDEV) ret = -EACCES;
     if (ret < 0) goto done;
-    ret = pb_path_visibility(b, b->first_guest);
+    ret = vfs_path_visibility(b, b->first_guest);
     if (ret == FS_HIDDEN) ret = -EACCES;
     if (ret < 0) goto done;
     if (!buffer) { ret = -EFAULT; goto done; }
@@ -414,7 +414,7 @@ long proot_getdents_visible(int fd, void *buffer, unsigned long count,
                 if (base != 1) b->guest[at++] = '/';
                 memcpy(b->guest + at, name, size);
                 b->guest[at + size] = 0;
-                int visibility = pb_path_visibility(b, b->guest);
+                int visibility = vfs_path_visibility(b, b->guest);
                 if (visibility < 0) { ret = visibility; goto done; }
                 keep = visibility != FS_HIDDEN;
             }
@@ -445,7 +445,7 @@ static bool climbing_target(const char *target)
     while (p[0] == '.' && p[1] == '.' && (p[2] == '/' || !p[2]))
         for (p += 2; *p == '/'; p++)
             ;
-    return pb_lexical_path(p);
+    return vfs_lexical_path(p);
 }
 
 struct optimism {
@@ -484,8 +484,8 @@ static void optimism_end(struct optimism *o)
     if (o->hints) svbox_internal_munmap(o->hints, sizeof(*o->hints));
 }
 
-static long bridge_run(long number, long args[6], const struct proot_open_origin *anchor,
-                       struct proot_open_origin *origin, const struct proot_path_context *context)
+static long bridge_run(long number, long args[6], const struct vfs_open_origin *anchor,
+                       struct vfs_open_origin *origin, const struct vfs_path_context *context)
 {
     long saved[6];
     memcpy(saved, args, sizeof(saved));
@@ -503,7 +503,7 @@ static long bridge_run(long number, long args[6], const struct proot_open_origin
             b->anchor_fd = (number == __NR_chdir || number == __NR_getcwd) ? AT_FDCWD : (int)args[0];
         }
         optimism_begin(b, &o);
-        ret = pb_dispatch(b, number, args, origin);
+        ret = vfs_dispatch(b, number, args, origin);
         if (g_payload_config.guard == GUARD_READS && number == __NR_openat && ret >= 0 &&
             g_payload_config.isolate && b->guest[0] == '/') {
             struct stat dir;
@@ -520,45 +520,45 @@ static long bridge_run(long number, long args[6], const struct proot_open_origin
     }
 }
 
-static long bridge_syscall(long number, long args[6], const struct proot_open_origin *anchor,
-                           struct proot_open_origin *origin)
+static long bridge_syscall(long number, long args[6], const struct vfs_open_origin *anchor,
+                           struct vfs_open_origin *origin)
 {
-    if (!proot_handles_syscall(number))
+    if (!vfs_handles_syscall(number))
         return -ENOSYS;
     return bridge_run(number, args, anchor, origin, NULL);
 }
 
-long proot_syscall(long number, long args[6])
+long vfs_syscall(long number, long args[6])
 {
     return bridge_syscall(number, args, NULL, NULL);
 }
 
-long proot_openat(long args[6], const struct proot_open_origin *anchor,
-                  struct proot_open_origin *origin)
+long vfs_openat(long args[6], const struct vfs_open_origin *anchor,
+                  struct vfs_open_origin *origin)
 {
     if (!origin) return -EINVAL;
-    *origin = (struct proot_open_origin){0, false};
+    *origin = (struct vfs_open_origin){0, false};
     return bridge_syscall(__NR_openat, args, anchor, origin);
 }
 
-long proot_cwd(long number, long args[6], const struct proot_open_origin *anchor,
-               struct proot_open_origin *origin)
+long vfs_cwd(long number, long args[6], const struct vfs_open_origin *anchor,
+               struct vfs_open_origin *origin)
 {
     if (!origin || (number != __NR_chdir && number != __NR_fchdir && number != __NR_getcwd))
         return -EINVAL;
-    *origin = (struct proot_open_origin){0, false};
+    *origin = (struct vfs_open_origin){0, false};
     return bridge_syscall(number, args, anchor, origin);
 }
 
-long proot_context_syscall(long number, long args[6], const struct proot_path_context *context)
+long vfs_context_syscall(long number, long args[6], const struct vfs_path_context *context)
 {
-    if (!context || !proot_handles_syscall(number)) return -EINVAL;
+    if (!context || !vfs_handles_syscall(number)) return -EINVAL;
     return bridge_run(number, args, NULL, NULL, context);
 }
 
-int proot_resolve_exec_path(int dirfd, const char *path, bool follow,
+int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
                             char *guest, char *host, size_t capacity,
-                            const struct proot_path_context *context)
+                            const struct vfs_path_context *context)
 {
     if (!guest || !host || !capacity)
         return -EINVAL;
@@ -567,7 +567,7 @@ int proot_resolve_exec_path(int dirfd, const char *path, bool follow,
     if (ret < 0)
         return (int)ret;
     b->context = context;
-    ret = pb_resolve(b, dirfd, path, follow);
+    ret = vfs_resolve(b, dirfd, path, follow);
     if (!ret) {
         if (strlen(b->guest) >= capacity || strlen(b->host) >= capacity)
             ret = -ENAMETOOLONG;
@@ -581,9 +581,9 @@ int proot_resolve_exec_path(int dirfd, const char *path, bool follow,
     return (int)ret;
 }
 
-long proot_open_exec_path(int dirfd, const char *path, bool follow,
+long vfs_open_exec_path(int dirfd, const char *path, bool follow,
                           char *guest, char *host, size_t capacity,
-                          const struct proot_path_context *context)
+                          const struct vfs_path_context *context)
 {
     if (!guest || !host || !capacity)
         return -EINVAL;
@@ -597,7 +597,7 @@ long proot_open_exec_path(int dirfd, const char *path, bool follow,
         }
         b->context = context;
         optimism_begin(b, &o);
-        ret = pb_resolve(b, dirfd, path, follow);
+        ret = vfs_resolve(b, dirfd, path, follow);
         if (!ret && (strlen(b->guest) >= capacity || strlen(b->host) >= capacity))
             ret = -ENAMETOOLONG;
         if (!ret) {
@@ -617,11 +617,11 @@ long proot_open_exec_path(int dirfd, const char *path, bool follow,
     }
 }
 
-long proot_open_beneath(int dirfd, const char *path, unsigned long flags,
-                        const struct proot_open_origin *hint, struct proot_open_origin *origin)
+long vfs_open_beneath(int dirfd, const char *path, unsigned long flags,
+                        const struct vfs_open_origin *hint, struct vfs_open_origin *origin)
 {
     if (!origin) return -EINVAL;
-    *origin = (struct proot_open_origin){0, false};
+    *origin = (struct vfs_open_origin){0, false};
     if (!path) return -EFAULT;
     char name[PATH_MAX];
     size_t length = strnlen(path, sizeof(name));
@@ -647,12 +647,12 @@ long proot_open_beneath(int dirfd, const char *path, unsigned long flags,
     }
     if (hint) { b->anchor = *hint; b->anchor_fd = (int)anchor; }
     b->traverse = true;
-    ret = pb_host_fd(b, (int)anchor, b->first_guest);
+    ret = vfs_host_fd(b, (int)anchor, b->first_guest);
     if (ret < 0) goto close_anchor;
     size_t base_mount, target_mount;
     ret = binding_table_mount_id(&b->table, b->first_guest, &base_mount);
     if (ret < 0) goto close_anchor;
-    ret = pb_resolve(b, (int)anchor, name, false);
+    ret = vfs_resolve(b, (int)anchor, name, false);
     if (ret < 0) goto close_anchor;
     ret = binding_table_mount_id(&b->table, b->guest, &target_mount);
     if (ret < 0) goto close_anchor;
@@ -660,7 +660,7 @@ long proot_open_beneath(int dirfd, const char *path, unsigned long flags,
     ret = raw_syscall(__NR_openat, anchor, (long)name, flags, 0, 0, 0);
     if (trailing && ret == -ENOTDIR) ret = -EOPNOTSUPP;
     if (ret >= 0 && b->anchor.known)
-        *origin = (struct proot_open_origin){target_mount, true};
+        *origin = (struct vfs_open_origin){target_mount, true};
 close_anchor:
     if (dirfd == AT_FDCWD) raw_syscall(__NR_close, anchor, 0, 0, 0, 0, 0);
 out:

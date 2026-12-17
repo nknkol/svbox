@@ -40,7 +40,7 @@ long svbox_run_getdents64(int fd, void *dirp, unsigned long count)
     while (ret > 0) {
         ret = broker_hide_fds(fd, dirp, ret);
         if (ret > 0)
-            ret = proot_proc_filter_pids(fd, dirp, ret);
+            ret = vfs_proc_filter_pids(fd, dirp, ret);
         if (ret != 0)
             break;
         long again[6] = { (long)fd, (long)dirp, (long)count, 0, 0, 0 };
@@ -59,7 +59,7 @@ long svbox_run_ioctl(int fd, unsigned long cmd, unsigned long arg)
         return ret;
     if (net_stack_enabled() && net_stack_pre_syscall(__NR_ioctl, a, &ret))
         return ret;
-    if (mounts_enabled() && proot_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
+    if (mounts_enabled() && vfs_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
         return ret;
     return DISPATCH(__NR_ioctl, a);
 }
@@ -121,7 +121,7 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     if (net_stack_enabled() && net_stack_pre_syscall(sys_no, a, &ret))
         return ret;
     /* R6: loop devices are the payload's (before the guarded ioctl policy). */
-    if (sys_no == __NR_ioctl && mounts_enabled() && proot_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
+    if (sys_no == __NR_ioctl && mounts_enabled() && vfs_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
         return ret;
     ret = DISPATCH(sys_no, args);
     if (sys_no == __NR_munmap && ret == 0)
@@ -134,7 +134,7 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     while (sys_no == __NR_getdents64 && ret > 0) {
         ret = broker_hide_fds((int)a[0], (void *)a[1], ret);
         if (ret > 0)
-            ret = proot_proc_filter_pids((int)a[0], (void *)a[1], ret);
+            ret = vfs_proc_filter_pids((int)a[0], (void *)a[1], ret);
         if (ret != 0)
             break;
         long again[6] = {a[0], a[1], a[2], a[3], a[4], a[5]};
@@ -249,7 +249,7 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
             memcpy((char *)a[0] + 130, g_payload_config.kernel_release, 65);
     }
     if (ret >= 0 && capacity)
-        proot_socket_name(sys_no, sys_no == __NR_accept || sys_no == __NR_accept4 ? ret : a[0],
+        vfs_socket_name(sys_no, sys_no == __NR_accept || sys_no == __NR_accept4 ? ret : a[0],
                           (void *)a[1], (unsigned *)a[2], capacity);
     /* Container networks: ports of the container's addresses as the guest
      * bound them (net_view.h). */

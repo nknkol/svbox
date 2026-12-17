@@ -7,7 +7,7 @@
 
 /* PRoot "glue": a guest directory that does not exist on the host but leads
  * to a bind destination (component-wise strict ancestor of one). */
-bool pb_glue_ancestor(const Bridge *b, const char *guest)
+bool vfs_glue_ancestor(const Bridge *b, const char *guest)
 {
     size_t length = strlen(guest);
     for (size_t i = 0; i < b->table.count; i++) {
@@ -75,7 +75,7 @@ static void glue_scan(Bridge *b)
             size_t mount;
             struct stat st;
             if (binding_table_mount_id(&b->table, b->proc_guest, &mount) < 0 || mount) continue;
-            if (pb_host_map(b, b->proc_guest, b->proc_host) < 0) break;
+            if (vfs_host_map(b, b->proc_guest, b->proc_host) < 0) break;
             long ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->proc_host, (long)&st, 0, 0, 0);
             if (ret == -ENOENT) missing = (unsigned short)j;
         }
@@ -205,7 +205,7 @@ static int glue_ready(Bridge *b)
 
 /* Serves a resolved root-mount guest path that is, or is directly inside, a
  * missing glue directory from the tree. Returns 1 when b->host was replaced. */
-int pb_glue_host(Bridge *b)
+int vfs_glue_host(Bridge *b)
 {
     if (!b->table.count) return 0;
     size_t length = strlen(b->guest);
@@ -230,8 +230,8 @@ int pb_glue_host(Bridge *b)
     return 1;
 }
 
-/* Reverse of pb_glue_host for kernel-reported paths (cwd, FD links). */
-bool pb_glue_guest(const char *host, char *guest)
+/* Reverse of vfs_glue_host for kernel-reported paths (cwd, FD links). */
+bool vfs_glue_guest(const char *host, char *guest)
 {
     const char *name = glue_tree();
     if (!name) return false;

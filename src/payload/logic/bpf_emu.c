@@ -328,7 +328,7 @@ static long do_obj_pin(const uint8_t *attr, unsigned int size)
     if (!gpath || !gpath[0]) return -EFAULT;
 
     char guest[1024], host[1024];
-    int rc = proot_resolve_exec_path(AT_FDCWD, gpath, true, guest, host, sizeof(host), NULL);
+    int rc = vfs_resolve_exec_path(AT_FDCWD, gpath, true, guest, host, sizeof(host), NULL);
     const char *key_path = (rc >= 0) ? host : gpath;
 
     bpf_lock();
@@ -353,7 +353,7 @@ static long do_obj_get(const uint8_t *attr, unsigned int size)
     if (!gpath || !gpath[0]) return -EFAULT;
 
     char guest[1024], host[1024];
-    int rc = proot_resolve_exec_path(AT_FDCWD, gpath, true, guest, host, sizeof(host), NULL);
+    int rc = vfs_resolve_exec_path(AT_FDCWD, gpath, true, guest, host, sizeof(host), NULL);
     const char *resolved = (rc >= 0) ? host : gpath;
 
     /* Fast check: already pinned in memory? */

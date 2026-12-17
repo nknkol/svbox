@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* VFS syscall dispatch: path mutations, R5 ownership/mode emulation,
- * AF_UNIX/AF_INET socket address translation, and main pb_dispatch(). */
+ * AF_UNIX/AF_INET socket address translation, and main vfs_dispatch(). */
 #include "vfs_bridge_internal.h"
 #include "platform.h"
 #include "vdev.h"
@@ -10,7 +10,7 @@
  * returns -EACCES when <N> refers to a memfd (whereas Linux permits re-opening
  * a memfd via /proc/<pid>/fd/<N>, e.g. to obtain a read-only offset-0 FD after
  * applying F_ADD_SEALS). Emulate Linux semantics for /proc/<self>/fd/<memfd>. */
-static long pb_reopen_memfd_fallback(const char *guest, long flags)
+static long vfs_reopen_memfd_fallback(const char *guest, long flags)
 {
     if (!guest || strncmp(guest, "/proc/", 6) != 0)
         return -ENOENT;
@@ -117,7 +117,7 @@ static long pb_reopen_memfd_fallback(const char *guest, long flags)
     return raw_syscall(__NR_fcntl, src_fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 0, 0, 0, 0);
 }
 
-int proot_handles_syscall(long number)
+int vfs_handles_syscall(long number)
 {
     switch (number) {
     case __NR_mount:
@@ -179,7 +179,7 @@ static inline bool identity_fast_path(const Bridge *b, const char *path)
     return b->table.count == 0 && b->table.root[0] == '/' && b->table.root[1] == '\0' &&
            !b->union_on && g_payload_config.guard == GUARD_NONE && !owners_enabled() &&
            path && path[0] == '/' && path[1] != '\0' &&
-           !is_special_prefix(path) && pb_lexical_path(path);
+           !is_special_prefix(path) && vfs_lexical_path(path);
 }
 
 static bool path_under_prefix(const char *path, const char *prefix)
@@ -207,7 +207,7 @@ static uint64_t fstype_to_magic(const char *fstype, bool *zero_blocks)
     return 0;
 }
 
-static void pb_fix_statfs_magic(const Bridge *b, const char *guest, void *buf)
+static void vfs_fix_statfs_magic(const Bridge *b, const char *guest, void *buf)
 {
     if (!guest || !buf || guest[0] != '/')
         return;
@@ -285,7 +285,7 @@ static bool host_path_in_root_or_lower(const char *host)
     return false;
 }
 
-static void pb_fix_statfs_cap(const char *guest, void *buf)
+static void vfs_fix_statfs_cap(const char *guest, void *buf)
 {
     if (!buf || (!g_payload_config.disk_limit_mb && !g_payload_config.root_disk_mb))
         return;
@@ -452,13 +452,13 @@ static long mutate(Bridge *b, long number, long a[6])
     if (number == __NR_symlinkat) {
         if (!a[0])
             return -EFAULT;
-        ret = pb_resolve(b, (int)a[1], (const char *)a[2], false);
+        ret = vfs_resolve(b, (int)a[1], (const char *)a[2], false);
         if (ret < 0)
             return ret;
         ret = raw_syscall(number, a[0], AT_FDCWD, (long)b->host, 0, 0, 0);
         if (!ret) {
             if (b->union_on) vfs_upper_note_mutation();
-            pb_dentry_invalidate();
+            vfs_dentry_invalidate();
             owners_new_name(b);
             return 0;
         }
@@ -492,7 +492,7 @@ static long mutate(Bridge *b, long number, long a[6])
                 return wrc;
             }
             if (b->union_on) vfs_upper_note_mutation();
-            pb_dentry_invalidate();
+            vfs_dentry_invalidate();
             return 0;
         }
         /* Fallback when owner.db is not active: materialize a bind mount. */
@@ -500,7 +500,7 @@ static long mutate(Bridge *b, long number, long a[6])
             strlen(b->guest) < CONFIG_MAX_PATH && strlen(b->host) < sizeof(b->first_host)) {
             strcpy(b->first_guest, b->guest);
             strcpy(b->first_host, b->host);
-            if (pb_resolve(b, (int)a[1], (const char *)a[0], true) == 0 &&
+            if (vfs_resolve(b, (int)a[1], (const char *)a[0], true) == 0 &&
                 strlen(b->host) < CONFIG_MAX_PATH) {
                 struct stat tst;
                 if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&tst, 0, 0, 0) == 0) {
@@ -537,7 +537,7 @@ static long mutate(Bridge *b, long number, long a[6])
         const char *upath = (const char *)a[1];
         if (identity_fast_path(b, upath))
             return raw_syscall(number, AT_FDCWD, a[1], a[2], 0, 0, 0);
-        ret = pb_resolve(b, (int)a[0], upath, false);
+        ret = vfs_resolve(b, (int)a[0], upath, false);
         if (ret < 0)
             return ret;
         if (number == __NR_unlinkat && contains_mount(b, b->guest))
@@ -551,9 +551,9 @@ static long mutate(Bridge *b, long number, long a[6])
         }
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2], 0, 0, 0);
         if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
-            pb_dentry_invalidate();
+            vfs_dentry_invalidate();
         if (!ret && number == __NR_unlinkat && (a[2] & AT_REMOVEDIR))
-            pb_dentry_invalidate();
+            vfs_dentry_invalidate();
         if (!ret && b->union_on) vfs_upper_note_mutation();
         if (!ret && number == __NR_mkdirat && b->union_layer >= 0 && b->union_opaque)
             union_make_opaque(b->uv, b->union_rel);
@@ -569,7 +569,7 @@ static long mutate(Bridge *b, long number, long a[6])
         if (a[1] && !((const char *)a[1])[0] && (a[4] & AT_EMPTY_PATH))
             return -EOPNOTSUPP;
     }
-    ret = pb_resolve(b, (int)a[0], (const char *)a[1],
+    ret = vfs_resolve(b, (int)a[0], (const char *)a[1],
                   hardlink && (a[4] & AT_SYMLINK_FOLLOW));
     if (ret < 0)
         return ret;
@@ -583,7 +583,7 @@ static long mutate(Bridge *b, long number, long a[6])
     if (ret < 0)
         return ret;
     if (hardlink && b->union_on) b->union_op = UOP_CREATE;
-    ret = pb_resolve(b, (int)a[2], (const char *)a[3], false);
+    ret = vfs_resolve(b, (int)a[2], (const char *)a[3], false);
     if (ret < 0)
         return ret;
     ret = binding_table_mount_id(&b->table, b->guest, &second_mount);
@@ -612,7 +612,7 @@ static long mutate(Bridge *b, long number, long a[6])
     }
     if (!ret) {
         if (b->union_on) vfs_upper_note_mutation();
-        if (!hardlink) pb_dentry_invalidate();
+        if (!hardlink) vfs_dentry_invalidate();
         owners_last_name(&old, known);
     }
     return ret;
@@ -726,7 +726,7 @@ static long socket_address(Bridge *b, long number, long a[6])
     size_t size = strnlen(b->address.sun_path, length - prefix);
     memcpy(path, b->address.sun_path, size);
     path[size] = 0;
-    long ret = pb_resolve(b, AT_FDCWD, path, number != __NR_bind);
+    long ret = vfs_resolve(b, AT_FDCWD, path, number != __NR_bind);
     if (ret < 0) return ret;
     if (g_payload_config.isolate) {
         if (sending || message) return -EPERM;
@@ -778,7 +778,7 @@ static long socket_address(Bridge *b, long number, long a[6])
     return ret;
 }
 
-long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *origin)
+long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *origin)
 {
     if (number == __NR_faccessat || number == __NR_faccessat2) {
         a[2] = (int)a[2];
@@ -812,12 +812,12 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         break;
     }
     if (number == __NR_mount) {
-        pb_dentry_invalidate();
-        return pb_mount_call(b, a);
+        vfs_dentry_invalidate();
+        return vfs_mount_call(b, a);
     }
     if (number == __NR_umount2) {
-        pb_dentry_invalidate();
-        return pb_umount_call(b, a);
+        vfs_dentry_invalidate();
+        return vfs_umount_call(b, a);
     }
     if (number == __NR_bind || number == __NR_connect ||
         number == __NR_sendto || number == __NR_sendmsg)
@@ -832,7 +832,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     case __NR_llistxattr: case __NR_lremovexattr: {
         bool follow = number != __NR_lsetxattr && number != __NR_lgetxattr &&
                       number != __NR_llistxattr && number != __NR_lremovexattr;
-        ret = pb_resolve(b, AT_FDCWD, (const char *)a[0], follow);
+        ret = vfs_resolve(b, AT_FDCWD, (const char *)a[0], follow);
         if (ret < 0) return ret;
         if ((number == __NR_getxattr || number == __NR_lgetxattr) &&
             g_payload_config.mode == CONFIG_MODE_CONTAINER && a[1] &&
@@ -849,9 +849,9 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     }
     if (number == __NR_inotify_add_watch) {
         if (!a[1]) return -EFAULT;
-        ret = pb_resolve(b, AT_FDCWD, (const char *)a[1], !(a[2] & IN_DONT_FOLLOW));
+        ret = vfs_resolve(b, AT_FDCWD, (const char *)a[1], !(a[2] & IN_DONT_FOLLOW));
         if (ret < 0) return ret;
-        ret = pb_watch_hides_child(b, b->guest);
+        ret = vfs_watch_hides_child(b, b->guest);
         if (ret < 0) return ret;
         return raw_syscall(number, a[0], (long)b->host, a[2], 0, 0, 0);
     }
@@ -864,7 +864,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             return -EBADF;
     }
     if (b->union_on && (number == __NR_fchmod || (number == __NR_utimensat && !a[1]))) {
-        ret = pb_union_fd(b, (int)a[0]);
+        ret = vfs_union_fd(b, (int)a[0]);
         if (ret < 0) return ret;
         if (ret > 0 && number == __NR_fchmod && owners_enabled()) {
             struct stat st;
@@ -902,28 +902,28 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         ret = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
         if (ret == 0 && a[1]) {
             const char *gpath = NULL;
-            if (proot_vfd_is_procfs((int)a[0])) {
+            if (vfs_vfd_is_procfs((int)a[0])) {
                 gpath = "/proc";
                 if (g_payload_config.mode == CONFIG_MODE_CONTAINER)
-                    pb_fix_statfs_magic(NULL, gpath, (void *)a[1]);
-            } else if (pb_host_fd(b, (int)a[0], b->guest) >= 0) {
+                    vfs_fix_statfs_magic(NULL, gpath, (void *)a[1]);
+            } else if (vfs_host_fd(b, (int)a[0], b->guest) >= 0) {
                 gpath = b->guest;
                 if (g_payload_config.mode == CONFIG_MODE_CONTAINER)
-                    pb_fix_statfs_magic(b, gpath, (void *)a[1]);
+                    vfs_fix_statfs_magic(b, gpath, (void *)a[1]);
             }
-            pb_fix_statfs_cap(gpath, (void *)a[1]);
+            vfs_fix_statfs_cap(gpath, (void *)a[1]);
         }
         return ret;
     }
     if (number == __NR_statfs || number == __NR_truncate) {
         if (!a[0]) return -EFAULT;
-        ret = pb_resolve(b, AT_FDCWD, (const char *)a[0], true);
+        ret = vfs_resolve(b, AT_FDCWD, (const char *)a[0], true);
         if (ret < 0) return ret;
         ret = raw_syscall(number, (long)b->host, a[1], a[2], a[3], a[4], a[5]);
         if (number == __NR_statfs && ret == 0 && a[1]) {
             if (g_payload_config.mode == CONFIG_MODE_CONTAINER)
-                pb_fix_statfs_magic(b, b->guest, (void *)a[1]);
-            pb_fix_statfs_cap(b->guest, (void *)a[1]);
+                vfs_fix_statfs_magic(b, b->guest, (void *)a[1]);
+            vfs_fix_statfs_cap(b->guest, (void *)a[1]);
         }
         return ret;
     }
@@ -942,7 +942,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
                 ret = a[0] == AT_FDCWD ? host_stat(".", true, &st) :
                     raw_syscall(__NR_fstat, a[0], (long)&st, 0, 0, 0, 0);
             } else {
-                ret = pb_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
+                ret = vfs_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
                 if (ret < 0) return ret;
                 ret = host_stat(b->host, !(flags & AT_SYMLINK_NOFOLLOW), &st);
             }
@@ -951,7 +951,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (!*path && number == __NR_fchownat && (flags & AT_EMPTY_PATH))
             ret = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
         else {
-            ret = pb_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
+            ret = vfs_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
             if (ret < 0) return ret;
             ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2], a[3], a[4], a[5]);
         }
@@ -962,7 +962,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         return mutate(b, number, a);
     if (number == __NR_fchmodat && owners_enabled()) {
         if (!a[1]) return -EFAULT;
-        ret = pb_resolve(b, (int)a[0], (const char *)a[1], true);
+        ret = vfs_resolve(b, (int)a[0], (const char *)a[1], true);
         if (ret < 0) return ret;
         struct stat st;
         ret = host_stat(b->host, true, &st);
@@ -976,7 +976,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         return owners_apply_mode(-1, b->host, &st, (unsigned)a[2]);
     }
     if (number == __NR_getcwd) {
-        ret = pb_guest_cwd(b);
+        ret = vfs_guest_cwd(b);
         if (ret < 0)
             return ret;
         size_t size = strlen(b->cwd) + 1;
@@ -988,10 +988,10 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         return (long)size;
     }
     if (number == __NR_fchdir) {
-        ret = pb_host_fd(b, (int)a[0], b->guest);
+        ret = vfs_host_fd(b, (int)a[0], b->guest);
         if (ret < 0)
             return ret;
-        ret = pb_path_visibility(b, b->guest);
+        ret = vfs_path_visibility(b, b->guest);
         if (ret < 0) return ret;
         if (ret == FS_HIDDEN) return -EACCES;
         ret = raw_syscall(__NR_fchdir, a[0], 0, 0, 0, 0, 0);
@@ -999,7 +999,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         return ret;
     }
     if (number == __NR_chdir) {
-        ret = pb_resolve(b, AT_FDCWD, (const char *)a[0], true);
+        ret = vfs_resolve(b, AT_FDCWD, (const char *)a[0], true);
         if (ret < 0)
             return ret;
         bool known = origin && (((const char *)a[0])[0] == '/' || b->anchor.known);
@@ -1009,7 +1009,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             if (ret < 0) return ret;
         }
         ret = raw_syscall(__NR_chdir, (long)b->host, 0, 0, 0, 0, 0);
-        if (ret >= 0 && known) *origin = (struct proot_open_origin){id, true};
+        if (ret >= 0 && known) *origin = (struct vfs_open_origin){id, true};
         return ret;
     }
 
@@ -1036,7 +1036,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
                 if (a[0] != AT_FDCWD) {
                     long frc = raw_syscall(__NR_fstat, a[0], a[2], 0, 0, 0, 0);
                     if (frc == 0 && a[2])
-                        proot_vfd_fix_fstat((int)a[0], (void *)a[2]);
+                        vfs_vfd_fix_fstat((int)a[0], (void *)a[2]);
                     return frc;
                 }
                 return raw_syscall(number, AT_FDCWD, (long)".", a[2],
@@ -1076,10 +1076,10 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         }
     }
     if (mounts_enabled() && path[0] == '/') {
-        int dev = pb_loop_device(path);
+        int dev = vfs_loop_device(path);
         if (dev != -1) {
             b->defer_final = false;
-            return pb_loop_path_call(number, a, dev);
+            return vfs_loop_path_call(number, a, dev);
         }
     }
     if (net_stack_enabled() && path[0] == '/' &&
@@ -1089,7 +1089,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (nrc != -ENOENT) {
             b->defer_final = false;
             if (number == __NR_openat && nrc >= 0)
-                pb_vfd_record((int)nrc, path);
+                vfs_vfd_record((int)nrc, path);
             return nrc;
         }
     }
@@ -1098,11 +1098,11 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         path[6] >= '1' && path[6] <= '9' &&
         (number == __NR_openat || number == __NR_newfstatat || number == __NR_statx ||
          number == __NR_faccessat || number == __NR_faccessat2)) {
-        long prc = pb_proc_peer_call(b, number, a, path);
+        long prc = vfs_proc_peer_call(b, number, a, path);
         if (prc != -ENOENT) {
             b->defer_final = false;
             if (number == __NR_openat && prc >= 0)
-                pb_vfd_record((int)prc, path);
+                vfs_vfd_record((int)prc, path);
             return prc;
         }
     }
@@ -1115,20 +1115,20 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
              !strcmp(path, "/sys/devices/system/cpu/possible"))) {
             strcpy(b->guest, path);
             b->defer_final = false;
-            long vfd = pb_proc_cpuinfo(b, (int)a[2]);
-            if (vfd >= 0) pb_vfd_record((int)vfd, b->guest);
+            long vfd = vfs_proc_cpuinfo(b, (int)a[2]);
+            if (vfd >= 0) vfs_vfd_record((int)vfd, b->guest);
             return vfd;
         }
         if (g_payload_config.mem_limit_mb && !strcmp(path, "/proc/meminfo")) {
             strcpy(b->guest, path);
             b->defer_final = false;
-            long vfd = pb_proc_meminfo(b, (int)a[2]);
-            if (vfd >= 0) pb_vfd_record((int)vfd, b->guest);
+            long vfd = vfs_proc_meminfo(b, (int)a[2]);
+            if (vfd >= 0) vfs_vfd_record((int)vfd, b->guest);
             return vfd;
         }
     }
 
-    ret = pb_resolve(b, (int)a[0], path, follow);
+    ret = vfs_resolve(b, (int)a[0], path, follow);
     b->defer_final = false;
     if (ret < 0)
         return ret;
@@ -1137,18 +1137,18 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (vd != -1) return vdev_path_call(number, a, vd);
     }
     if (mounts_enabled()) {
-        int device = pb_loop_device(b->guest);
-        if (device != -1) return pb_loop_path_call(number, a, device);
+        int device = vfs_loop_device(b->guest);
+        if (device != -1) return vfs_loop_path_call(number, a, device);
     }
     if (g_payload_config.mode == CONFIG_MODE_CONTAINER && b->guest[0] == '/' && b->guest[1] == 'p') {
         long mfrc = 0;
-        if (pb_proc_map_files_guard(b, number, a, &mfrc))
+        if (vfs_proc_map_files_guard(b, number, a, &mfrc))
             return mfrc;
     }
     if (number == __NR_readlinkat) {
         Comparison c = compare_paths("/proc", b->guest);
         if (c == PATH1_IS_PREFIX)
-            return pb_proc_readlink(b, a);
+            return vfs_proc_readlink(b, a);
     }
     size_t mount_id = 0;
     if (observed_open) {
@@ -1156,7 +1156,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
         if (ret < 0) return ret;
     }
     if ((number == __NR_newfstatat || number == __NR_statx || number == __NR_faccessat ||
-         number == __NR_faccessat2) && pb_glue_ancestor(b, b->guest)) {
+         number == __NR_faccessat2) && vfs_glue_ancestor(b, b->guest)) {
         struct stat probe;
         if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&probe,
                         AT_SYMLINK_NOFOLLOW, 0, 0) == -ENOENT)
@@ -1170,31 +1170,31 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     bool is_vfd = false;
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
         b->guest[0] == '/' && (b->guest[1] == 'p' || b->guest[1] == 's')) {
-        ret = pb_proc_cmdline(b, (int)a[2]);
+        ret = vfs_proc_cmdline(b, (int)a[2]);
         if (ret == -ENOENT && mounts_enabled())
-            ret = pb_proc_mounts(b, (int)a[2]);
+            ret = vfs_proc_mounts(b, (int)a[2]);
         if (ret == -ENOENT && mounts_enabled())
-            ret = pb_proc_filesystems(b, (int)a[2]);
+            ret = vfs_proc_filesystems(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
-            ret = pb_proc_status(b, (int)a[2]);
+            ret = vfs_proc_status(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
-            ret = pb_proc_cgroup(b, (int)a[2]);
+            ret = vfs_proc_cgroup(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
-            ret = pb_proc_environ(b, (int)a[2]);
+            ret = vfs_proc_environ(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
-            ret = pb_proc_attr(b, (int)a[2]);
+            ret = vfs_proc_attr(b, (int)a[2]);
         if (ret == -ENOENT && (g_payload_config.mode == CONFIG_MODE_CONTAINER || g_payload_config.userspace_exec))
-            ret = pb_proc_maps(b, (int)a[2]);
+            ret = vfs_proc_maps(b, (int)a[2]);
         if (ret == -ENOENT && (vdev_compat32_active() || g_payload_config.userspace_exec))
-            ret = pb_proc_stat(b, (int)a[2]);
+            ret = vfs_proc_stat(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.cpu_mask)
-            ret = pb_proc_cpuinfo(b, (int)a[2]);
+            ret = vfs_proc_cpuinfo(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mem_limit_mb)
-            ret = pb_proc_meminfo(b, (int)a[2]);
+            ret = vfs_proc_meminfo(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
-            ret = pb_proc_fallback(b, (int)a[2]);
+            ret = vfs_proc_fallback(b, (int)a[2]);
         if (ret >= 0) {
-            pb_vfd_record((int)ret, b->guest);
+            vfs_vfd_record((int)ret, b->guest);
             is_vfd = true;
         }
     } else ret = -ENOENT;
@@ -1219,7 +1219,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     if (ret == -ENOENT && deferred) {
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2] | O_NOFOLLOW, a[3], 0, 0);
         if (ret != -ELOOP) goto opened;
-        ret = pb_resolve(b, (int)a[0], path, follow);
+        ret = vfs_resolve(b, (int)a[0], path, follow);
         if (ret < 0) return ret;
         if (observed_open) {
             ret = binding_table_mount_id(&b->table, b->guest, &mount_id);
@@ -1260,13 +1260,13 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
             arg2 |= O_NOFOLLOW;
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, arg2, a[3], a[4], a[5]);
         if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
-            pb_dentry_invalidate();
+            vfs_dentry_invalidate();
         if (number == __NR_readlinkat && ret == -EINVAL && owners_has_symlinks())
-            ret = pb_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
+            ret = vfs_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
     }
  opened:
     if (number == __NR_openat && ret == -EACCES && platform_is_harmonyos()) {
-        long mret = pb_reopen_memfd_fallback(b->guest, a[2]);
+        long mret = vfs_reopen_memfd_fallback(b->guest, a[2]);
         if (mret != -ENOENT)
             ret = mret;
     }
@@ -1290,14 +1290,14 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     }
     if (number == __NR_openat && ret >= 0) {
         if (ro_mapped)
-            pb_vfd_record((int)ret, b->guest);
+            vfs_vfd_record((int)ret, b->guest);
         else if (!is_vfd)
-            proot_vfd_close((int)ret);
+            vfs_vfd_close((int)ret);
     }
     if (ret >= 0 && b->union_on && b->mutation)
         vfs_upper_note_mutation();
     if (ret >= 0 && observed_open)
-        *origin = (struct proot_open_origin){mount_id, true};
+        *origin = (struct vfs_open_origin){mount_id, true};
     if (ret >= 0 && fresh) {
         struct stat st;
         if (!raw_syscall(__NR_fstat, ret, (long)&st, 0, 0, 0, 0))

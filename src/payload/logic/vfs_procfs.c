@@ -431,7 +431,7 @@ static long loader_argv(Bridge *b, long pid, size_t *start, const char **exe)
  * exe are kernel targets reported in guest terms; fd entries stay magic links
  * when final (PRoot's DONT_CANONICALIZE), except under the read guard, where
  * a file target is resolved by its guest path so the policy applies. */
-int pb_proc_link(void *opaque, char *out, const char *path,
+int vfs_proc_link(void *opaque, char *out, const char *path,
                      const char *component, Comparison comparison)
 {
     Bridge *b = opaque;
@@ -500,7 +500,7 @@ int pb_proc_link(void *opaque, char *out, const char *path,
     }
     int rc = binding_table_map(&b->table, GUEST, b->proc_guest, b->proc_host);
     if (rc < 0) return rc;
-    rc = pb_host_readlink(b, b->proc_host, out, PATH_MAX);
+    rc = vfs_host_readlink(b, b->proc_host, out, PATH_MAX);
     if (rc < 0) return rc;
     if (rc >= PATH_MAX) return -ENAMETOOLONG;
     out[rc] = 0;
@@ -509,14 +509,14 @@ int pb_proc_link(void *opaque, char *out, const char *path,
         strcpy(out, b->proc_guest);
         return FS_LINK_KEEP;
     }
-    rc = pb_guest_link_target(b, out);
+    rc = vfs_guest_link_target(b, out);
     return rc < 0 ? rc : FS_LINK_CANONICALIZE;
 }
 
 /* /proc/<pid>/cmdline of a loader-run process is served from a memfd with
  * its guest argv; under ptrace PRoot simply shows the real (guest) argv.
  * Returns -ENOENT when the kernel file should be opened instead. */
-long pb_proc_cmdline(Bridge *b, int flags)
+long vfs_proc_cmdline(Bridge *b, int flags)
 {
     Comparison c = compare_paths("/proc", b->guest);
     if (c != PATH1_IS_PREFIX) return -ENOENT;
@@ -545,7 +545,7 @@ long pb_proc_cmdline(Bridge *b, int flags)
 
 /* readlink of a canonical /proc path: emulate it like resolution does, then
  * return at most bufsiz bytes without NUL, like the kernel. */
-long pb_proc_readlink(Bridge *b, long a[6])
+long vfs_proc_readlink(Bridge *b, long a[6])
 {
     if (!a[2]) return -EFAULT;
     size_t length = strlen(b->guest);
@@ -555,7 +555,7 @@ long pb_proc_readlink(Bridge *b, long a[6])
     *slash = 0;
     const char *component = slash + 1;
     Comparison c = compare_paths("/proc", b->guest);
-    int action = pb_proc_link(b, b->cwd, b->guest, component, c);
+    int action = vfs_proc_link(b, b->cwd, b->guest, component, c);
     if (action < 0) return action;
     long count;
     if (action == FS_LINK_DEFAULT || action == FS_LINK_KEEP) {
@@ -587,10 +587,10 @@ long pb_proc_readlink(Bridge *b, long a[6])
                             memcpy((void *)a[2], b->cwd, (size_t)count);
                             return count;
                         }
-                        if (pb_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
-                            if (proot_vfd_is_procfs(fdn)) {
+                        if (vfs_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
+                            if (vfs_vfd_is_procfs(fdn)) {
                                 if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
-                                    proot_vfd_close(fdn);
+                                    vfs_vfd_close(fdn);
                                     return -ENOENT;
                                 }
                                 count = (long)strlen(b->cwd);
@@ -601,7 +601,7 @@ long pb_proc_readlink(Bridge *b, long a[6])
                             /* Non-procfs ro_file_map FD: verify kernel link still points to
                              * the expected mapped host path so FD reuse never returns stale paths. */
                             *slash = '/';
-                            long rc_real = pb_host_readlink(b, b->host, b->proc_candidate,
+                            long rc_real = vfs_host_readlink(b, b->host, b->proc_candidate,
                                                             sizeof(b->proc_candidate) - 1);
                             *slash = '\0';
                             if (rc_real > 0 &&
@@ -614,7 +614,7 @@ long pb_proc_readlink(Bridge *b, long a[6])
                                 memcpy((void *)a[2], b->cwd, (size_t)count);
                                 return count;
                             }
-                            proot_vfd_close(fdn);
+                            vfs_vfd_close(fdn);
                         }
                     }
                 }
@@ -623,14 +623,14 @@ long pb_proc_readlink(Bridge *b, long a[6])
         /* Not emulated, or a kept magic link: the kernel's own answer,
          * with an absolute target reported in guest terms. */
         *slash = '/';
-        count = pb_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
+        count = vfs_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
         if (count < 0) return count;
         b->cwd[count] = 0;
         if (translate_vdev_or_loop_memfd(b->cwd, (size_t)count, b->proc_candidate,
                                          sizeof(b->proc_candidate))) {
             strcpy(b->cwd, b->proc_candidate);
         } else {
-            int rc = pb_guest_link_target(b, b->cwd);
+            int rc = vfs_guest_link_target(b, b->cwd);
             if (rc < 0) return rc;
         }
     }
@@ -642,7 +642,7 @@ long pb_proc_readlink(Bridge *b, long a[6])
 
 /* /proc/<pid>/mounts, mountinfo (and the task/<tid> ones) of a process of
  * this view: generated from the table. -ENOENT: the kernel's file. */
-long pb_proc_mounts(Bridge *b, int flags)
+long vfs_proc_mounts(Bridge *b, int flags)
 {
     if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
         return -ENOENT;
@@ -708,7 +708,7 @@ static size_t format_id_line(char *dst, size_t cap, const char *label, const uin
 
 /* /proc/<pid>/status (and self / thread-self / task/<tid>): reflect fake_ids
  * Uid:/Gid: lines consistently with getuid()/set*id(). -ENOENT: kernel file. */
-long pb_proc_status(Bridge *b, int flags)
+long vfs_proc_status(Bridge *b, int flags)
 {
     if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
         return -ENOENT;
@@ -1006,7 +1006,7 @@ static int is_std_linux_cgroup_list(const char *s, size_t len)
 
 /* Container cgroup-namespace view: strip host cgroup paths in /proc/<pid>/cgroup
  * so each hierarchy reports container-relative root ("/") instead of host paths. */
-long pb_proc_cgroup(Bridge *b, int flags)
+long vfs_proc_cgroup(Bridge *b, int flags)
 {
     long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
     long pid = 0;
@@ -1101,7 +1101,7 @@ long pb_proc_cgroup(Bridge *b, int flags)
 
 /* Container /proc/<self>/environ: return the sanitized initial container
  * environment instead of the host execve environment of the loader. */
-long pb_proc_environ(Bridge *b, int flags)
+long vfs_proc_environ(Bridge *b, int flags)
 {
     if (!g_payload_config.init_env_addr)
         return -ENOENT;
@@ -1130,7 +1130,7 @@ long pb_proc_environ(Bridge *b, int flags)
 
 /* Container LSM isolation: when running in a container without an active
  * LSM namespace, do not expose the host's /proc/<pid>/attr/<context> label. */
-long pb_proc_attr(Bridge *b, int flags)
+long vfs_proc_attr(Bridge *b, int flags)
 {
     (void)flags;
     long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -1170,7 +1170,7 @@ static uint32_t popcount64(uint64_t x)
 /* Virtualize /proc/cpuinfo and /sys/devices/system/cpu/{online,present,possible}
  * when --cpuset restricts the container's CPU mask, so guest runtimes size their
  * thread pools to the allocated core count instead of host core count. */
-long pb_proc_cpuinfo(Bridge *b, int flags)
+long vfs_proc_cpuinfo(Bridge *b, int flags)
 {
     uint64_t mask = g_payload_config.cpu_mask;
     if (!mask)
@@ -1302,7 +1302,7 @@ static size_t format_meminfo_line(char *dst, size_t cap, const char *key, uint64
 
 /* Virtualize /proc/meminfo when --mem-mb is configured: cap MemTotal to
  * mem_limit_mb * 1024 kB and clamp MemFree/MemAvailable/Buffers/Cached within it. */
-long pb_proc_meminfo(Bridge *b, int flags)
+long vfs_proc_meminfo(Bridge *b, int flags)
 {
     if (!g_payload_config.mem_limit_mb || strcmp(b->guest, "/proc/meminfo") != 0)
         return -ENOENT;
@@ -1541,7 +1541,7 @@ static void maps_emit(struct maps_writer *w, const char *data, size_t len)
  * - Omit internal runtime mappings (payload, stub islands, shared state).
  * - Restore guest paths/offsets/dev/ino for copied executable file segments.
  * - Translate any remaining host-side mapped file paths into guest paths. */
-long pb_proc_maps(Bridge *b, int flags)
+long vfs_proc_maps(Bridge *b, int flags)
 {
     if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
         return -ENOENT;
@@ -1757,7 +1757,7 @@ long pb_proc_maps(Bridge *b, int flags)
                             size_t pl = strlen(vma.path);
                             if (pl < sizeof(b->cwd)) {
                                 memcpy(b->cwd, vma.path, pl + 1);
-                                if (pb_guest_link_target(b, b->cwd) >= 0)
+                                if (vfs_guest_link_target(b, b->cwd) >= 0)
                                     gpath = b->cwd;
                             }
                         }
@@ -1787,7 +1787,7 @@ long pb_proc_maps(Bridge *b, int flags)
                     size_t pl = strlen(vma.path);
                     if (pl < sizeof(b->cwd)) {
                         memcpy(b->cwd, vma.path, pl + 1);
-                        if (pb_guest_link_target(b, b->cwd) >= 0)
+                        if (vfs_guest_link_target(b, b->cwd) >= 0)
                             gpath = b->cwd;
                     }
                 }
@@ -1826,7 +1826,7 @@ long pb_proc_maps(Bridge *b, int flags)
                 size_t core_len = deleted ? (path_len - 10) : path_len;
                 memcpy(b->cwd, path_start, core_len);
                 b->cwd[core_len] = '\0';
-                if (pb_guest_link_target(b, b->cwd) >= 0 &&
+                if (vfs_guest_link_target(b, b->cwd) >= 0 &&
                     (strlen(b->cwd) != core_len || strncmp(b->cwd, path_start, core_len) != 0)) {
                     size_t prefix_len = (size_t)(ino_end - line);
                     maps_emit(&w, line, prefix_len);
@@ -1904,7 +1904,7 @@ static size_t fmt_u64_dec(char *dst, uint64_t v)
 /* Virtualize /proc/<self>[/task/<tid>]/stat when a compat32 virtual device has
  * updated mm layout via TANGO32_SET_MM (matching Linux kernel mm->start_stack
  * etc., which Bionic pthread_getattr_np reads from /proc/self/stat field 28). */
-long pb_proc_stat(Bridge *b, int flags)
+long vfs_proc_stat(Bridge *b, int flags)
 {
     struct vdev_compat32_mm cmm;
     if (!vdev_compat32_get_mm(&cmm)) {
@@ -2043,7 +2043,7 @@ static uint32_t g_proc_denied_mask;
  * to standard global procfs nodes (/proc/version, /proc/uptime, /proc/loadavg, /proc/stat,
  * /proc/cmdline, /proc/modules, /proc/swaps, /proc/net/{tcp,tcp6,udp,udp6,unix,arp}).
  * On hosts where these nodes are readable, the real host fd is returned. */
-long pb_proc_fallback(Bridge *b, int flags)
+long vfs_proc_fallback(Bridge *b, int flags)
 {
     int kind = 0;
     if (!strcmp(b->guest, "/proc/version")) kind = 1;
@@ -2227,7 +2227,7 @@ static inline void vfd_unlock(void)
     svbox_sigsafe_unlock(&g_vfd_lock);
 }
 
-void pb_vfd_record(int fd, const char *guest_path)
+void vfs_vfd_record(int fd, const char *guest_path)
 {
     if (fd < 0 || !guest_path || !guest_path[0])
         return;
@@ -2273,7 +2273,7 @@ void pb_vfd_record(int fd, const char *guest_path)
     vfd_unlock();
 }
 
-void proot_vfd_close(int fd)
+void vfs_vfd_close(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
@@ -2289,7 +2289,7 @@ void proot_vfd_close(int fd)
     vfd_unlock();
 }
 
-void proot_vfd_close_range(unsigned first, unsigned last)
+void vfs_vfd_close_range(unsigned first, unsigned last)
 {
     if (first > last || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
@@ -2305,7 +2305,7 @@ void proot_vfd_close_range(unsigned first, unsigned last)
     vfd_unlock();
 }
 
-void proot_vfd_dup(int oldfd, int newfd)
+void vfs_vfd_dup(int oldfd, int newfd)
 {
     if (oldfd < 0 || newfd < 0 || oldfd == newfd)
         return;
@@ -2322,12 +2322,12 @@ void proot_vfd_dup(int oldfd, int newfd)
     }
     vfd_unlock();
     if (copy[0])
-        pb_vfd_record(newfd, copy);
+        vfs_vfd_record(newfd, copy);
     else
-        proot_vfd_close(newfd);
+        vfs_vfd_close(newfd);
 }
 
-int pb_vfd_guest_path(int fd, char *out, size_t cap)
+int vfs_vfd_guest_path(int fd, char *out, size_t cap)
 {
     if (fd < 0 || !out || !cap || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return -1;
@@ -2346,7 +2346,7 @@ int pb_vfd_guest_path(int fd, char *out, size_t cap)
     return -1;
 }
 
-void proot_vfd_fix_fstat(int fd, void *stat_buf)
+void vfs_vfd_fix_fstat(int fd, void *stat_buf)
 {
     if (fd < 0 || !stat_buf || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
@@ -2367,7 +2367,7 @@ void proot_vfd_fix_fstat(int fd, void *stat_buf)
     st->st_blocks = 0;
 }
 
-int proot_vfd_is_procfs(int fd)
+int vfs_vfd_is_procfs(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return 0;
@@ -2471,7 +2471,7 @@ static int proc_map_files_capable(void)
 /* Enforce Linux /proc/<pid>/map_files capability checks (CAP_SYS_ADMIN /
  * CAP_CHECKPOINT_RESTORE) and hide internal runtime mappings + translate
  * vma_track / host paths for privileged callers. */
-int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
+int vfs_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
 {
     int is_self = 0, has_range = 0;
     uint64_t lo = 0, hi = 0;
@@ -2504,7 +2504,7 @@ int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
                 size_t pl = strlen(vma.path);
                 if (pl < sizeof(b->cwd)) {
                     memcpy(b->cwd, vma.path, pl + 1);
-                    if (pb_guest_link_target(b, b->cwd) >= 0)
+                    if (vfs_guest_link_target(b, b->cwd) >= 0)
                         gpath = b->cwd;
                 }
             }
@@ -2515,7 +2515,7 @@ int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
             *out_rc = count;
             return 1;
         }
-        long count = pb_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
+        long count = vfs_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
         if (count < 0) {
             *out_rc = count;
             return 1;
@@ -2529,7 +2529,7 @@ int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
                                          sizeof(b->proc_candidate))) {
             strcpy(b->cwd, b->proc_candidate);
         } else {
-            int rc = pb_guest_link_target(b, b->cwd);
+            int rc = vfs_guest_link_target(b, b->cwd);
             if (rc < 0) {
                 *out_rc = rc;
                 return 1;
@@ -2543,7 +2543,7 @@ int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
         return 1;
     }
     /* For openat/stat/access on privileged map_files/<entry>: still hide internal runtime files. */
-    long n = pb_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
+    long n = vfs_host_readlink(b, b->host, b->cwd, sizeof(b->cwd) - 1);
     if (n > 0) {
         b->cwd[n] = '\0';
         if (path_is_internal_runtime(b->cwd, (size_t)n)) {
@@ -2558,7 +2558,7 @@ int pb_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc)
  * - /proc: hide host/sibling non-container processes sharing the same host UID.
  * - /proc/<pid>/map_files: enforce CAP_SYS_ADMIN/CAP_CHECKPOINT_RESTORE (-EPERM)
  *   and omit internal runtime mappings for privileged callers. */
-long proot_proc_filter_pids(int fd, void *buffer, long length)
+long vfs_proc_filter_pids(int fd, void *buffer, long length)
 {
     if (g_payload_config.mode != CONFIG_MODE_CONTAINER || !buffer || length <= 0)
         return length;
@@ -2722,7 +2722,7 @@ static void peer_derive_comm(const struct svbox_proc_entry *ent, int has_ent, ch
     memcpy(comm, "proc", 5);
 }
 
-long pb_proc_peer_call(Bridge *b, long number, long a[6], const char *path)
+long vfs_proc_peer_call(Bridge *b, long number, long a[6], const char *path)
 {
     (void)b;
     if (!path || strncmp(path, "/proc/", 6) != 0)

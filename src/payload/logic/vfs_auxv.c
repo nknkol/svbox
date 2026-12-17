@@ -6,7 +6,7 @@
 #include "vfs_bridge.h"
 extern long raw_syscall(long, long, long, long, long, long, long);
 
-long proot_get_auxv(long a[6])
+long vfs_get_auxv(long a[6])
 {
     if (a[3] || a[4]) return -EINVAL;
     size_t size = g_payload_config.guest_auxv_bytes;
