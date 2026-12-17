@@ -5,6 +5,7 @@
 #include "syscall_nums.h"
 #include <errno.h>
 #include <stddef.h>
+#include <string.h>
 #include "config.h"
 #include "container_state.h"
 #include "dispatch.h"
@@ -33,6 +34,7 @@
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 extern int ro_file_map_lookup_slice(const char *guest, uint64_t file_off, uint64_t map_len,
                                     char *host_out, size_t cap, uint64_t *slice_off_out);
+extern int ro_file_map_reverse(const char *host, char *guest_out, size_t cap);
 extern void _start(void);
 extern void offline_svc_entry(void);
 

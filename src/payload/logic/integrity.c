@@ -9,6 +9,8 @@
 #include "integrity.h"
 #include "payload_stack.h"
 
+extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
+
 #define MAP_FIXED              0x10
 #define MAP_FIXED_NOREPLACE    0x100000
 #define MREMAP_FIXED           2

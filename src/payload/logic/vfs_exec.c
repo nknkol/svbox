@@ -17,6 +17,8 @@
 #include "vfs_scratch.h"
 #include "fd_runtime.h"
 
+extern int ro_file_map_lookup(const char *guest, char *host_out, size_t cap);
+
 /* Guest argv entries held inline; longer vectors get their own mapping. */
 #define EXEC_ARGS 128
 /* The kernel bounds argv by bytes (E2BIG at execve), not by count. */

@@ -669,7 +669,8 @@ static long socket_address(Bridge *b, long number, long a[6])
     }
     uint16_t family = 0;
     if (name && length >= 2) memcpy(&family, name, 2);
-    if (number == __NR_bind && family == 16 /* AF_NETLINK */ && platform_is_harmonyos()) {
+    if (number == __NR_bind && family == 16 /* AF_NETLINK */ &&
+        platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT)) {
         long rc = raw_syscall(__NR_bind, a[0], a[1], a[2], 0, 0, 0);
         if (rc == -EAFNOSUPPORT || rc == -EINVAL || rc == -EACCES || rc == -EPERM)
             return 0;
@@ -1265,7 +1266,8 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             ret = vfs_host_readlink(b, b->host, (char *)a[2], (size_t)a[3]);
     }
  opened:
-    if (number == __NR_openat && ret == -EACCES && platform_is_harmonyos()) {
+    if (number == __NR_openat && ret == -EACCES &&
+        platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT)) {
         long mret = vfs_reopen_memfd_fallback(b->guest, a[2]);
         if (mret != -ENOENT)
             ret = mret;
