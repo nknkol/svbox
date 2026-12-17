@@ -14,12 +14,11 @@
 #include "fake_ids.h"
 #include "hook_runtime.h"
 #include "host_syscall.h"
+#include "payload_util.h"
 
-extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
-
-#define PROT_READ_ 1
-#define PROT_WRITE_ 2
-#define MAP_SHARED_ 1
+#define PROT_READ_  SV_PROT_READ
+#define PROT_WRITE_ SV_PROT_WRITE
+#define MAP_SHARED_ SV_MAP_SHARED
 #define AT_FDCWD_ (-100)
 #define S_IFMT_ 0170000
 #define S_IFDIR_ 0040000

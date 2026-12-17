@@ -4,6 +4,7 @@
  * anonymous mmap'd open-addressed hash table for O(1) forward (guest -> host)
  * and reverse (host -> guest) lookups. Zero libc dependencies. */
 #include "vfs_bridge_internal.h"
+#include "payload_util.h"
 #include "sigsafe_lock.h"
 
 struct ro_map_entry {
@@ -69,12 +70,9 @@ static inline void ro_map_unlock(void)
     svbox_sigsafe_unlock(&g_ro_map_lock);
 }
 
-static int bytes_eq(const char *a, const char *b, size_t n)
+static inline int bytes_eq(const char *a, const char *b, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
-        if (a[i] != b[i])
-            return 0;
-    return 1;
+    return sv_bytes_eq(a, b, n);
 }
 
 static uint64_t fnv1a_bytes(const char *s, size_t n)
@@ -87,27 +85,9 @@ static uint64_t fnv1a_bytes(const char *s, size_t n)
     return h;
 }
 
-static int parse_hex_u64(const char *s, size_t n, uint64_t *out)
+static inline int parse_hex_u64(const char *s, size_t n, uint64_t *out)
 {
-    if (!s || n == 0)
-        return 0;
-    size_t i = 0;
-    if (n >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
-        i = 2;
-    if (i >= n)
-        return 0;
-    uint64_t v = 0;
-    for (; i < n; i++) {
-        char c = s[i];
-        uint64_t d;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
-        else return 0;
-        v = (v << 4) | d;
-    }
-    *out = v;
-    return 1;
+    return sv_parse_hex_u64_exact(s, n, out);
 }
 
 static int ro_map_ensure_loaded(void)

@@ -7,14 +7,23 @@
 #include "hook_runtime.h"
 #include "hybrid_exec.h"
 #include "integrity.h"
+#include "payload_util.h"
 #include "platform.h"
 #include "sigsafe_lock.h"
 #include "vdev.h"
 
-static int parse_hex_u64(const char **pp, const char *end, uint64_t *out);
 static size_t append_hex_u64(char *dst, size_t cap, size_t pos, uint64_t v, int min_digits);
-static long write_all_fd(int fd, const char *buf, size_t len);
 static uint32_t popcount64(uint64_t x);
+
+static inline int parse_hex_u64(const char **pp, const char *end, uint64_t *out)
+{
+    return sv_parse_hex_u64_span(pp, end, out);
+}
+
+static inline long write_all_fd(int fd, const char *buf, size_t len)
+{
+    return sv_write_all_fd(fd, buf, len);
+}
 
 /* Reverse-map a backing memfd path of a configured --vdev or emulated loop
  * device (e.g. "/memfd:svbox-binder (deleted)") to its guest device path. */
@@ -176,11 +185,9 @@ static int32_t g_proctab_pub_pid;
 static uint32_t g_proctab_pub_hash;
 static uint32_t g_proctab_seen_av_hash;
 
-static int proctab_bytes_eq(const char *a, const char *b, size_t n)
+static inline int proctab_bytes_eq(const char *a, const char *b, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
-        if (a[i] != b[i]) return 0;
-    return 1;
+    return sv_bytes_eq(a, b, n);
 }
 
 static uint32_t proctab_hash_bytes(const char *buf, size_t len)
@@ -1141,18 +1148,6 @@ long pb_proc_attr(Bridge *b, int flags)
 }
 
 
-static long write_all_fd(int fd, const char *buf, size_t len)
-{
-    size_t done = 0;
-    while (done < len) {
-        long w = raw_syscall(__NR_write, fd, (long)(buf + done), (long)(len - done), 0, 0, 0);
-        if (w <= 0)
-            return w ? w : -EIO;
-        done += (size_t)w;
-    }
-    return 0;
-}
-
 static size_t append_u64(char *dst, size_t cap, size_t pos, uint64_t v)
 {
     char tmp[24];
@@ -1432,28 +1427,6 @@ long pb_proc_meminfo(Bridge *b, int flags)
     return mfd;
 }
 
-
-static int parse_hex_u64(const char **pp, const char *end, uint64_t *out)
-{
-    const char *p = *pp;
-    uint64_t v = 0;
-    int digits = 0;
-    while (p < end) {
-        char c = *p;
-        unsigned d;
-        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
-        else break;
-        v = (v << 4) | d;
-        digits++;
-        p++;
-    }
-    if (!digits) return 0;
-    *pp = p;
-    *out = v;
-    return 1;
-}
 
 static size_t append_hex_u64(char *dst, size_t cap, size_t pos, uint64_t v, int min_digits)
 {

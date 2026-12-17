@@ -2,6 +2,7 @@
 /* VFS path resolution, merged-view lookup, reverse mapping, guarded mount
  * root walking, and union copy-up/create preparation. */
 #include "vfs_bridge_internal.h"
+#include "payload_util.h"
 
 /* The view holding a host path (union_find), NULL if none. */
 static const struct union_view *bridge_view(Bridge *b, const char *host, int *layer, const char **rel)
@@ -716,11 +717,7 @@ void pb_dentry_invalidate(void)
 
 static inline bool dentry_bytes_eq(const char *a, const char *b, size_t n)
 {
-    for (size_t i = 0; i < n; i++) {
-        if (a[i] != b[i])
-            return false;
-    }
-    return true;
+    return sv_bytes_eq(a, b, n) != 0;
 }
 
 static uint64_t dentry_hash(const char *s, size_t n)

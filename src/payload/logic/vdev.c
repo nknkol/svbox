@@ -16,26 +16,24 @@
 #include "config.h"
 #include "fake_ids.h"
 #include "hook_runtime.h"
+#include "payload_util.h"
 #include "vdev.h"
 #include "vdev_proto.h"
-#include "hook_runtime.h"
 #include "net_proto.h"
 
-extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
-
-#define AF_UNIX_         1
-#define SOCK_STREAM_     1
-#define SOCK_CLOEXEC_    02000000
-#define SOL_SOCKET_      1
-#define SCM_RIGHTS_      1
-#define MSG_DONTWAIT_    0x40
-#define MSG_NOSIGNAL_    0x4000
-#define MSG_CMSG_CLOEXEC_ 0x40000000
-#define PROT_READ_       1
-#define PROT_WRITE_      2
-#define MAP_SHARED_      1
-#define MAP_PRIVATE_     2
-#define MAP_ANONYMOUS_   0x20
+#define AF_UNIX_          SV_AF_UNIX
+#define SOCK_STREAM_      SV_SOCK_STREAM
+#define SOCK_CLOEXEC_     SV_SOCK_CLOEXEC
+#define SOL_SOCKET_       SV_SOL_SOCKET
+#define SCM_RIGHTS_       SV_SCM_RIGHTS
+#define MSG_DONTWAIT_     SV_MSG_DONTWAIT
+#define MSG_NOSIGNAL_     SV_MSG_NOSIGNAL
+#define MSG_CMSG_CLOEXEC_ SV_MSG_CMSG_CLOEXEC
+#define PROT_READ_        SV_PROT_READ
+#define PROT_WRITE_       SV_PROT_WRITE
+#define MAP_SHARED_       SV_MAP_SHARED
+#define MAP_PRIVATE_      SV_MAP_PRIVATE
+#define MAP_ANONYMOUS_    SV_MAP_ANONYMOUS
 
 struct vdev_sockaddr_un {
     uint16_t sun_family;

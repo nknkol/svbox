@@ -11,10 +11,9 @@
 #include "hook_runtime.h"
 #include "hybrid_exec.h"
 #include "payload_stack.h"
+#include "payload_util.h"
 #include "platform.h"
 #include "sigsafe_lock.h"
-
-extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
 #define HYBRID_MAX_RANGES 256
 #define HYBRID_MAX_DENY_SEEN 32
@@ -26,16 +25,16 @@ extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5
 #define HYBRID_ARENA_BM_WORDS     (HYBRID_ARENA_MAX_PAGES / 64u) /* 16384 words = 128 KiB */
 #define HYBRID_ARENA_SUM_WORDS    (HYBRID_ARENA_BM_WORDS / 64u)  /* 256 words = 2 KiB */
 
-#define PROT_NONE_   0x0
-#define PROT_READ_   0x1
-#define PROT_WRITE_  0x2
-#define PROT_EXEC_   0x4
-#define MAP_SHARED_  0x01
-#define MAP_PRIVATE_ 0x02
-#define MAP_FIXED_   0x10
-#define MAP_ANON_    0x20
-#define MAP_FIXED_NOREPLACE_ 0x100000
-#define MFD_CLOEXEC_ 0x0001u
+#define PROT_NONE_           SV_PROT_NONE
+#define PROT_READ_           SV_PROT_READ
+#define PROT_WRITE_          SV_PROT_WRITE
+#define PROT_EXEC_           SV_PROT_EXEC
+#define MAP_SHARED_          SV_MAP_SHARED
+#define MAP_PRIVATE_         SV_MAP_PRIVATE
+#define MAP_FIXED_           SV_MAP_FIXED
+#define MAP_ANON_            SV_MAP_ANONYMOUS
+#define MAP_FIXED_NOREPLACE_ SV_MAP_FIXED_NOREPLACE
+#define MFD_CLOEXEC_         SV_MFD_CLOEXEC
 #define FALLOC_FL_KEEP_SIZE_  0x01
 #define FALLOC_FL_PUNCH_HOLE_ 0x02
 #define CLONE_VM_    0x00000100ul

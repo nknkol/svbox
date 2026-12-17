@@ -15,19 +15,20 @@
 #include "hook_runtime.h"
 #include "host_syscall.h"
 #include "hybrid_exec.h"
+#include "payload_util.h"
 #include "platform.h"
 #include "sigsafe_lock.h"
 #include "vdev.h"
 #include "vfs_bridge.h"
 
-#define PROT_READ     0x1
-#define PROT_WRITE    0x2
-#define PROT_EXEC     0x4
-#define MAP_FIXED     0x10
-#define MAP_ANONYMOUS 0x20
-#define MAP_FIXED_NOREPLACE 0x100000
-#define MAP_TYPE      0x0f
-#define MAP_PRIVATE   0x02
+#define PROT_READ           SV_PROT_READ
+#define PROT_WRITE          SV_PROT_WRITE
+#define PROT_EXEC           SV_PROT_EXEC
+#define MAP_FIXED           SV_MAP_FIXED
+#define MAP_ANONYMOUS       SV_MAP_ANONYMOUS
+#define MAP_FIXED_NOREPLACE SV_MAP_FIXED_NOREPLACE
+#define MAP_TYPE            0x0f
+#define MAP_PRIVATE         SV_MAP_PRIVATE
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 extern int ro_file_map_lookup_slice(const char *guest, uint64_t file_off, uint64_t map_len,
@@ -246,42 +247,18 @@ static long map_exec_copy(const long a[6])
  * to executable is valid; materialize the private pages as an anonymous copy
  * preserving their exact bytes, then apply platform_mprotect_exec(). Never
  * convert MAP_SHARED mappings. */
-static int parse_maps_hex(const char **pp, const char *end, uintptr_t *out)
+static inline int parse_maps_hex(const char **pp, const char *end, uintptr_t *out)
 {
-    const char *p = *pp;
-    uintptr_t v = 0;
-    int digits = 0;
-    while (p < end) {
-        char c = *p;
-        unsigned d;
-        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
-        else break;
-        v = (v << 4) | d;
-        digits++;
-        p++;
-    }
-    if (!digits) return 0;
-    *pp = p;
-    *out = v;
+    uint64_t v = 0;
+    if (!sv_parse_hex_u64_span(pp, end, &v))
+        return 0;
+    *out = (uintptr_t)v;
     return 1;
 }
 
-static int parse_maps_dec(const char **pp, const char *end, uint64_t *out)
+static inline int parse_maps_dec(const char **pp, const char *end, uint64_t *out)
 {
-    const char *p = *pp;
-    uint64_t v = 0;
-    int digits = 0;
-    while (p < end && *p >= '0' && *p <= '9') {
-        v = v * 10 + (uint64_t)(*p - '0');
-        digits++;
-        p++;
-    }
-    if (!digits) return 0;
-    *pp = p;
-    *out = v;
-    return 1;
+    return sv_parse_dec_u64_span(pp, end, out);
 }
 
 /* Lightweight tracker for non-executable private file-backed VMAs.
