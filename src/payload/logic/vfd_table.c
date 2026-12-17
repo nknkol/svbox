@@ -15,7 +15,7 @@ struct vfd_slot {
     uint8_t is_procfs;
     char path[VFD_PATH_MAX];
 };
-static struct vfd_slot g_vfds[VFD_MAX];
+static struct vfd_slot *g_vfds;
 static unsigned g_vfd_active;
 static struct svbox_sigsafe_lock g_vfd_lock;
 
@@ -28,9 +28,33 @@ static inline void vfd_unlock(void)
     svbox_sigsafe_unlock(&g_vfd_lock);
 }
 
+static struct vfd_slot *vfd_ensure_table(void)
+{
+    struct vfd_slot *tbl = __atomic_load_n(&g_vfds, __ATOMIC_ACQUIRE);
+    if (tbl)
+        return tbl;
+    size_t bytes = VFD_MAX * sizeof(struct vfd_slot);
+    long addr = svbox_internal_mmap(bytes, SV_PROT_READ | SV_PROT_WRITE,
+                                    SV_MAP_PRIVATE | SV_MAP_ANONYMOUS, -1, 0);
+    if (addr < 0 && addr >= -4095)
+        return NULL;
+    struct vfd_slot *cand = (struct vfd_slot *)(uintptr_t)addr;
+    struct vfd_slot *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_vfds, &expected, cand, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        svbox_internal_munmap(cand, bytes);
+        return expected;
+    }
+    hook_note_internal((uintptr_t)cand, bytes);
+    return cand;
+}
+
 void vfs_vfd_record(int fd, const char *guest_path)
 {
     if (fd < 0 || !guest_path || !guest_path[0])
+        return;
+    struct vfd_slot *vfds = vfd_ensure_table();
+    if (!vfds)
         return;
     char norm[VFD_PATH_MAX];
     if (!strncmp(guest_path, "/proc/self/", 11)) {
@@ -56,19 +80,19 @@ void vfs_vfd_record(int fd, const char *guest_path)
     vfd_lock();
     int free_idx = -1;
     for (unsigned i = 0; i < VFD_MAX; i++) {
-        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
-            g_vfds[i].is_procfs = is_proc;
-            strcpy(g_vfds[i].path, norm);
+        if (vfds[i].path[0] && vfds[i].fd == fd) {
+            vfds[i].is_procfs = is_proc;
+            strcpy(vfds[i].path, norm);
             vfd_unlock();
             return;
         }
-        if (!g_vfds[i].path[0] && free_idx < 0)
+        if (!vfds[i].path[0] && free_idx < 0)
             free_idx = (int)i;
     }
     if (free_idx >= 0) {
-        g_vfds[free_idx].fd = fd;
-        g_vfds[free_idx].is_procfs = is_proc;
-        strcpy(g_vfds[free_idx].path, norm);
+        vfds[free_idx].fd = fd;
+        vfds[free_idx].is_procfs = is_proc;
+        strcpy(vfds[free_idx].path, norm);
         __atomic_fetch_add(&g_vfd_active, 1u, __ATOMIC_RELEASE);
     }
     vfd_unlock();

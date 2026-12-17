@@ -287,12 +287,33 @@ struct vma_slot {
     char      host_path[256];
 };
 
-static struct vma_slot g_vmas[VMA_TRACK_MAX];
+static struct vma_slot *g_vmas;
 static unsigned g_vma_hi; /* high-water slot index */
 static struct svbox_sigsafe_lock g_vma_lock;
 static uint32_t g_vma_seq; /* seqlock for lock-free fast-path checks */
 static uintptr_t g_vma_min_start = ~(uintptr_t)0;
 static uintptr_t g_vma_max_end = 0;
+
+static struct vma_slot *vma_ensure_table(void)
+{
+    struct vma_slot *tbl = __atomic_load_n(&g_vmas, __ATOMIC_ACQUIRE);
+    if (tbl)
+        return tbl;
+    size_t bytes = VMA_TRACK_MAX * sizeof(struct vma_slot);
+    long addr = svbox_internal_mmap(bytes, 3 /* PROT_READ|PROT_WRITE */,
+                                    0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (addr < 0 && addr >= -4095)
+        return NULL;
+    struct vma_slot *cand = (struct vma_slot *)(uintptr_t)addr;
+    struct vma_slot *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_vmas, &expected, cand, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        svbox_internal_munmap(cand, bytes);
+        return expected;
+    }
+    hook_note_internal((uintptr_t)cand, bytes);
+    return cand;
+}
 
 static inline void vma_lock(void)
 {
@@ -315,6 +336,8 @@ static inline void vma_note_bounds_locked(uintptr_t s, uintptr_t e)
 
 static void vma_remove_locked(uintptr_t u_lo, uintptr_t u_hi)
 {
+    if (!g_vmas)
+        return;
     unsigned hi = g_vma_hi;
     for (unsigned i = 0; i < hi; i++) {
         uintptr_t s = g_vmas[i].start, e = g_vmas[i].end;
@@ -420,6 +443,9 @@ void vma_track_add(uintptr_t start, size_t len, uint64_t file_off, int fd)
         rlen = 0;
     }
 
+    if (!vma_ensure_table())
+        return;
+
     vma_lock();
     vma_remove_locked(u_lo, u_hi);
     unsigned slot = VMA_TRACK_MAX;
@@ -454,6 +480,9 @@ void vma_track_add_host(uintptr_t start, size_t len, uint64_t file_off,
     size_t plen = 0;
     while (host_path[plen] && plen + 1 < sizeof(g_vmas[0].host_path))
         plen++;
+
+    if (!vma_ensure_table())
+        return;
 
     vma_lock();
     vma_remove_locked(u_lo, u_hi);
@@ -490,6 +519,9 @@ void vma_track_add_guest(uintptr_t start, size_t len, uint64_t file_off,
     size_t plen = 0;
     while (guest_path[plen] && plen + 1 < sizeof(g_vmas[0].host_path))
         plen++;
+
+    if (!vma_ensure_table())
+        return;
 
     vma_lock();
     vma_remove_locked(u_lo, u_hi);

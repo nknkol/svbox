@@ -30,7 +30,7 @@ with (build / f'{name}.log').open('w') as log:
     subprocess.run(['make', '-B', '-C', str(repo / 'src'), 'CC=clang', 'LD=ld.lld',
                     'OBJCOPY=llvm-objcopy', 'STRIP=llvm-strip',
                     f'OBJ_DIR={obj_dir}',
-                    f'LDFLAGS=-nostdlib -static -no-pie -Wl,--image-base={LOADER_FIXED_BASE:#x} '
+                    f'LDFLAGS=-nostdlib -static -Wl,--image-base={LOADER_FIXED_BASE:#x} '
                     '-e z_start -Wl,--no-undefined,--build-id=none'],
                    stdout=log, stderr=subprocess.STDOUT, check=True)
 binary = build / name

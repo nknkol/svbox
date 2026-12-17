@@ -55,9 +55,10 @@ struct hybrid_range_snap {
     uintptr_t max_hi;
     struct hybrid_exec_range items[HYBRID_MAX_RANGES];
 };
-/* 4-slot wait-free RCU snapshot ring: readers (including SIGSEGV handlers)
- * never acquire any lock and can never self-deadlock on async signal re-entry. */
-static struct hybrid_range_snap g_range_snaps[4];
+/* 4-slot wait-free RCU snapshot ring (lazily allocated via svbox_internal_mmap
+ * on first hybrid_exec_add so non-hybrid processes pay zero .bss/VA cost).
+ * Readers (including SIGSEGV handlers) never acquire any lock. */
+static struct hybrid_range_snap *g_range_snaps;
 static uint32_t g_range_snap_idx;
 static struct svbox_sigsafe_lock g_range_lock;
 
@@ -76,7 +77,7 @@ static uint32_t g_arena_used_pages;
 static int g_arena_managed;        /* 1 = managed low-VA window active */
 static int g_arena_fork_disabled;  /* 1 = detached after non-CLONE_VM fork */
 static uint32_t g_arena_cursor = HYBRID_ARENA_CTRL_PAGES;
-static uint64_t g_arena_page_bm[HYBRID_ARENA_BM_WORDS];
+static uint64_t *g_arena_page_bm;
 static uint64_t g_arena_full_sum[HYBRID_ARENA_SUM_WORDS];
 
 static struct {
@@ -454,7 +455,20 @@ static int arena_init_managed_locked(void)
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
         return 0;
     }
-    memset(g_arena_page_bm, 0, sizeof(g_arena_page_bm));
+    if (!g_arena_page_bm) {
+        size_t bm_bytes = (size_t)HYBRID_ARENA_BM_WORDS * sizeof(uint64_t);
+        long bm_addr = svbox_internal_mmap(bm_bytes, PROT_READ_ | PROT_WRITE_,
+                                           MAP_PRIVATE_ | MAP_ANON_, -1, 0);
+        if (bm_addr < 0 && bm_addr >= -4095) {
+            raw_syscall(__NR_munmap, (long)base, (long)sz, 0, 0, 0, 0);
+            raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+            return 0;
+        }
+        g_arena_page_bm = (uint64_t *)(uintptr_t)bm_addr;
+        hook_note_internal((uintptr_t)bm_addr, bm_bytes);
+    } else {
+        memset(g_arena_page_bm, 0, (size_t)HYBRID_ARENA_BM_WORDS * sizeof(uint64_t));
+    }
     memset(g_arena_full_sum, 0, sizeof(g_arena_full_sum));
     g_arena_total_pages = (uint32_t)(sz >> 12);
     g_arena_used_pages = 0u;
@@ -1291,11 +1305,30 @@ void hybrid_exec_add(uintptr_t lo, size_t len, uint64_t file_off, int fd, const 
         rec.path[pl] = '\0';
     }
 
+    struct hybrid_range_snap *snaps = __atomic_load_n(&g_range_snaps, __ATOMIC_ACQUIRE);
+    if (!snaps) {
+        size_t sbytes = 4u * sizeof(struct hybrid_range_snap);
+        long saddr = svbox_internal_mmap(sbytes, PROT_READ_ | PROT_WRITE_,
+                                         MAP_PRIVATE_ | MAP_ANON_, -1, 0);
+        if (saddr < 0 && saddr >= -4095)
+            return;
+        struct hybrid_range_snap *cand = (struct hybrid_range_snap *)(uintptr_t)saddr;
+        struct hybrid_range_snap *expected = NULL;
+        if (!__atomic_compare_exchange_n(&g_range_snaps, &expected, cand, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            svbox_internal_munmap(cand, sbytes);
+            snaps = expected;
+        } else {
+            hook_note_internal((uintptr_t)cand, sbytes);
+            snaps = cand;
+        }
+    }
+
     spin_lock(&g_range_lock);
     uint32_t cur_idx = g_range_snap_idx & 3u;
     uint32_t nxt_idx = (cur_idx + 1u) & 3u;
-    struct hybrid_range_snap *cur = &g_range_snaps[cur_idx];
-    struct hybrid_range_snap *nxt = &g_range_snaps[nxt_idx];
+    struct hybrid_range_snap *cur = &snaps[cur_idx];
+    struct hybrid_range_snap *nxt = &snaps[nxt_idx];
     nxt->count = cur->count;
     if (cur->count > 0)
         memcpy(nxt->items, cur->items, cur->count * sizeof(struct hybrid_exec_range));
@@ -1333,7 +1366,10 @@ void hybrid_exec_remove(uintptr_t lo, size_t len)
     if (hi <= lo)
         return;
     /* Lock-free fast-path: normal heap/stack munmaps never overlap unsigned exec ranges. */
-    const struct hybrid_range_snap *fast = &g_range_snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
+    struct hybrid_range_snap *snaps = __atomic_load_n(&g_range_snaps, __ATOMIC_ACQUIRE);
+    if (!snaps)
+        return;
+    const struct hybrid_range_snap *fast = &snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
     uint32_t fcnt = fast->count;
     if (fcnt == 0 || hi <= fast->min_lo || lo >= fast->max_hi)
         return;
@@ -1352,8 +1388,8 @@ void hybrid_exec_remove(uintptr_t lo, size_t len)
     spin_lock(&g_range_lock);
     uint32_t cur_idx = g_range_snap_idx & 3u;
     uint32_t nxt_idx = (cur_idx + 1u) & 3u;
-    struct hybrid_range_snap *cur = &g_range_snaps[cur_idx];
-    struct hybrid_range_snap *nxt = &g_range_snaps[nxt_idx];
+    struct hybrid_range_snap *cur = &snaps[cur_idx];
+    struct hybrid_range_snap *nxt = &snaps[nxt_idx];
     uint32_t w = 0;
     for (uint32_t i = 0; i < cur->count; i++) {
         if (cur->items[i].lo < hi && cur->items[i].hi > lo) {
@@ -1378,7 +1414,10 @@ void hybrid_exec_remove(uintptr_t lo, size_t len)
 
 int hybrid_exec_find(uintptr_t pc, struct hybrid_exec_range *out)
 {
-    const struct hybrid_range_snap *snap = &g_range_snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
+    const struct hybrid_range_snap *snaps = __atomic_load_n(&g_range_snaps, __ATOMIC_ACQUIRE);
+    if (!snaps)
+        return 0;
+    const struct hybrid_range_snap *snap = &snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
     uint32_t cnt = snap->count;
     if (cnt == 0 || pc < snap->min_lo || pc >= snap->max_hi)
         return 0;
@@ -1398,7 +1437,10 @@ int hybrid_exec_overlaps(uintptr_t lo, size_t len)
     uintptr_t hi = lo + len;
     if (hi <= lo)
         return 0;
-    const struct hybrid_range_snap *snap = &g_range_snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
+    const struct hybrid_range_snap *snaps = __atomic_load_n(&g_range_snaps, __ATOMIC_ACQUIRE);
+    if (!snaps)
+        return 0;
+    const struct hybrid_range_snap *snap = &snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
     uint32_t cnt = snap->count;
     if (cnt == 0 || hi <= snap->min_lo || lo >= snap->max_hi)
         return 0;
@@ -1414,7 +1456,10 @@ int hybrid_exec_next_overlap(uintptr_t start, uintptr_t end,
 {
     if (end <= start)
         return 0;
-    const struct hybrid_range_snap *snap = &g_range_snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
+    const struct hybrid_range_snap *snaps = __atomic_load_n(&g_range_snaps, __ATOMIC_ACQUIRE);
+    if (!snaps)
+        return 0;
+    const struct hybrid_range_snap *snap = &snaps[__atomic_load_n(&g_range_snap_idx, __ATOMIC_ACQUIRE) & 3u];
     uint32_t cnt = snap->count;
     if (cnt == 0 || end <= snap->min_lo || start >= snap->max_hi)
         return 0;

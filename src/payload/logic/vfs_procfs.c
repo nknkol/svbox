@@ -497,7 +497,7 @@ long vfs_proc_status(Bridge *b, int flags)
     size_t out_used = 0;
     long rc = 0;
     size_t pos = 0;
-    int is_hm = platform_is_harmonyos();
+    int is_hm = platform_has_cap(PLAT_CAP_HARMONYOS);
     uint32_t vcpus = g_payload_config.cpu_mask ? popcount64(g_payload_config.cpu_mask) : 0;
     if (vcpus > 64) vcpus = 64;
 
@@ -750,7 +750,7 @@ long vfs_proc_cgroup(Bridge *b, int flags)
 
     char out_buf[2048];
     size_t out_used = 0;
-    int is_hm = platform_is_harmonyos();
+    int is_hm = platform_has_cap(PLAT_CAP_HARMONYOS);
     long rc = 0;
     size_t pos = 0;
     while (pos < total && rc >= 0) {

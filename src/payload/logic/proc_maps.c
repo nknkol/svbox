@@ -125,7 +125,7 @@ long vfs_proc_maps(Bridge *b, int flags)
     else return -ENOENT;
 
     int is_self = (pid == self_pid);
-    int is_hm = platform_is_harmonyos();
+    int is_hm = platform_has_cap(PLAT_CAP_HARMONYOS);
     struct vdev_compat32_mm cmm;
     int has_cmm = is_self && vdev_compat32_get_mm(&cmm);
     if (!has_cmm && is_self && g_payload_config.userspace_exec && g_payload_config.main_start_stack) {
@@ -403,7 +403,7 @@ long vfs_proc_maps(Bridge *b, int flags)
                 } else {
                     maps_emit(&w, line, line_len);
                 }
-            } else if (platform_is_harmonyos() && path_len > 0 && path_start[0] == '[' &&
+            } else if (platform_has_cap(PLAT_CAP_HARMONYOS) && path_len > 0 && path_start[0] == '[' &&
                        ((path_len == 8 && !strncmp(path_start, "[kshare]", 8)) ||
                         (path_len == 6 && !strncmp(path_start, "[shmm]", 6)))) {
                 const char *vname = (path_len == 8) ? "[vvar]" : "[vdso]";
