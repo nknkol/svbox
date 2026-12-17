@@ -20,21 +20,25 @@ build = repo / 'build'
 build.mkdir(exist_ok=True)
 name = 'svbox'
 (build / f'{name}.json').unlink(missing_ok=True)
+obj_dir = build / 'obj'
 # Dependency files hold absolute paths; drop them after repository moves.
-shutil.rmtree(repo / 'src/payload/path-build', ignore_errors=True)
+shutil.rmtree(obj_dir / 'payload/path-build', ignore_errors=True)
 with (build / f'{name}.log').open('w') as log:
     # Static and non-PIE at a fixed address: no host dynamic linker in guest
     # processes, and the seccomp backstop allows the loader's own syscalls
     # by address across every exec.
     subprocess.run(['make', '-B', '-C', str(repo / 'src'), 'CC=clang', 'LD=ld.lld',
-                    'OBJCOPY=llvm-objcopy',
+                    'OBJCOPY=llvm-objcopy', 'STRIP=llvm-strip',
+                    f'OBJ_DIR={obj_dir}',
                     f'LDFLAGS=-nostdlib -static -no-pie -Wl,--image-base={LOADER_FIXED_BASE:#x} '
                     '-e z_start -Wl,--no-undefined,--build-id=none'],
                    stdout=log, stderr=subprocess.STDOUT, check=True)
 binary = build / name
 pending = build / f'{name}.next'
-shutil.copy2(repo / 'src' / name, pending)
+shutil.copy2(obj_dir / name, pending)
 pending.replace(binary)
+shutil.copy2(obj_dir / 'payload/payload.bin', build / 'payload.bin')
+shutil.copy2(obj_dir / 'payload/payload.debug', build / 'payload.debug')
 manifest = {'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
 # First guest program of agent launches and containers (tools/oci). Static-pie
 # keeps it near the loader's stubs; it carries no relocations.

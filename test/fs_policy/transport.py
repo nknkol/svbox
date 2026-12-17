@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix='policy-transport-', dir=build) as tmp:
     # Verify the actual experimental payload layout has its own ABI version,
     # and old custom payload headers are rejected before guest startup.
     ABI = int(re.search(r'#define PAYLOAD_ABI_VERSION (\d+)', (repo / 'src/payload/include/elf_abi.h').read_text()).group(1))
-    blob = (repo / 'src/payload/payload.bin').read_bytes()
+    blob = (lib.BUILD / 'payload.bin').read_bytes()
     entry, phoff = struct.unpack_from('<QQ', blob, 24)
     phsize, phnum = struct.unpack_from('<HH', blob, 54)
     offset = None

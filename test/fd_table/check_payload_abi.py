@@ -14,7 +14,7 @@ repo = Path(__file__).resolve().parents[2]
 build = lib.BUILD
 loader = lib.loader()
 ABI = int(re.search(r'#define PAYLOAD_ABI_VERSION (\d+)', (repo / 'src/payload/include/elf_abi.h').read_text()).group(1))
-original = (repo / 'src/payload/payload.bin').read_bytes()
+original = (build / 'payload.bin').read_bytes()
 assert original[:6] == b'\x7fELF\x02\x01'
 entry, phoff = struct.unpack_from('<QQ', original, 24)
 phsize, phnum = struct.unpack_from('<HH', original, 54)
