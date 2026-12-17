@@ -134,6 +134,17 @@ class MockUsbSerialDaemon:
                             else:  # OUT
                                 self.last_bulk_out = data[24:24 + blen]
                                 send_reply(s, op, proc_id, len(self.last_bulk_out))
+                        elif cmd == 0xc0406400:  # DRM_IOCTL_VERSION
+                            name = b"virtio_gpu"
+                            date = b"20261217"
+                            desc = b"svbox-vdev-drm"
+                            hdr = struct.pack("<iiiiQQQQQQ", 1, 4, 0, 0,
+                                              len(name), 0, len(date), 0, len(desc), 0)
+                            send_reply(s, op, proc_id, 0, hdr + name + date + desc)
+                        elif cmd == 0xc010640c:  # DRM_IOCTL_GET_CAP
+                            cap_id, _ = struct.unpack_from("<QQ", data, 0)
+                            val = 3 if cap_id == 5 else 0  # DRM_CAP_PRIME = IMPORT|EXPORT
+                            send_reply(s, op, proc_id, 0, struct.pack("<QQ", cap_id, val))
                         else:
                             send_reply(s, op, proc_id, -25)
                     else:
@@ -255,7 +266,43 @@ int main(void) {
         return 15;
     }
 
-    close(fd);
+    /* 4. DRM_IOCTL_VERSION + DRM_IOCTL_GET_CAP + F_DUPFD_CLOEXEC alias */
+    int fd2 = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (fd2 < 0) { perror("F_DUPFD_CLOEXEC"); return 16; }
+    close(fd); /* slot must remain alive via fd2 */
+
+    struct {
+        int32_t major, minor, patch, pad;
+        uint64_t name_len; char *name;
+        uint64_t date_len; char *date;
+        uint64_t desc_len; char *desc;
+    } dver;
+    memset(&dver, 0, sizeof(dver));
+    if (ioctl(fd2, 0xc0406400u /* DRM_IOCTL_VERSION */, &dver) != 0 ||
+        dver.major != 1 || dver.minor != 4 || dver.name_len != 10) {
+        fprintf(stderr, "DRM_IOCTL_VERSION pass1 failed maj=%d min=%d nlen=%llu\n",
+                dver.major, dver.minor, (unsigned long long)dver.name_len);
+        return 17;
+    }
+    char dname[32] = {0}, ddate[32] = {0}, ddesc[32] = {0};
+    dver.name = dname; dver.name_len = sizeof(dname);
+    dver.date = ddate; dver.date_len = sizeof(ddate);
+    dver.desc = ddesc; dver.desc_len = sizeof(ddesc);
+    if (ioctl(fd2, 0xc0406400u, &dver) != 0 ||
+        strcmp(dname, "virtio_gpu") != 0 ||
+        strcmp(ddate, "20261217") != 0 ||
+        strcmp(ddesc, "svbox-vdev-drm") != 0) {
+        fprintf(stderr, "DRM_IOCTL_VERSION pass2 failed name='%s' date='%s' desc='%s'\n",
+                dname, ddate, ddesc);
+        return 18;
+    }
+    struct { uint64_t cap, val; } dcap = { 5, 0 };
+    if (ioctl(fd2, 0xc010640cu /* DRM_IOCTL_GET_CAP */, &dcap) != 0 || dcap.val != 3) {
+        fprintf(stderr, "DRM_IOCTL_GET_CAP failed val=%llu\n", (unsigned long long)dcap.val);
+        return 19;
+    }
+
+    close(fd2);
     printf("VDEV_CHR_IOCTLS_OK\n");
     return 0;
 }

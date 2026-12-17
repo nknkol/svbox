@@ -34,6 +34,7 @@
 #define MAP_ANONYMOUS_    SV_MAP_ANONYMOUS
 
 #define VDEV_MAX_OPEN        32
+#define VDEV_MAX_DUP_FDS     16
 #define VDEV_INIT_THREADS    256
 #define VDEV_MAX_THREADS     4096
 #define VDEV_BWR_STACK_CAP   8192u
@@ -71,6 +72,8 @@ struct vdev_open_slot {
     struct vdev_thread_chan *threads;
     uint32_t threads_cap;
     struct vdev_fda_entry *fda_entries;
+    int32_t dup_fds[VDEV_MAX_DUP_FDS];
+    uint32_t dup_count;
 };
 
 /* Shared core helpers (vdev_core.c). */

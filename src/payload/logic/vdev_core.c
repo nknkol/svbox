@@ -196,17 +196,69 @@ long vdev_recv_msg(int fd, struct vdev_hdr *hdr, void *payload, uint32_t cap,
     return 0;
 }
 
+static int slot_has_fd_locked(const struct vdev_open_slot *s, int fd)
+{
+    if (s->fd == fd)
+        return 1;
+    for (uint32_t j = 0; j < s->dup_count && j < VDEV_MAX_DUP_FDS; j++) {
+        if (s->dup_fds[j] == fd)
+            return 1;
+    }
+    return 0;
+}
+
 static struct vdev_open_slot *find_slot_by_fd(int fd)
 {
     if (fd < 0 || __atomic_load_n(&g_vdev_open_count, __ATOMIC_RELAXED) == 0)
         return NULL;
     int32_t pid = (int32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
     for (int i = 0; i < VDEV_MAX_OPEN; i++) {
-        if (g_open_slots[i].active && g_open_slots[i].fd == fd &&
-            g_open_slots[i].owner_pid == pid)
+        if (g_open_slots[i].active && g_open_slots[i].owner_pid == pid &&
+            slot_has_fd_locked(&g_open_slots[i], fd))
             return &g_open_slots[i];
     }
     return NULL;
+}
+
+static void slot_add_dup_fd(struct vdev_open_slot *slot, int newfd)
+{
+    if (!slot || newfd < 0)
+        return;
+    vdev_lock();
+    if (slot->active && !slot_has_fd_locked(slot, newfd) && slot->dup_count < VDEV_MAX_DUP_FDS) {
+        slot->dup_fds[slot->dup_count++] = newfd;
+    }
+    vdev_unlock();
+}
+
+/* Remove one guest FD from `slot`. Returns 1 if `slot` now has no remaining FDs
+ * and should be torn down with close_slot(), or 0 if another alias remains open. */
+static int slot_detach_fd(struct vdev_open_slot *slot, int fd)
+{
+    int last = 0;
+    vdev_lock();
+    if (!slot->active) {
+        vdev_unlock();
+        return 0;
+    }
+    if (slot->fd == fd) {
+        if (slot->dup_count > 0) {
+            slot->fd = slot->dup_fds[--slot->dup_count];
+            slot->dup_fds[slot->dup_count] = -1;
+        } else {
+            last = 1;
+        }
+    } else {
+        for (uint32_t j = 0; j < slot->dup_count && j < VDEV_MAX_DUP_FDS; j++) {
+            if (slot->dup_fds[j] == fd) {
+                slot->dup_fds[j] = slot->dup_fds[--slot->dup_count];
+                slot->dup_fds[slot->dup_count] = -1;
+                break;
+            }
+        }
+    }
+    vdev_unlock();
+    return last;
 }
 
 static int slot_reclaim_dead_threads_locked(struct vdev_open_slot *slot, int32_t pid)
@@ -451,6 +503,7 @@ static void close_slot(struct vdev_open_slot *slot)
     }
     slot->active = 0;
     slot->fd = -1;
+    slot->dup_count = 0;
     __atomic_sub_fetch(&g_vdev_open_count, 1, __ATOMIC_RELEASE);
     vdev_unlock();
     if (ftbl) {
@@ -495,15 +548,64 @@ void vdev_fill_chr_stat(struct stat *st, uint32_t major, uint32_t minor)
     st->st_blksize = 4096;
 }
 
+static void vdev_default_devnum(const struct vdev_entry *ve, int vdev_idx,
+                                uint32_t *out_major, uint32_t *out_minor)
+{
+    if (ve->type == VDEV_TYPE_TUN) {
+        *out_major = 10u;
+        *out_minor = 200u;
+        return;
+    }
+    if (ve->type == VDEV_TYPE_COMPAT32) {
+        *out_major = 10u;
+        *out_minor = 239u;
+        return;
+    }
+    /* Standard Linux DRM character devices: major 226, cardN = N, renderDN = N. */
+    if (strncmp(ve->guest, "/dev/dri/renderD", 16) == 0) {
+        const char *p = ve->guest + 16;
+        const char *end = p + strlen(p);
+        uint64_t num = 128;
+        if (sv_parse_dec_u64_span(&p, end, &num) && p == end && num < 256) {
+            *out_major = 226u;
+            *out_minor = (uint32_t)num;
+            return;
+        }
+    } else if (strncmp(ve->guest, "/dev/dri/card", 13) == 0) {
+        const char *p = ve->guest + 13;
+        const char *end = p + strlen(p);
+        uint64_t num = 0;
+        if (sv_parse_dec_u64_span(&p, end, &num) && p == end && num < 128) {
+            *out_major = 226u;
+            *out_minor = (uint32_t)num;
+            return;
+        }
+    }
+    *out_major = 10u;
+    *out_minor = 220u + (uint32_t)vdev_idx;
+}
+
+static void vdev_fill_chr_statx(unsigned char sx[256], uint32_t major, uint32_t minor)
+{
+    memset(sx, 0, 256);
+    uint32_t mask = 0x7ffu, blksize = 4096u, nlink = 1u;
+    uint16_t mode = 0020666; /* S_IFCHR | 0666 */
+    memcpy(sx, &mask, 4);
+    memcpy(sx + 4, &blksize, 4);
+    memcpy(sx + 16, &nlink, 4);
+    memcpy(sx + 28, &mode, 2);
+    memcpy(sx + 128, &major, 4);
+    memcpy(sx + 132, &minor, 4);
+}
+
 long vdev_path_call(long number, long a[6], int vdev_idx)
 {
     if (vdev_idx < 0 || vdev_idx >= g_payload_config.vdev_count)
         return -ENOENT;
     const struct vdev_entry *ve = &g_payload_config.vdevs[vdev_idx];
-    uint32_t major = 10;
-    uint32_t minor = (ve->type == VDEV_TYPE_TUN) ? 200u :
-                     (ve->type == VDEV_TYPE_COMPAT32) ? 239u :
-                     (220u + (uint32_t)vdev_idx);
+    uint32_t major = 10u;
+    uint32_t minor = 220u;
+    vdev_default_devnum(ve, vdev_idx, &major, &minor);
 
     switch (number) {
     case __NR_openat: {
@@ -636,15 +738,7 @@ long vdev_path_call(long number, long a[6], int vdev_idx)
     }
     case __NR_statx: {
         unsigned char sx[256];
-        memset(sx, 0, sizeof(sx));
-        uint32_t mask = 0x7ff, blksize = 4096, nlink = 1;
-        uint16_t mode = 0020666;
-        memcpy(sx, &mask, 4);
-        memcpy(sx + 4, &blksize, 4);
-        memcpy(sx + 16, &nlink, 4);
-        memcpy(sx + 28, &mode, 2);
-        memcpy(sx + 128, &major, 4);
-        memcpy(sx + 132, &minor, 4);
+        vdev_fill_chr_statx(sx, major, minor);
         if (!a[4])
             return -EFAULT;
         memcpy((void *)a[4], sx, sizeof(sx));
@@ -772,6 +866,81 @@ static int generic_chr_ioctl(struct vdev_open_slot *slot, unsigned long cmd, uns
             uint32_t copy_n = rep.payload_len < xfer_len ? rep.payload_len : xfer_len;
             memcpy((void *)(uintptr_t)data_ptr, buf, copy_n);
         }
+        *out = rep.status;
+        return 1;
+    }
+
+    /* Special-case Linux DRM_IOCTL_VERSION carrying 3 embedded userspace string pointers. */
+    if (c32 == SV_DRM_IOCTL_VERSION) {
+        if (!arg) {
+            *out = -EFAULT;
+            return 1;
+        }
+        struct sv_drm_version ver;
+        memcpy(&ver, (const void *)arg, sizeof(ver));
+        uint8_t buf[sizeof(struct vdev_ioctl_req) + 1024];
+        struct vdev_ioctl_req *req = (struct vdev_ioctl_req *)buf;
+        req->cmd = c32;
+        req->arg = arg;
+        req->in_len = (uint32_t)sizeof(ver);
+        req->out_len = 1024u;
+        memcpy(buf + sizeof(*req), &ver, sizeof(ver));
+        long rc = vdev_send_msg(rpc_fd, VDEV_OP_IOCTL, slot->proc_id, 0, 0,
+                                buf, (uint32_t)(sizeof(*req) + sizeof(ver)), NULL, 0);
+        struct vdev_hdr rep;
+        if (rc == 0)
+            rc = vdev_recv_msg(rpc_fd, &rep, buf, sizeof(buf), NULL, 0, NULL);
+        if (rc < 0) {
+            *out = rc;
+            return 1;
+        }
+        if (rep.status < 0) {
+            *out = rep.status;
+            return 1;
+        }
+        if (rep.payload_len < sizeof(struct sv_drm_version)) {
+            *out = -EPROTO;
+            return 1;
+        }
+        struct sv_drm_version rver;
+        memcpy(&rver, buf, sizeof(rver));
+        size_t off = sizeof(rver);
+        size_t nlen = (size_t)rver.name_len;
+        size_t dlen = (size_t)rver.date_len;
+        size_t desclen = (size_t)rver.desc_len;
+        if (off + nlen <= rep.payload_len) {
+            if (ver.name && ver.name_len > 0 && nlen > 0) {
+                size_t cp = ver.name_len < nlen ? (size_t)ver.name_len : nlen;
+                memcpy((void *)(uintptr_t)ver.name, buf + off, cp);
+                if (ver.name_len > cp)
+                    ((char *)(uintptr_t)ver.name)[cp] = '\0';
+            }
+            off += nlen;
+        }
+        if (off + dlen <= rep.payload_len) {
+            if (ver.date && ver.date_len > 0 && dlen > 0) {
+                size_t cp = ver.date_len < dlen ? (size_t)ver.date_len : dlen;
+                memcpy((void *)(uintptr_t)ver.date, buf + off, cp);
+                if (ver.date_len > cp)
+                    ((char *)(uintptr_t)ver.date)[cp] = '\0';
+            }
+            off += dlen;
+        }
+        if (off + desclen <= rep.payload_len) {
+            if (ver.desc && ver.desc_len > 0 && desclen > 0) {
+                size_t cp = ver.desc_len < desclen ? (size_t)ver.desc_len : desclen;
+                memcpy((void *)(uintptr_t)ver.desc, buf + off, cp);
+                if (ver.desc_len > cp)
+                    ((char *)(uintptr_t)ver.desc)[cp] = '\0';
+            }
+        }
+        ver.version_major = rver.version_major;
+        ver.version_minor = rver.version_minor;
+        ver.version_patchlevel = rver.version_patchlevel;
+        ver.name_len = rver.name_len;
+        ver.date_len = rver.date_len;
+        ver.desc_len = rver.desc_len;
+        memcpy((void *)arg, &ver, sizeof(ver));
         *out = rep.status;
         return 1;
     }
@@ -955,7 +1124,7 @@ const char *vdev_fd_guest_path(int fd)
     int32_t pid = (int32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
     for (int i = 0; i < VDEV_MAX_OPEN; i++) {
         if (g_open_slots[i].active && g_open_slots[i].owner_pid == pid &&
-            (g_open_slots[i].fd == fd || g_open_slots[i].memfd == fd)) {
+            (slot_has_fd_locked(&g_open_slots[i], fd) || g_open_slots[i].memfd == fd)) {
             int idx = g_open_slots[i].vdev_idx;
             if (idx >= 0 && idx < g_payload_config.vdev_count)
                 return g_payload_config.vdevs[idx].guest;
@@ -1081,11 +1250,80 @@ int vdev_fd_call(long number, long a[6], long *out)
         return 1;
     }
 
+    if (number == __NR_newfstatat && (a[3] & AT_EMPTY_PATH) && a[1] && ((const char *)a[1])[0] == '\0') {
+        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        if (!slot)
+            return 0;
+        struct stat st;
+        vdev_fill_chr_stat(&st, slot->major, slot->minor);
+        if (!a[2]) {
+            *out = -EFAULT;
+            return 1;
+        }
+        memcpy((void *)a[2], &st, sizeof(st));
+        *out = 0;
+        return 1;
+    }
+
+    if (number == __NR_statx && (a[2] & AT_EMPTY_PATH) && a[1] && ((const char *)a[1])[0] == '\0') {
+        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        if (!slot)
+            return 0;
+        unsigned char sx[256];
+        vdev_fill_chr_statx(sx, slot->major, slot->minor);
+        if (!a[4]) {
+            *out = -EFAULT;
+            return 1;
+        }
+        memcpy((void *)a[4], sx, sizeof(sx));
+        *out = 0;
+        return 1;
+    }
+
+    if (number == __NR_dup) {
+        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        if (!slot)
+            return 0;
+        long nfd = raw_syscall(__NR_dup, a[0], 0, 0, 0, 0, 0);
+        if (nfd >= 0)
+            slot_add_dup_fd(slot, (int)nfd);
+        *out = nfd;
+        return 1;
+    }
+
+    if (number == __NR_dup3) {
+        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        struct vdev_open_slot *target = find_slot_by_fd((int)a[1]);
+        if (!slot && !target)
+            return 0;
+        if (target && (int)a[0] != (int)a[1]) {
+            if (slot_detach_fd(target, (int)a[1]))
+                close_slot(target);
+        }
+        long nfd = raw_syscall(__NR_dup3, a[0], a[1], a[2], 0, 0, 0);
+        if (nfd >= 0 && slot)
+            slot_add_dup_fd(slot, (int)nfd);
+        *out = nfd;
+        return 1;
+    }
+
+    if (number == __NR_fcntl && (a[1] == F_DUPFD || a[1] == F_DUPFD_CLOEXEC)) {
+        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        if (!slot)
+            return 0;
+        long nfd = raw_syscall(__NR_fcntl, a[0], a[1], a[2], 0, 0, 0);
+        if (nfd >= 0)
+            slot_add_dup_fd(slot, (int)nfd);
+        *out = nfd;
+        return 1;
+    }
+
     if (number == __NR_close) {
         struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
         if (!slot)
             return 0;
-        close_slot(slot);
+        if (slot_detach_fd(slot, (int)a[0]))
+            close_slot(slot);
         *out = raw_syscall(__NR_close, a[0], 0, 0, 0, 0, 0);
         return 1;
     }

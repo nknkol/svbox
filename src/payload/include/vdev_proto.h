@@ -80,6 +80,25 @@ struct vdev_ioctl_req {
     uint32_t out_len;
 };
 
+/* Linux DRM ioctls carrying embedded userspace pointers marshaled over VDEV_OP_IOCTL.
+ * Reply payload for SV_DRM_IOCTL_VERSION is: struct sv_drm_version followed immediately
+ * by name_len bytes of name, date_len bytes of date, and desc_len bytes of desc. */
+#define SV_DRM_IOCTL_VERSION              0xc0406400u
+#define SV_DRM_IOCTL_GET_CAP              0xc010640cu
+
+struct sv_drm_version {
+    int32_t  version_major;
+    int32_t  version_minor;
+    int32_t  version_patchlevel;
+    int32_t  _pad;
+    uint64_t name_len;
+    uint64_t name;
+    uint64_t date_len;
+    uint64_t date;
+    uint64_t desc_len;
+    uint64_t desc;
+};
+
 /* ---- 64-bit Linux Android Binder ABI (AArch64, BINDER_CURRENT_PROTOCOL_VERSION = 8) ---- */
 #define SV_BINDER_PROTOCOL_VERSION        8
 #define SV_BINDER_WRITE_READ              0xc0306201u
