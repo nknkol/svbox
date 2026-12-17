@@ -106,6 +106,7 @@ typedef struct {
     const struct link_hints *hints;
     /* Guarded modes: walked parent directory descriptors. */
     bool secure;
+    bool secure_nofollow;
     int walk_fd[4], walk_count;
     bool reads; /* Immutable read policy snapshot below is active. */
     enum fs_access access[CONFIG_MOUNT_IDS];

@@ -1002,8 +1002,12 @@ long dispatch_syscall(long number, long a[6])
     long faked;
     if (fake_ids_syscall(number, a, &faked))
         return faked;
-    if (async_io_syscall(number, a, &faked))
+    if (async_io_syscall(number, a, &faked)) {
+        if (number == __NR_fcntl && a[1] == 3 /* F_GETFL */ && faked >= 0 &&
+            proot_vfd_is_procfs((int)a[0]))
+            faked &= ~3L; /* virtualized read-only procfs memfd must report O_RDONLY */
         return faked;
+    }
     if (bpf_emu_syscall(number, a, &faked))
         return faked;
     switch (number) {

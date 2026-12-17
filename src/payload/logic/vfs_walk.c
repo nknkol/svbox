@@ -518,23 +518,32 @@ static int secure_host(Bridge *b)
         dir = raw_syscall(__NR_fcntl, root, F_DUPFD_CLOEXEC, 256, 0, 0, 0);
         if (dir < 0) return (int)dir;
     }
+    bool open_create = (b->open_flags & O_CREAT) && !(b->open_flags & O_PATH);
     bool whole = b->follow_final && !b->defer_final;
+    b->secure_nofollow = false;
     if (whole) {
         memcpy(b->mapped, rest + base, end - base);
         b->mapped[end - base] = 0;
         long node = raw_syscall(__NR_openat, dir, (long)b->mapped, O_PATH | O_NOFOLLOW | O_CLOEXEC,
                                 0, 0, 0);
-        raw_syscall(__NR_close, dir, 0, 0, 0, 0, 0);
-        if (node < 0) return (int)node;
-        struct stat now;
-        if (raw_syscall(__NR_fstat, node, (long)&now, 0, 0, 0, 0) < 0 ||
-            (now.st_mode & S_IFMT) == S_IFLNK ||
-            (b->final_valid && (now.st_dev != b->final_stat.st_dev ||
-                                now.st_ino != b->final_stat.st_ino))) {
-            raw_syscall(__NR_close, node, 0, 0, 0, 0, 0);
-            return RACED;
+        if (node == -ENOENT && open_create) {
+            /* Target does not exist yet for openat(O_CREAT): keep the walked
+             * parent directory pinned and enforce O_NOFOLLOW on the create. */
+            whole = false;
+            b->secure_nofollow = true;
+        } else {
+            raw_syscall(__NR_close, dir, 0, 0, 0, 0, 0);
+            if (node < 0) return (int)node;
+            struct stat now;
+            if (raw_syscall(__NR_fstat, node, (long)&now, 0, 0, 0, 0) < 0 ||
+                (now.st_mode & S_IFMT) == S_IFLNK ||
+                (b->final_valid && (now.st_dev != b->final_stat.st_dev ||
+                                    now.st_ino != b->final_stat.st_ino))) {
+                raw_syscall(__NR_close, node, 0, 0, 0, 0, 0);
+                return RACED;
+            }
+            dir = node;
         }
-        dir = node;
     }
     long high = raw_syscall(__NR_fcntl, dir, F_DUPFD_CLOEXEC, 256, 0, 0, 0);
     if (high >= 0) {
@@ -859,6 +868,7 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
     b->union_layer = -1;
     b->follow_final = follow;
     b->final_valid = false;
+    b->secure_nofollow = false;
     b->map_view = NULL;
     b->final_view = NULL;
 

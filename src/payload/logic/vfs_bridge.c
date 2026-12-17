@@ -71,7 +71,9 @@ static long bridge_create(Bridge **out)
     b->creates = false;
     b->final_match = false;
     b->secure = false;
+    b->secure_nofollow = false;
     b->walk_count = 0;
+    b->open_flags = 0;
     b->defer_final = false;
     b->final_valid = false;
     b->last_map_valid = false;

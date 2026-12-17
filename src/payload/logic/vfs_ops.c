@@ -796,6 +796,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     b->creates = number == __NR_mkdirat || number == __NR_mknodat || number == __NR_symlinkat ||
         number == __NR_bind;
     b->traverse = path_traversal(number, a);
+    b->open_flags = number == __NR_openat ? a[2] : 0;
     b->union_op = UOP_READ;
     b->union_opaque = false;
     if (b->union_on) switch (number) {
@@ -807,7 +808,7 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
     case __NR_mkdirat: case __NR_mknodat: case __NR_symlinkat: case __NR_bind:
         b->union_op = UOP_CREATE; break;
     case __NR_openat:
-        if (!(a[2] & O_PATH)) { b->union_op = UOP_OPEN; b->open_flags = a[2]; }
+        if (!(a[2] & O_PATH)) { b->union_op = UOP_OPEN; }
         break;
     }
     if (number == __NR_mount) {
@@ -1255,6 +1256,8 @@ long pb_dispatch(Bridge *b, long number, long a[6], struct proot_open_origin *or
                 (vst.st_mode & S_IFMT) == S_IFREG && owners_is_symlink(&vst))
                 return ((a[2] & O_CREAT) && (a[2] & O_EXCL)) ? -EEXIST : -ELOOP;
         }
+        if (b->secure_nofollow)
+            arg2 |= O_NOFOLLOW;
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, arg2, a[3], a[4], a[5]);
         if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
             pb_dentry_invalidate();
