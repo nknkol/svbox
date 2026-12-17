@@ -811,7 +811,8 @@ static long map_exec(long number, long a[6])
     if (number == __NR_mmap) {
         ret = passthrough(number, a);
         if ((ret == -EACCES || ret == -EINVAL) &&
-            (a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) && platform_is_harmonyos()) {
+            (a[3] & MAP_ANONYMOUS) && (a[2] & PROT_EXEC) &&
+            platform_has_cap(PLAT_CAP_HM_JIT)) {
             /* Fallback when direct anonymous mmap(..., PROT_EXEC) is denied:
              * map RW first then promote via platform_mprotect_exec(). */
             long rw_a[6] = { a[0], a[1], (a[2] & ~PROT_EXEC) | PROT_READ | PROT_WRITE, a[3], a[4], a[5] };
@@ -1075,16 +1076,16 @@ long dispatch_syscall(long number, long a[6])
     }
     case __NR_mmap:
         /* Linux ignores MAP_EXECUTABLE (0x1000) in mmap(2); HarmonyOS rejects
-         * it with -EINVAL. Strip it so standard Linux ELF loaders work. */
-        if (platform_is_harmonyos())
-            a[3] &= ~0x1000L;
-        /* On HarmonyOS, a large unhinted anonymous mmap(NULL, ...) (e.g. Android
-         * Bionic Scudo's 8 GiB primary arena) is placed bottom-up from 0x10000,
-         * exhausting the low 4 GiB space required by Android ART's 32-bit
-         * compressed heap and boot image. Hint anonymous mappings above 4 GiB;
-         * NEVER alter file/device mappings (e.g. /dev/hvgr0 GPU VA apertures
-         * require addr==0 and reject non-zero hints with -EINVAL). */
-        if (platform_is_harmonyos() && a[0] == 0 && (unsigned long)a[1] >= (1UL << 28) &&
+         * it with -EINVAL. Strip it uniformly across all hosts so standard
+         * Linux ELF loaders behave identically everywhere. */
+        a[3] &= ~0x1000L;
+        /* On hosts with bottom-up anonymous mmap placement, a large unhinted
+         * anonymous mmap(NULL, ...) (e.g. Android Bionic Scudo's 8 GiB primary
+         * arena) exhausts the low 4 GiB space required by 32-bit compressed
+         * heaps. Hint anonymous mappings above 4 GiB; NEVER alter file/device
+         * mappings (e.g. /dev/hvgr0 GPU VA apertures require addr==0). */
+        if (platform_has_cap(PLAT_CAP_HIGH_ANON_HINT) && a[0] == 0 &&
+            (unsigned long)a[1] >= (1UL << 28) &&
             (a[3] & MAP_ANONYMOUS) && !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
             a[0] = 0x1000000000L;
         if (a[2] & PROT_EXEC)
@@ -1270,11 +1271,12 @@ long dispatch_syscall(long number, long a[6])
      * /proc/self/status when svbox's own seccomp backstop is active. */
     case __NR_prctl: {
         static int guest_nnp = 0;
-        if (platform_is_harmonyos() && a[0] == PR_HM_JIT && a[1] == 0 &&
+        if (platform_has_cap(PLAT_CAP_HM_JIT) && a[0] == PR_HM_JIT && a[1] == 0 &&
             (a[2] == 0 || a[2] == 1))
             return a[2] == 0 ? platform_hm_jit_acquire() : platform_hm_jit_release();
-        if (platform_is_harmonyos() && (a[0] == 55 /* PR_SET_TAGGED_ADDR_CTRL */ ||
-                                        a[0] == 56 /* PR_GET_TAGGED_ADDR_CTRL */))
+        if (platform_has_cap(PLAT_CAP_NO_TAGGED_ADDR) &&
+            (a[0] == 55 /* PR_SET_TAGGED_ADDR_CTRL */ ||
+             a[0] == 56 /* PR_GET_TAGGED_ADDR_CTRL */))
             return -EINVAL;
         if (a[0] == 22 /* PR_SET_SECCOMP */ && a[1] == 2 /* SECCOMP_MODE_FILTER */)
             return install_wrapped_seccomp(number, a, (unsigned long)a[2]);
@@ -1319,24 +1321,20 @@ long dispatch_syscall(long number, long a[6])
     case __NR_unshare:
         if (mounts_enabled() && (a[0] & ~0x00020000L /* CLONE_NEWNS */) == 0)
             return (a[0] & 0x00020000L) ? mounts_unshare() : 0;
-        return platform_is_harmonyos() ? -ENOSYS : passthrough(number, a);
-    /* HarmonyOS app sandboxes refuse AF_NETLINK/NETLINK_KOBJECT_UEVENT with
-     * EACCES; fall back to an idle AF_UNIX SOCK_DGRAM so uevent listeners
-     * (udev/UEventObserver) block cleanly instead of aborting. */
+        return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : passthrough(number, a);
+    /* App sandboxes (HarmonyOS, Android, restricted Linux) refuse
+     * AF_NETLINK/NETLINK_KOBJECT_UEVENT with EACCES/EPERM; fall back to an idle
+     * AF_UNIX SOCK_DGRAM uniformly so uevent listeners block cleanly. */
     case __NR_socket:
-        if (platform_is_harmonyos() && a[0] == 16 /* AF_NETLINK */ &&
-            a[2] == 15 /* NETLINK_KOBJECT_UEVENT */) {
+        if (a[0] == 16 /* AF_NETLINK */ && a[2] == 15 /* NETLINK_KOBJECT_UEVENT */) {
             long rc = passthrough(number, a);
-            if (rc == -EACCES || rc == -EPERM)
-                return raw_syscall(__NR_socket, 1 /* AF_UNIX */,
-                                   (a[1] & ~0xffL) | 2 /* SOCK_DGRAM */, 0, 0, 0, 0);
-            return rc;
+            return platform_netlink_uevent_fallback(a, rc);
         }
         return passthrough(number, a);
-    /* The HarmonyOS sandbox kills these with SIGSYS: report them as not
-     * implemented instead. Other kernels serve them natively. */
+    /* Host sandboxes kill these with SIGSYS: report ENOSYS when host sandbox
+     * capability flag is active. */
     case __NR_close_range:
-        if (platform_is_harmonyos())
+        if (platform_has_cap(PLAT_CAP_NO_NATIVE_CLOSE_RANGE))
             return -ENOSYS;
         if (!(a[2] & 4 /* CLOSE_RANGE_CLOEXEC */))
             vfs_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
@@ -1348,8 +1346,8 @@ long dispatch_syscall(long number, long a[6])
 #ifdef __NR_bpf
     case __NR_bpf:
 #endif
-        return platform_is_harmonyos() ? -ENOSYS : passthrough(number, a);
-    /* Privileged host-wide syscalls killed by HarmonyOS HAP seccomp: return EPERM. */
+        return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : passthrough(number, a);
+    /* Privileged host-wide syscalls killed by app-sandbox seccomp: return EPERM. */
 #ifdef __NR_settimeofday
     case __NR_settimeofday:
 #endif
@@ -1377,7 +1375,7 @@ long dispatch_syscall(long number, long a[6])
 #ifdef __NR_syslog
     case __NR_syslog:
 #endif
-        return platform_is_harmonyos() ? -EPERM : passthrough(number, a);
+        return platform_has_cap(PLAT_CAP_DENY_PRIV_SYSCALLS) ? -EPERM : passthrough(number, a);
     case __NR_close:
         vfs_vfd_close((int)a[0]);
         return passthrough(number, a);

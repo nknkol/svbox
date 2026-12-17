@@ -593,7 +593,7 @@ static long close_range_unreserved(unsigned first, unsigned last, unsigned flags
 {
     if (first > last || (flags & ~(CLOSE_RANGE_UNSHARE_ | CLOSE_RANGE_CLOEXEC_)))
         return -EINVAL;
-    if (g_payload_config.guard == GUARD_NONE && !platform_is_harmonyos()) {
+    if (g_payload_config.guard == GUARD_NONE && !platform_has_cap(PLAT_CAP_NO_NATIVE_CLOSE_RANGE)) {
         long rc = close_range_between(first, last, flags);
         if (rc != -ENOSYS)
             return rc;

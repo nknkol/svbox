@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #include <asm/unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -14,7 +15,9 @@
 #include "host_syscall.h"
 #include "fd_runtime.h"
 #include "hook_runtime.h"
+#include "platform.h"
 #include "vdev.h"
+
 static inline long dispatch_call(long n, long args[6])
 {
     return g_payload_config.guard != GUARD_NONE
@@ -24,19 +27,37 @@ static inline long dispatch_call(long n, long args[6])
 #define DISPATCH(n, args) dispatch_call(n, args)
 
 typedef struct {
-    unsigned long regs[30]; // x0 - x29
-    unsigned long lr;       // x30
+    unsigned long regs[30]; /* x0 - x29 */
+    unsigned long lr;       /* x30 */
     unsigned long _pad;
 } pt_regs;
 
 long raw_syscall(long sys_no, long a1, long a2, long a3, long a4, long a5, long a6);
 
-long svbox_run_getdents64(int fd, void *dirp, unsigned long count)
+/* Shared pre-dispatch hooks for userspace device/network/loop proxies. */
+static int pre_dispatch_device_hooks(long sys_no, long a[6], long *ret)
 {
-    long args[6] = { (long)fd, (long)dirp, (long)count, 0, 0, 0 };
-    long ret = DISPATCH(__NR_getdents64, args);
+    /* Generic userspace character-device proxies (--vdev GUEST:SOCK[:TYPE]). */
+    if (vdev_enabled() && vdev_fd_call(sys_no, a, ret))
+        return 1;
+    /* Generic userspace virtual network & TUN stack (--net-sock PATH). */
+    if (net_stack_enabled() && net_stack_pre_syscall(sys_no, a, ret))
+        return 1;
+    /* R6: loop devices are the payload's (before the guarded ioctl policy). */
+    if (sys_no == __NR_ioctl && mounts_enabled() &&
+        vfs_loop_ioctl(a[0], (unsigned long)a[1], a[2], ret))
+        return 1;
+    return 0;
+}
+
+/* Shared post-processing for getdents64 (merged union view, hidden runtime
+ * FDs, container PID filtering, and recorded owner/mode fixups). */
+static long finish_getdents64(int fd, void *dirp, unsigned long count, long ret)
+{
     if (union_enabled())
         ret = union_getdents(fd, dirp, count, ret);
+    /* A batch holding only filtered FDs or non-container /proc PIDs is read
+     * again: zero means the end of the directory. */
     while (ret > 0) {
         ret = broker_hide_fds(fd, dirp, ret);
         if (ret > 0)
@@ -51,15 +72,18 @@ long svbox_run_getdents64(int fd, void *dirp, unsigned long count)
     return ret;
 }
 
+long svbox_run_getdents64(int fd, void *dirp, unsigned long count)
+{
+    long args[6] = { (long)fd, (long)dirp, (long)count, 0, 0, 0 };
+    long ret = DISPATCH(__NR_getdents64, args);
+    return finish_getdents64(fd, dirp, count, ret);
+}
+
 long svbox_run_ioctl(int fd, unsigned long cmd, unsigned long arg)
 {
     long a[6] = { (long)fd, (long)cmd, (long)arg, 0, 0, 0 };
     long ret = 0;
-    if (vdev_enabled() && vdev_fd_call(__NR_ioctl, a, &ret))
-        return ret;
-    if (net_stack_enabled() && net_stack_pre_syscall(__NR_ioctl, a, &ret))
-        return ret;
-    if (mounts_enabled() && vfs_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
+    if (pre_dispatch_device_hooks(__NR_ioctl, a, &ret))
         return ret;
     return DISPATCH(__NR_ioctl, a);
 }
@@ -114,34 +138,15 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     int named = sys_no == __NR_accept || sys_no == __NR_accept4 ||
         sys_no == __NR_getsockname || sys_no == __NR_getpeername;
     unsigned capacity = named && a[1] && a[2] ? *(unsigned *)a[2] : 0;
-    /* Generic userspace character-device proxies (--vdev GUEST:SOCK[:TYPE]). */
-    if (vdev_enabled() && vdev_fd_call(sys_no, a, &ret))
+
+    if (pre_dispatch_device_hooks(sys_no, a, &ret))
         return ret;
-    /* Generic userspace virtual network & TUN stack (--net-sock PATH). */
-    if (net_stack_enabled() && net_stack_pre_syscall(sys_no, a, &ret))
-        return ret;
-    /* R6: loop devices are the payload's (before the guarded ioctl policy). */
-    if (sys_no == __NR_ioctl && mounts_enabled() && vfs_loop_ioctl(a[0], (unsigned long)a[1], a[2], &ret))
-        return ret;
+
     ret = DISPATCH(sys_no, args);
     if (sys_no == __NR_munmap && ret == 0)
         hook_on_munmap((uintptr_t)a[0], (size_t)a[1]);
-    /* R6: a directory of the merged view lists every layer. */
-    if (sys_no == __NR_getdents64 && union_enabled())
-        ret = union_getdents((int)a[0], (void *)a[1], (unsigned long)a[2], ret);
-    /* A batch holding only filtered FDs or non-container /proc PIDs is read
-     * again: zero means the end of the directory. */
-    while (sys_no == __NR_getdents64 && ret > 0) {
-        ret = broker_hide_fds((int)a[0], (void *)a[1], ret);
-        if (ret > 0)
-            ret = vfs_proc_filter_pids((int)a[0], (void *)a[1], ret);
-        if (ret != 0)
-            break;
-        long again[6] = {a[0], a[1], a[2], a[3], a[4], a[5]};
-        ret = DISPATCH(sys_no, again);
-    }
-    if (sys_no == __NR_getdents64 && ret > 0)
-        owners_fix_getdents((int)a[0], (void *)a[1], ret);
+    if (sys_no == __NR_getdents64)
+        ret = finish_getdents64((int)a[0], (void *)a[1], (unsigned long)a[2], ret);
     /* R6: an openat2 lookup may be the kernel's own (RESOLVE_BENEATH, or
      * passed through): a layer image placeholder is filled all the same. */
     if (sys_no == __NR_openat2 && ret >= 0 && union_enabled()) {
@@ -152,92 +157,14 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
             ret = fill;
         }
     }
-    /* Some SELinux-hardened hosts deny getattr/fstat on memfd inodes (-EACCES),
-     * breaking virtual /proc files and guest memfds. Identify genuine memfds via
-     * F_GET_SEALS and synthesize POSIX stat/statx using lseek(SEEK_END) size. */
-    if (ret == -EACCES || (sys_no == __NR_statx && ret == -EFAULT)) {
-        int mfd = -1;
-        int is_stat = 0, is_statx = 0;
-        void *out_buf = NULL;
-        if (sys_no == __NR_fstat && a[1]) {
-            mfd = (int)a[0];
-            is_stat = 1;
-            out_buf = (void *)a[1];
-        } else if (sys_no == __NR_newfstatat && a[1] && !((const char *)a[1])[0] &&
-                   (a[3] & 0x1000 /* AT_EMPTY_PATH */) && a[0] != -100 /* AT_FDCWD */ && a[2]) {
-            mfd = (int)a[0];
-            is_stat = 1;
-            out_buf = (void *)a[2];
-        } else if (sys_no == __NR_statx && a[1] && !((const char *)a[1])[0] &&
-                   (a[2] & 0x1000 /* AT_EMPTY_PATH */) && a[0] != -100 /* AT_FDCWD */ && a[4]) {
-            mfd = (int)a[0];
-            is_statx = 1;
-            out_buf = (void *)a[4];
-        }
-        if (mfd >= 0 && raw_syscall(__NR_fcntl, mfd, 1034 /* F_GET_SEALS */, 0, 0, 0, 0) >= 0) {
-            long cur = raw_syscall(__NR_lseek, mfd, 0, 1 /* SEEK_CUR */, 0, 0, 0);
-            long sz = 0;
-            if (cur >= 0) {
-                long end = raw_syscall(__NR_lseek, mfd, 0, 2 /* SEEK_END */, 0, 0, 0);
-                if (end >= 0) sz = end;
-                raw_syscall(__NR_lseek, mfd, cur, 0 /* SEEK_SET */, 0, 0, 0);
-            }
-            uint64_t ino = 0x4d46440000000000ULL | (uint32_t)mfd;
-            uint64_t usz = sz > 0 ? (uint64_t)sz : 0ULL;
-            uint64_t blocks = (usz + 511ULL) / 512ULL;
-            if (is_stat) {
-                unsigned char *sb = (unsigned char *)out_buf;
-                memset(sb, 0, 128);
-                uint64_t dev = 1;
-                uint32_t mode = 0100644; /* S_IFREG | 0644 */
-                uint32_t nlink = 1;
-                uint32_t blksize = 4096;
-                memcpy(sb + 0, &dev, 8);
-                memcpy(sb + 8, &ino, 8);
-                memcpy(sb + 16, &mode, 4);
-                memcpy(sb + 20, &nlink, 4);
-                memcpy(sb + 48, &usz, 8);
-                memcpy(sb + 56, &blksize, 4);
-                memcpy(sb + 64, &blocks, 8);
-                ret = 0;
-            } else if (is_statx) {
-                unsigned char *sx = (unsigned char *)out_buf;
-                memset(sx, 0, 256);
-                uint32_t mask = 0x07ffu; /* STATX_BASIC_STATS */
-                uint32_t blksize = 4096;
-                uint32_t nlink = 1;
-                uint16_t mode = 0100644;
-                uint32_t dmin = 1;
-                memcpy(sx + 0, &mask, 4);
-                memcpy(sx + 4, &blksize, 4);
-                memcpy(sx + 16, &nlink, 4);
-                memcpy(sx + 28, &mode, 2);
-                memcpy(sx + 32, &ino, 8);
-                memcpy(sx + 40, &usz, 8);
-                memcpy(sx + 48, &blocks, 8);
-                memcpy(sx + 140, &dmin, 4);
-                ret = 0;
-            }
-        }
-    }
+    platform_fixup_memfd_stat(sys_no, a, &ret);
     if (!ret) {
         fake_ids_stat_owner(sys_no, a);
         if (sys_no == __NR_getsockopt)
             fake_ids_peercred(a);
         owners_stat(sys_no, a); /* R5: recorded owners and modes */
         union_lazy_stat(sys_no, a); /* R6: layer image placeholders */
-        /* HarmonyOS hmdfs reports st_dev == 0, breaking POSIX (st_dev, st_ino)
-         * deduplication in dynamic linkers and tools. */
-        if ((sys_no == __NR_fstat && a[1]) || (sys_no == __NR_newfstatat && a[2])) {
-            uint64_t *dev = (uint64_t *)(sys_no == __NR_fstat ? a[1] : a[2]);
-            if (*dev == 0)
-                *dev = 1;
-        } else if (sys_no == __NR_statx && a[4]) {
-            uint32_t *dmaj = (uint32_t *)((unsigned char *)a[4] + 136);
-            uint32_t *dmin = (uint32_t *)((unsigned char *)a[4] + 140);
-            if (*dmaj == 0 && *dmin == 0)
-                *dmin = 1;
-        }
+        platform_fixup_stat_dev(sys_no, a);
     }
     /* struct utsname: six 65-byte fields; sysname, nodename, release. */
     if (!ret && sys_no == __NR_uname && a[0]) {
@@ -250,7 +177,7 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     }
     if (ret >= 0 && capacity)
         vfs_socket_name(sys_no, sys_no == __NR_accept || sys_no == __NR_accept4 ? ret : a[0],
-                          (void *)a[1], (unsigned *)a[2], capacity);
+                        (void *)a[1], (unsigned *)a[2], capacity);
     /* Container networks: ports of the container's addresses as the guest
      * bound them (net_view.h). */
     if (ret >= 0 && net_enabled()) {
@@ -261,7 +188,8 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
         else if (sys_no == __NR_recvmsg && a[1]) {
             void *msg_name = *(void **)a[1];
             int msg_length = *(int *)((char *)a[1] + 8);
-            if (msg_name && msg_length > 0) net_reverse(msg_name, (unsigned)msg_length);
+            if (msg_name && msg_length > 0)
+                net_reverse(msg_name, (unsigned)msg_length);
         }
     }
     if (ret >= 0 && net_stack_enabled())
