@@ -1,0 +1,186 @@
+/* SPDX-License-Identifier: MIT */
+/* Virtualized procfs/sysfs/ro-map FD guest-path tracking table. */
+#include "vfs_procfs_internal.h"
+
+static long current_id(long number)
+{
+    return raw_syscall(number, 0, 0, 0, 0, 0, 0);
+}
+
+/* ---- Virtualized procfs/sysfs/ro-map FD guest-path tracking ---- */
+#define VFD_MAX 512u
+#define VFD_PATH_MAX 256u
+struct vfd_slot {
+    int fd;
+    uint8_t is_procfs;
+    char path[VFD_PATH_MAX];
+};
+static struct vfd_slot g_vfds[VFD_MAX];
+static unsigned g_vfd_active;
+static struct svbox_sigsafe_lock g_vfd_lock;
+
+static inline void vfd_lock(void)
+{
+    svbox_sigsafe_lock(&g_vfd_lock);
+}
+static inline void vfd_unlock(void)
+{
+    svbox_sigsafe_unlock(&g_vfd_lock);
+}
+
+void vfs_vfd_record(int fd, const char *guest_path)
+{
+    if (fd < 0 || !guest_path || !guest_path[0])
+        return;
+    char norm[VFD_PATH_MAX];
+    if (!strncmp(guest_path, "/proc/self/", 11)) {
+        vfs_proc_format_path(norm, current_id(__NR_getpid), 0);
+        size_t bl = strlen(norm);
+        size_t tl = strlen(guest_path + 10);
+        if (bl + tl < sizeof(norm))
+            memcpy(norm + bl, guest_path + 10, tl + 1);
+    } else if (!strncmp(guest_path, "/proc/thread-self/", 18)) {
+        vfs_proc_format_path(norm, current_id(__NR_getpid), current_id(__NR_gettid));
+        size_t bl = strlen(norm);
+        size_t tl = strlen(guest_path + 17);
+        if (bl + tl < sizeof(norm))
+            memcpy(norm + bl, guest_path + 17, tl + 1);
+    } else {
+        size_t l = strlen(guest_path);
+        if (l >= sizeof(norm)) l = sizeof(norm) - 1;
+        memcpy(norm, guest_path, l);
+        norm[l] = '\0';
+    }
+    uint8_t is_proc = (!strncmp(norm, "/proc/", 6)) ? 1 : 0;
+
+    vfd_lock();
+    int free_idx = -1;
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            g_vfds[i].is_procfs = is_proc;
+            strcpy(g_vfds[i].path, norm);
+            vfd_unlock();
+            return;
+        }
+        if (!g_vfds[i].path[0] && free_idx < 0)
+            free_idx = (int)i;
+    }
+    if (free_idx >= 0) {
+        g_vfds[free_idx].fd = fd;
+        g_vfds[free_idx].is_procfs = is_proc;
+        strcpy(g_vfds[free_idx].path, norm);
+        __atomic_fetch_add(&g_vfd_active, 1u, __ATOMIC_RELEASE);
+    }
+    vfd_unlock();
+}
+
+void vfs_vfd_close(int fd)
+{
+    if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            g_vfds[i].path[0] = '\0';
+            g_vfds[i].fd = -1;
+            __atomic_fetch_sub(&g_vfd_active, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    vfd_unlock();
+}
+
+void vfs_vfd_close_range(unsigned first, unsigned last)
+{
+    if (first > last || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd >= 0 &&
+            (unsigned)g_vfds[i].fd >= first && (unsigned)g_vfds[i].fd <= last) {
+            g_vfds[i].path[0] = '\0';
+            g_vfds[i].fd = -1;
+            __atomic_fetch_sub(&g_vfd_active, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    vfd_unlock();
+}
+
+void vfs_vfd_dup(int oldfd, int newfd)
+{
+    if (oldfd < 0 || newfd < 0 || oldfd == newfd)
+        return;
+    if (!__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    char copy[VFD_PATH_MAX];
+    copy[0] = '\0';
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == oldfd) {
+            strcpy(copy, g_vfds[i].path);
+            break;
+        }
+    }
+    vfd_unlock();
+    if (copy[0])
+        vfs_vfd_record(newfd, copy);
+    else
+        vfs_vfd_close(newfd);
+}
+
+int vfs_vfd_guest_path(int fd, char *out, size_t cap)
+{
+    if (fd < 0 || !out || !cap || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return -1;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            size_t l = strlen(g_vfds[i].path);
+            if (l >= cap) l = cap - 1;
+            memcpy(out, g_vfds[i].path, l);
+            out[l] = '\0';
+            vfd_unlock();
+            return 0;
+        }
+    }
+    vfd_unlock();
+    return -1;
+}
+
+void vfs_vfd_fix_fstat(int fd, void *stat_buf)
+{
+    if (fd < 0 || !stat_buf || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return;
+    int is_proc = 0;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            is_proc = g_vfds[i].is_procfs;
+            break;
+        }
+    }
+    vfd_unlock();
+    if (!is_proc)
+        return;
+    struct stat *st = (struct stat *)stat_buf;
+    st->st_mode = (st->st_mode & ~07777u) | 0444u;
+    st->st_size = 0;
+    st->st_blocks = 0;
+}
+
+int vfs_vfd_is_procfs(int fd)
+{
+    if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return 0;
+    int is_proc = 0;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            is_proc = g_vfds[i].is_procfs;
+            break;
+        }
+    }
+    vfd_unlock();
+    return is_proc;
+}
+

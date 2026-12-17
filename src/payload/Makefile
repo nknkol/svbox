@@ -12,7 +12,7 @@ SRC := $(addprefix logic/, config.c dispatch.c async_io.c bpf_emu.c integrity.c 
 	vdev_core.c vdev_binder.c vdev_compat32.c \
 	clone_notify.c vfs_cache.c vfs_glue.c vfs_walk.c vfs_ops.c vfs_bridge.c \
 	ro_file_map.c hybrid_exec.c \
-	vfs_mounts.c vfs_procfs.c vfs_exec.c vfs_auxv.c \
+	vfs_mounts.c vfs_procfs.c proctab.c vfd_table.c proc_maps.c vfs_exec.c vfs_auxv.c \
 	vm_write_guard.c fs_policy.c fd_runtime.c fd_snapshot.c \
 	fd_handoff.c fd_receive.c fd_table.c fd_clone.c fd_registry.c fd_guard.c \
 	fd_close_queue.c fd_close_exec.c) \
