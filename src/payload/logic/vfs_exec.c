@@ -423,9 +423,21 @@ static size_t uexec_collect_unmaps(struct uexec_unmap *out, size_t cap,
 
 static void uexec_close_cloexec_fds(int keep_elf_fd)
 {
+    /* NOTE: On AArch64, O_DIRECTORY is 040000 while 0200000 is O_DIRECT (which
+     * causes openat("/proc/self/fd", ...) to fail with -EINVAL!). Opening
+     * /proc/self/fd with plain O_RDONLY | O_CLOEXEC works on all architectures. */
     long dfd = uexec_syscall(__NR_openat, AT_FDCWD, (long)"/proc/self/fd",
-                             O_RDONLY | 0200000 /* O_DIRECTORY */ | O_CLOEXEC, 0, 0, 0);
-    if (dfd < 0) return;
+                             O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (dfd < 0) {
+        /* Fallback when /proc is unavailable: scan standard low FD range. */
+        for (int fd = 0; fd < 1024; fd++) {
+            if (fd == keep_elf_fd) continue;
+            long fl = uexec_syscall(__NR_fcntl, fd, F_GETFD, 0, 0, 0, 0);
+            if (fl >= 0 && (fl & FD_CLOEXEC))
+                uexec_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+        }
+        return;
+    }
     struct {
         uint64_t d_ino;
         int64_t  d_off;

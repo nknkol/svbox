@@ -13,6 +13,7 @@
 extern unsigned char _binary_payload_payload_bin_start[];
 extern unsigned char _binary_payload_payload_bin_end[];
 int g_loader_no_inline_patch = 0;
+int g_loader_seccomp_backstop = 0;
 int g_loader_direct_exec_map = 0;
 int g_loader_replace_payload = 0;
 
@@ -200,7 +201,8 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 			z_errx(1, "can't load ELF %s", file);
 		if (!g_loader_no_inline_patch && (prot & PROT_EXEC) &&
 		    install_hook_file(p + off, ph->p_filesz, (void *)payload_entry,
-				      PROT_READ | PROT_WRITE, fd, ph->p_offset) < 0)
+				      PROT_READ | PROT_WRITE, fd, ph->p_offset) < 0 &&
+		    !g_loader_seccomp_backstop)
 			z_errx(1, "cannot place syscall stubs within branch range");
 		if (mprotect_exec(p, size, prot) < 0)
 			z_errx(1, "can't protect a segment of %s", file);

@@ -696,7 +696,18 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	 * is active: hot sync/time/poll/I/O syscalls run natively via seccomp ALLOW
 	 * at their original PCs, while VFS/ioctl/mmap trap cleanly via SIGSYS. */
 	int is_compat32_interp = (has_compat32 && (bf_argv != NULL || opt.binfmt_exec_fd >= 0));
-	g_loader_no_inline_patch = (cfg.seccomp_backstop && (cfg.no_inline_patch_all || is_compat32_interp));
+	int match_no_inline = 0;
+	for (int i = 0; i < cfg.no_inline_patch_count && !match_no_inline; i++) {
+		const char *pfx = cfg.no_inline_patch_prefixes[i];
+		size_t plen = z_strlen(pfx);
+		if (plen > 0 && z_strncmp(cfg.exec_exe, pfx, plen) == 0 &&
+		    (cfg.exec_exe[plen] == '\0' || cfg.exec_exe[plen] == '/' ||
+		     (plen == 1 && pfx[0] == '/')))
+			match_no_inline = 1;
+	}
+	g_loader_seccomp_backstop = cfg.seccomp_backstop;
+	g_loader_no_inline_patch = (cfg.seccomp_backstop &&
+				    (cfg.no_inline_patch_all || is_compat32_interp || match_no_inline));
 	g_loader_direct_exec_map = (cfg.ro_file_map[0] != '\0');
 	hook_set_scratch(cfg.isolate ? NULL : cfg.mount_scratch);
 	/* An isolated child reads the program and interpreter from the FDs the

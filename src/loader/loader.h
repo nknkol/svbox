@@ -100,6 +100,7 @@ extern struct init_vma g_loader_vmas[CONFIG_MAX_INIT_VMAS];
 extern unsigned g_loader_vma_count;
 extern unsigned g_loader_vma_is_interp;
 extern int g_loader_no_inline_patch;
+extern int g_loader_seccomp_backstop;
 extern int g_loader_direct_exec_map;
 extern int g_loader_replace_payload;
 void elf_read_headers(int fd, Elf_Ehdr *ehdr, Elf_Phdr *phdr, const char *file);
