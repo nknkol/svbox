@@ -653,14 +653,84 @@ static bool path_traversal(long number, long a[6])
     }
 }
 
+/* GLib / GDBus / systemd send SOL_SOCKET / SCM_CREDENTIALS with the virtual
+ * uid/gid returned by fake_ids (0/0). Unprivileged kernels reject mismatched
+ * ucred with -EPERM; rewrite SCM_CREDENTIALS to the real host pid/uid/gid. */
+struct guest_cmsghdr {
+    size_t len;
+    int level;
+    int type;
+};
+
+struct guest_ucred {
+    int32_t pid;
+    uint32_t uid;
+    uint32_t gid;
+};
+
+static int rewrite_scm_credentials(struct guest_msghdr *msg,
+                                   unsigned char *cmsg_copy,
+                                   size_t copy_cap)
+{
+    if (!msg->control || msg->control_length < sizeof(struct guest_cmsghdr) ||
+        msg->control_length > copy_cap)
+        return 0;
+    const unsigned char *src = (const unsigned char *)msg->control;
+    size_t n = msg->control_length;
+    int found = 0;
+    size_t off = 0;
+    while (off + sizeof(struct guest_cmsghdr) <= n) {
+        struct guest_cmsghdr ch;
+        memcpy(&ch, src + off, sizeof(ch));
+        if (ch.len < sizeof(struct guest_cmsghdr) || off + ch.len > n)
+            break;
+        if (ch.level == 1 /* SOL_SOCKET */ && ch.type == 2 /* SCM_CREDENTIALS */ &&
+            ch.len >= sizeof(struct guest_cmsghdr) + sizeof(struct guest_ucred)) {
+            found = 1;
+            break;
+        }
+        size_t step = (ch.len + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1);
+        if (step == 0 || step > n - off) break;
+        off += step;
+    }
+    if (!found) return 0;
+
+    memcpy(cmsg_copy, src, n);
+    struct guest_ucred real_cred;
+    real_cred.pid = (int32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    real_cred.uid = (uint32_t)raw_syscall(__NR_getuid, 0, 0, 0, 0, 0, 0);
+    real_cred.gid = (uint32_t)raw_syscall(__NR_getgid, 0, 0, 0, 0, 0, 0);
+
+    off = 0;
+    while (off + sizeof(struct guest_cmsghdr) <= n) {
+        struct guest_cmsghdr ch;
+        memcpy(&ch, cmsg_copy + off, sizeof(ch));
+        if (ch.len < sizeof(struct guest_cmsghdr) || off + ch.len > n)
+            break;
+        if (ch.level == 1 /* SOL_SOCKET */ && ch.type == 2 /* SCM_CREDENTIALS */ &&
+            ch.len >= sizeof(struct guest_cmsghdr) + sizeof(struct guest_ucred)) {
+            memcpy(cmsg_copy + off + sizeof(struct guest_cmsghdr),
+                   &real_cred, sizeof(real_cred));
+        }
+        size_t step = (ch.len + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1);
+        if (step == 0 || step > n - off) break;
+        off += step;
+    }
+    msg->control = cmsg_copy;
+    return 1;
+}
+
 static long socket_address(Bridge *b, long number, long a[6])
 {
     int sending = number == __NR_sendto, message = number == __NR_sendmsg;
     const void *name;
     unsigned long length;
+    unsigned char cmsg_copy[512];
+    int cred_rewritten = 0;
     if (message) {
         if (!a[1]) return raw_syscall(number, a[0], a[1], a[2], 0, 0, 0);
         memcpy(&b->message, (const void *)a[1], sizeof(b->message));
+        cred_rewritten = rewrite_scm_credentials(&b->message, cmsg_copy, sizeof(cmsg_copy));
         name = b->message.name;
         length = (unsigned int)b->message.name_length;
     } else {
@@ -691,17 +761,23 @@ static long socket_address(Bridge *b, long number, long a[6])
         return done == -EADDRINUSE && rc == 1 ? net_v6only_aside(a[0], done) : done;
     }
     size_t prefix = offsetof(struct sockaddr_un, sun_path);
-    if (!name || length <= prefix || length > sizeof(b->address))
+    if (!name || length <= prefix || length > sizeof(b->address)) {
+        if (cred_rewritten) return raw_syscall(number, a[0], (long)&b->message, a[2], 0, 0, 0);
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }
     memset(&b->address, 0, sizeof(b->address));
     memcpy(&b->address, name, length);
-    if (b->address.sun_family != AF_UNIX)
+    if (b->address.sun_family != AF_UNIX) {
+        if (cred_rewritten) return raw_syscall(number, a[0], (long)&b->message, a[2], 0, 0, 0);
         return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }
     if (!b->address.sun_path[0]) {
         /* Abstract AF_UNIX socket: namespace with "\0<abstract_ns>:" when configured. */
         const char *ns = g_payload_config.abstract_ns;
-        if (!ns[0] || length <= prefix + 1)
+        if (!ns[0] || length <= prefix + 1) {
+            if (cred_rewritten) return raw_syscall(number, a[0], (long)&b->message, a[2], 0, 0, 0);
             return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+        }
         size_t ns_len = strlen(ns);
         size_t orig_len = length - prefix - 1;
         size_t max_orig = sizeof(b->address.sun_path) - 1 - ns_len - 1;
