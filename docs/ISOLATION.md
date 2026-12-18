@@ -3,7 +3,7 @@
 ## 目标与威胁模型
 
 进程内拦截（默认与 guarded 构建）对恶意代码不是边界：guest 与 loader/payload 同处一个地址空间，
-可以跳进 payload 的系统调用指令，或改写 payload 的配置与策略（见 [STATUS](STATUS.md) 2026-10-31）。
+可以跳进 payload 的系统调用指令，或改写 payload 的配置与策略（见 [STATUS](archive/STATUS.md) 2026-10-31）。
 
 隔离模式把**文件访问的最终授权**移到 guest 碰不到的进程：
 

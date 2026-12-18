@@ -1,8 +1,8 @@
 # 架构说明
 
-当前版本的总览（2026-12-17，`svbox` 单二进制，payload ABI 34，纯 MIT 许可）。各子系统的设计与验收在专门文档里：隔离模式
-[ISOLATION.md](ISOLATION.md)、Docker/OCI [OCI.md](OCI.md)、并行隔离命名空间设计 [NAMESPACE_PARALLEL_ISOLATION.md](NAMESPACE_PARALLEL_ISOLATION.md)、agent 启动器 `tools/agent/README.md`，
-当前状态与已知限制见 [STATUS.md](STATUS.md) 开头的“当前版本”一节。
+当前版本的总览（2026-12-18，`svbox` 单二进制，payload ABI 34，纯 MIT 许可）。各子系统的设计与验收在专门文档里：隔离模式
+[ISOLATION.md](ISOLATION.md)、Docker/OCI [OCI.md](OCI.md)、性能与零 Seccomp 拦截演进方案 [PERF_AND_INTERCEPT_ROADMAP.md](PERF_AND_INTERCEPT_ROADMAP.md)、并行隔离命名空间设计 [NAMESPACE_PARALLEL_ISOLATION.md](NAMESPACE_PARALLEL_ISOLATION.md)、agent 启动器 `tools/agent/README.md`，
+历史进度归档见 [archive/STATUS.md](archive/STATUS.md)。
 
 ## 设计核心：不依赖特权内核能力
 

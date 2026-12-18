@@ -114,10 +114,12 @@ Run `build/svbox --help` for the complete option reference.
 ### 相关文档
 
 - [架构说明](docs/ARCHITECTURE.md)
-- [当前进度与验收](docs/STATUS.md)
+- [性能、零 Seccomp 拦截与高并发演进方案](docs/PERF_AND_INTERCEPT_ROADMAP.md)
+- [Linux Namespace ABI → 并行 svbox 隔离域设计](docs/NAMESPACE_PARALLEL_ISOLATION.md)
 - [隔离模式设计](docs/ISOLATION.md)
 - [OCI / Docker 兼容设计](docs/OCI.md)
 - [性能数据](docs/BENCHMARKS.md)
+- [历史进度与过程归档](docs/archive/STATUS.md)
 - [Agent 沙盒启动器](tools/agent/README.md)
 
 ## License
