@@ -11,6 +11,7 @@ _start:
     ldr w22, [x19], #4
     mov x8, x22
     mov x0, #71
+    mov x1, #1
     bl hook_entry
     add x20, x22, #1024
     cmp x0, x20
@@ -100,10 +101,50 @@ reentry_resume_current:
 .global integrity_sanitize_sigreturn_mask
 integrity_sanitize_sigreturn_mask:
     ret
+.global prof_flush_exit
+prof_flush_exit:
+    ret
+.global lazy_exec_fix_efault
+lazy_exec_fix_efault:
+    mov x0, #0
+    ret
+.global seccomp_emu_maybe_deliver_trap
+seccomp_emu_maybe_deliver_trap:
+    mov x0, #0
+    ret
+.global integrity_fixup_uc_stack
+integrity_fixup_uc_stack:
+    ret
 .data
+.global g_prof_state
+g_prof_state:
+    .quad 0
+.align 6
+.global g_mem_fastpath
+g_mem_fastpath:
+    .zero 1032
 .global g_offline_svc_fast_io
 g_offline_svc_fast_io:
     .word 0
+.global g_ns_pid_active
+g_ns_pid_active:
+    .word 0
+.global g_fwaitv_multi_active
+g_fwaitv_multi_active:
+    .word 0
+.global g_seccomp_active
+g_seccomp_active:
+    .word 0
+.global g_seccomp_pending_traps
+g_seccomp_pending_traps:
+    .word 0
+.global g_lazy_seg_active
+g_lazy_seg_active:
+    .word 0
+.align 3
+.global g_seccomp_allow_bm
+g_seccomp_allow_bm:
+    .zero 64
 .align 3
 .global g_payload_config
 g_payload_config:

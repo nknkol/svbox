@@ -153,12 +153,12 @@ def main():
                             capture_output=True, text=True, timeout=30)
         assert p3.returncode == 0 and "PACKED_FALLBACK_OK" in p3.stdout, (p3.returncode, p3.stdout, p3.stderr)
 
-        # 4. Zero gap in ±128 MiB WITHOUT --seccomp-backstop -> still fails closed (-ENOMEM)!
+        # 4. Zero gap in ±128 MiB WITHOUT --seccomp-backstop -> Stage 2 BRK #0x5B00 hybrid fallback intercepts cleanly!
         p4 = subprocess.run([str(lib.loader()), "-u", "1234:1234", "--", str(exe), "1"],
                             capture_output=True, text=True, timeout=30)
-        assert p4.returncode != 0 and "errno=12" in p4.stderr, (p4.returncode, p4.stdout, p4.stderr)
+        assert p4.returncode == 0 and "PACKED_FALLBACK_OK" in p4.stdout, (p4.returncode, p4.stdout, p4.stderr)
 
-        print("PASS: stub islands (5000 JIT pool cycles, 64KiB fine-gap scan, 100% --seccomp-backstop fallback, fail-closed without backstop)")
+        print("PASS: stub islands (5000 JIT pool cycles, 64KiB fine-gap scan, --seccomp-backstop and Stage 2 BRK #0x5B00 hybrid fallback)")
 
 
 if __name__ == "__main__":

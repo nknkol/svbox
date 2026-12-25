@@ -58,7 +58,13 @@ check: build
 	$(PYTHON) test/vfs/test_auxv.py
 	$(PYTHON) test/vfs/test_resource_limits.py
 	$(PYTHON) test/vfs/test_jit.py
+	$(PYTHON) test/vfs/test_lazy_brk.py
+	$(PYTHON) test/vfs/test_shared_vfs_cache.py
+	$(PYTHON) test/vfs/test_ns_domain.py
+	$(PYTHON) test/vfs/test_seccomp_emu.py
 	$(PYTHON) test/syscalls/check_dispatch.py
+	$(PYTHON) test/syscalls/check_prof.py
+	$(PYTHON) test/syscalls/check_mem_fastpath.py
 	$(PYTHON) test/syscalls/newer_paths.py
 	$(PYTHON) test/syscalls/check_guard.py
 	$(PYTHON) test/syscalls/check_runtime.py
