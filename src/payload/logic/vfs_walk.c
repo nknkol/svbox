@@ -447,7 +447,7 @@ int vfs_preferred_guest_path(Bridge *b, const char *host, char *guest)
         b->anchor = (struct vfs_open_origin){id, true};
         size_t matched = 0;
         if (observed_guest_path_len(b, host, b->proc_candidate, &matched)) continue;
-        if (found && matched <= best) continue;
+        if (found && matched < best) continue;
         if (vfs_path_visibility(b, b->proc_candidate) == FS_HIDDEN) continue;
         strcpy(guest, b->proc_candidate);
         best = matched;

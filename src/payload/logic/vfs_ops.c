@@ -545,7 +545,12 @@ static long owners_apply_mode(long fd, const char *host, const struct stat *st, 
             raw_syscall(__NR_fchmod, fd, applied, 0, 0, 0, 0);
         if (rc == -EPERM && i < 2) continue;
         if (rc < 0) return rc;
-        owners_chmod_done(st, mode, applied);
+        struct stat after;
+        unsigned actual = applied;
+        if ((host ? host_stat(host, true, &after)
+                  : raw_syscall(__NR_fstat, fd, (long)&after, 0, 0, 0, 0)) == 0)
+            actual = after.st_mode & 07777;
+        owners_chmod_done(st, mode, actual);
         return 0;
     }
     return rc;
