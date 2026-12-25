@@ -15,6 +15,7 @@
 #include "platform.h"
 #include "sigsafe_lock.h"
 #include "fd_runtime.h"
+#include "lazy_exec.h"
 #include "vfs_bridge.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -466,17 +467,25 @@ long host_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
  * keep their flags whatever the guest closes (closefrom loops, dup2 over
  * them): without them no file can be reached. So do the container's mount
  * table and owner database (container_state.h), in every mode. */
+extern int vfs_walk_has_reserved_fds(void);
+extern int vfs_walk_fd_is_reserved(int fd);
+extern int vfs_walk_collect_reserved_fds(int *out, int cap);
+
 static int container_fds(void)
 {
     return g_payload_config.mount_table_fd >= 0 || g_payload_config.owner_db_fd >= 0 ||
-           g_payload_config.proctab_fd >= 0;
+           g_payload_config.proctab_fd >= 0 || g_payload_config.vfs_cache_fd >= 0 ||
+           g_payload_config.ns.pidns_fd >= 0 || lazy_exec_has_reserved_fds() ||
+           vfs_walk_has_reserved_fds();
 }
 static int reserved(long fd)
 {
     if (fd < 0)
         return 0;
     if (fd == g_payload_config.mount_table_fd || fd == g_payload_config.owner_db_fd ||
-        fd == g_payload_config.proctab_fd)
+        fd == g_payload_config.proctab_fd || fd == g_payload_config.vfs_cache_fd ||
+        fd == g_payload_config.ns.pidns_fd || lazy_exec_fd_is_reserved((int)fd) ||
+        vfs_walk_fd_is_reserved((int)fd))
         return 1;
     if (!g_payload_config.isolate)
         return 0;
@@ -509,12 +518,16 @@ static void close_unreserved(unsigned long fd, unsigned flags)
 /* The kernel call on the stretches between the reserved FDs. */
 static long close_range_between(unsigned first, unsigned last, unsigned flags)
 {
-    int held[CHANNELS + 5], count = 0;
+    int held[CHANNELS + 7 + 64 + CONFIG_MOUNT_IDS], count = 0;
     held[count++] = g_payload_config.isolate ? g_payload_config.isolate_fd : -1;
     held[count++] = g_payload_config.isolate ? g_payload_config.loader_fd : -1;
     held[count++] = g_payload_config.mount_table_fd;
     held[count++] = g_payload_config.owner_db_fd;
     held[count++] = g_payload_config.proctab_fd;
+    held[count++] = g_payload_config.vfs_cache_fd;
+    held[count++] = g_payload_config.ns.pidns_fd;
+    count += lazy_exec_collect_reserved_fds(&held[count], 64);
+    count += vfs_walk_collect_reserved_fds(&held[count], CONFIG_MOUNT_IDS);
     for (int i = 0; i < used_channels(); i++) {
         int fd = __atomic_load_n(&channels[i].fd, __ATOMIC_RELAXED);
         if (fd > 0)
@@ -682,7 +695,8 @@ long broker_hide_fds(int fd, void *buffer, long length)
         long number = *name ? 0 : -1;
         for (const char *p = name; *p && number >= 0; p++)
             number = *p >= '0' && *p <= '9' && number < 1 << 20 ? number * 10 + (*p - '0') : -1;
-        if (!((type == 10 /* DT_LNK */ || type == 8 /* DT_REG */) && reserved(number))) {
+        if (!((type == 0 /* DT_UNKNOWN */ || type == 10 /* DT_LNK */ || type == 8 /* DT_REG */) &&
+              reserved(number))) {
             memmove(bytes + kept, bytes + at, size);
             kept += size;
         }

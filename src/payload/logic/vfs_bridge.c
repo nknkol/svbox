@@ -78,6 +78,7 @@ static long bridge_create(Bridge **out)
     b->final_valid = false;
     b->last_map_valid = false;
     b->traverse = false;
+    b->resolve_proc_fd = false;
     b->optimistic_allowed = b->optimistic = b->optimistic_used = b->force_full = false;
     b->hints = NULL;
     b->uv = b->first_uv = NULL;
@@ -658,12 +659,177 @@ long vfs_open_beneath(int dirfd, const char *path, unsigned long flags,
     if (ret < 0) goto close_anchor;
     if (base_mount != target_mount) { ret = -EOPNOTSUPP; goto close_anchor; }
     ret = raw_syscall(__NR_openat, anchor, (long)name, flags, 0, 0, 0);
+    if (ret == -ENOENT && b->union_on && b->final_view && b->host[0])
+        ret = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, flags | O_NOFOLLOW, 0, 0, 0);
     if (trailing && ret == -ENOTDIR) ret = -EOPNOTSUPP;
     if (ret >= 0 && b->anchor.known)
         *origin = (struct vfs_open_origin){target_mount, true};
 close_anchor:
     if (dirfd == AT_FDCWD) raw_syscall(__NR_close, anchor, 0, 0, 0, 0, 0);
 out:
+    bridge_release(b);
+    return ret;
+}
+
+static int join_root_rel(const char *root, const char *rel, char *out, size_t cap)
+{
+    size_t rl = strlen(root), ll = strlen(rel);
+    if (!ll) {
+        if (rl >= cap) return -ENAMETOOLONG;
+        memcpy(out, root, rl + 1);
+        return 0;
+    }
+    int root_is_slash = (rl == 1 && root[0] == '/');
+    size_t need = (root_is_slash ? 1u : rl + 1u) + ll;
+    if (need >= cap) return -ENAMETOOLONG;
+    if (root_is_slash) {
+        out[0] = '/';
+        memcpy(out + 1, rel, ll + 1);
+    } else {
+        memcpy(out, root, rl);
+        out[rl] = '/';
+        memcpy(out + rl + 1, rel, ll + 1);
+    }
+    return 0;
+}
+
+long vfs_open_in_root(int dirfd, const char *path, unsigned long flags, unsigned long mode,
+                      const struct vfs_open_origin *hint, struct vfs_open_origin *origin)
+{
+    if (!origin) return -EINVAL;
+    *origin = (struct vfs_open_origin){0, false};
+    if (!path) return -EFAULT;
+    size_t plen = strnlen(path, PATH_MAX);
+    if (plen == PATH_MAX) return -ENAMETOOLONG;
+    if (!plen) return -ENOENT;
+
+    Bridge *b;
+    long ret = bridge_create(&b);
+    if (ret < 0) return ret;
+
+    long anchor = dirfd;
+    if (dirfd == AT_FDCWD) {
+        anchor = raw_syscall(__NR_openat, AT_FDCWD, (long)".",
+                             O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+        if (anchor < 0) { ret = anchor; goto out_bridge; }
+    }
+    if (hint) { b->anchor = *hint; b->anchor_fd = (int)anchor; }
+    b->traverse = true;
+    ret = vfs_host_fd(b, (int)anchor, b->first_guest);
+    if (dirfd == AT_FDCWD) raw_syscall(__NR_close, anchor, 0, 0, 0, 0, 0);
+    if (ret < 0) goto out_bridge;
+
+    size_t root_len = strlen(b->first_guest);
+    while (root_len > 1 && b->first_guest[root_len - 1] == '/')
+        b->first_guest[--root_len] = '\0';
+
+    char cur_rel[PATH_MAX];
+    char pending[PATH_MAX];
+    char linkbuf[PATH_MAX];
+    cur_rel[0] = '\0';
+    memcpy(pending, path, plen + 1);
+
+    int trailing_slash = (plen > 0 && path[plen - 1] == '/');
+    int symlinks = 0;
+
+    while (pending[0]) {
+        char *p = pending;
+        if (*p == '/') {
+            cur_rel[0] = '\0';
+            while (*p == '/') p++;
+            if (!*p) break;
+        }
+        char *comp = p;
+        while (*p && *p != '/') p++;
+        size_t clen = (size_t)(p - comp);
+        int has_more = (*p == '/');
+        while (*p == '/') p++;
+        char *rest = p;
+        int rest_nonempty = (*rest != '\0');
+
+        if (clen == 1 && comp[0] == '.') {
+            if (rest_nonempty) memmove(pending, rest, strlen(rest) + 1);
+            else pending[0] = '\0';
+            continue;
+        }
+        if (clen == 2 && comp[0] == '.' && comp[1] == '.') {
+            size_t rl = strlen(cur_rel);
+            while (rl > 0 && cur_rel[rl - 1] != '/') rl--;
+            if (rl > 0 && cur_rel[rl - 1] == '/') rl--;
+            cur_rel[rl] = '\0';
+            if (rest_nonempty) memmove(pending, rest, strlen(rest) + 1);
+            else pending[0] = '\0';
+            continue;
+        }
+
+        size_t old_rl = strlen(cur_rel);
+        size_t add_sep = old_rl ? 1u : 0u;
+        if (old_rl + add_sep + clen >= PATH_MAX) { ret = -ENAMETOOLONG; goto out_bridge; }
+        if (add_sep) cur_rel[old_rl] = '/';
+        memcpy(cur_rel + old_rl + add_sep, comp, clen);
+        cur_rel[old_rl + add_sep + clen] = '\0';
+
+        int final_comp = !has_more && !rest_nonempty;
+        int follow = !final_comp ||
+                     (!(flags & O_NOFOLLOW) && !((flags & O_CREAT) && (flags & O_EXCL)));
+        if (follow) {
+            int jrc = join_root_rel(b->first_guest, cur_rel, b->guest, PATH_MAX);
+            if (jrc < 0) { ret = jrc; goto out_bridge; }
+            int mrc = vfs_host_map(b, b->guest, b->host);
+            if (mrc < 0) { ret = mrc; goto out_bridge; }
+            long lret = vfs_host_readlink(b, b->host, linkbuf, PATH_MAX - 1);
+            if (lret >= 0) {
+                if (++symlinks > 40) { ret = -ELOOP; goto out_bridge; }
+                linkbuf[lret] = '\0';
+                /* Roll back this component; absolute targets reset to root. */
+                cur_rel[old_rl] = '\0';
+                if (linkbuf[0] == '/') cur_rel[0] = '\0';
+                size_t rlen = rest_nonempty ? strlen(rest) : 0;
+                int keep_slash = has_more && !rest_nonempty;
+                size_t need = (size_t)lret + (rest_nonempty ? 1u + rlen : (keep_slash ? 1u : 0u));
+                if (need >= PATH_MAX) { ret = -ENAMETOOLONG; goto out_bridge; }
+                if (rest_nonempty) {
+                    /* Shift rest to after linkbuf + '/' inside pending. */
+                    memmove(pending + lret + 1, rest, rlen + 1);
+                    memcpy(pending, linkbuf, (size_t)lret);
+                    pending[lret] = '/';
+                } else {
+                    memcpy(pending, linkbuf, (size_t)lret);
+                    if (keep_slash) {
+                        pending[lret] = '/';
+                        pending[lret + 1] = '\0';
+                    } else {
+                        pending[lret] = '\0';
+                    }
+                }
+                if (final_comp)
+                    trailing_slash = (lret > 0 && linkbuf[lret - 1] == '/');
+                continue;
+            } else if (lret == -ENOENT && (!final_comp || !(flags & O_CREAT))) {
+                ret = -ENOENT;
+                goto out_bridge;
+            }
+        }
+
+        if (rest_nonempty) memmove(pending, rest, strlen(rest) + 1);
+        else pending[0] = '\0';
+    }
+
+    char final_guest[PATH_MAX];
+    ret = join_root_rel(b->first_guest, cur_rel, final_guest, sizeof(final_guest));
+    if (ret < 0) goto out_bridge;
+    if (trailing_slash && cur_rel[0]) {
+        size_t fl = strlen(final_guest);
+        if (fl + 1 >= sizeof(final_guest)) { ret = -ENAMETOOLONG; goto out_bridge; }
+        final_guest[fl] = '/';
+        final_guest[fl + 1] = '\0';
+    }
+    bridge_release(b);
+
+    long open_args[6] = { AT_FDCWD, (long)final_guest, (long)flags, (long)mode, 0, 0 };
+    return vfs_openat(open_args, NULL, origin);
+
+out_bridge:
     bridge_release(b);
     return ret;
 }

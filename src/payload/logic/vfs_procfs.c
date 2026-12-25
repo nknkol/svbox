@@ -3,6 +3,10 @@
  * fd), their cmdline, readlink of /proc names, and the mount tables
  * generated from the R4 table. */
 #include "vfs_procfs_internal.h"
+#include "ns_domain.h"
+#include "seccomp_emu.h"
+#include "fd_runtime.h"
+#include "sysv_ipc.h"
 
 static uint32_t popcount64(uint64_t x);
 
@@ -212,7 +216,8 @@ int vfs_proc_link(void *opaque, char *out, const char *path,
     strcpy(b->proc_guest, path);
     strcat(b->proc_guest, "/");
     strcat(b->proc_guest, component);
-    int keep = fd && g_payload_config.guard != GUARD_READS;
+    int keep = fd && !b->resolve_proc_fd && g_payload_config.guard != GUARD_READS &&
+               !(b->mutation && g_payload_config.guard >= GUARD_PATHS);
     if (keep) {
         strcpy(out, b->proc_guest);
         return FS_LINK_KEEP;
@@ -227,6 +232,22 @@ int vfs_proc_link(void *opaque, char *out, const char *path,
         /* Pipes, sockets and anonymous objects: keep the magic link. */
         strcpy(out, b->proc_guest);
         return FS_LINK_KEEP;
+    }
+    if (fd && pid == current_id(__NR_getpid) && component[0] >= '0' && component[0] <= '9') {
+        int fdn = 0;
+        const char *d = component;
+        while (*d >= '0' && *d <= '9') fdn = fdn * 10 + (*d++ - '0');
+        struct vfs_open_origin orig;
+        if (!*d && fd_runtime_fd_origin(fdn, &orig)) {
+            struct vfs_open_origin saved = b->anchor;
+            b->anchor = orig;
+            int orc = vfs_observed_guest_path(b, out, b->proc_candidate);
+            b->anchor = saved;
+            if (orc == 0) {
+                strcpy(out, b->proc_candidate);
+                return FS_LINK_CANONICALIZE;
+            }
+        }
     }
     rc = vfs_guest_link_target(b, out);
     return rc < 0 ? rc : FS_LINK_CANONICALIZE;
@@ -267,21 +288,23 @@ long vfs_proc_cmdline(Bridge *b, int flags)
 long vfs_proc_readlink(Bridge *b, long a[6])
 {
     if (!a[2]) return -EFAULT;
-    size_t length = strlen(b->guest);
-    while (length > 1 && b->guest[length - 1] == '/') b->guest[--length] = 0;
-    char *slash = b->guest + length;
-    while (slash > b->guest && *slash != '/') slash--;
+    char *pbuf = (compare_paths("/proc", b->guest) == PATH1_IS_PREFIX) ? b->guest : b->host;
+    size_t length = strlen(pbuf);
+    while (length > 1 && pbuf[length - 1] == '/') pbuf[--length] = 0;
+    char *slash = pbuf + length;
+    while (slash > pbuf && *slash != '/') slash--;
     *slash = 0;
     const char *component = slash + 1;
-    Comparison c = compare_paths("/proc", b->guest);
-    int action = vfs_proc_link(b, b->cwd, b->guest, component, c);
-    if (action < 0) return action;
+    Comparison c = compare_paths("/proc", pbuf);
+    int action = vfs_proc_link(b, b->cwd, pbuf, component, c);
+    if (action < 0) { *slash = '/'; return action; }
     long count;
     if (action == FS_LINK_DEFAULT || action == FS_LINK_KEEP) {
         /* Report virtual device or synthesized procfs/sysfs guest paths for
          * /proc/<self>/fd/<N> instead of internal host memfd backing names. */
+        int self_fdn = -1;
         if (component[0] >= '0' && component[0] <= '9') {
-            const char *cur = b->guest;
+            const char *cur = pbuf;
             if (!strncmp(cur, "/proc/", 6)) {
                 cur += 6;
                 long self_pid = current_id(__NR_getpid);
@@ -298,8 +321,10 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                     const char *d = component;
                     while (*d >= '0' && *d <= '9') { fdn = fdn * 10 + (*d++ - '0'); }
                     if (!*d) {
+                        self_fdn = fdn;
                         const char *vg = vdev_enabled() ? vdev_fd_guest_path(fdn) : NULL;
                         if (vg && strlen(vg) < sizeof(b->cwd)) {
+                            *slash = '/';
                             strcpy(b->cwd, vg);
                             count = (long)strlen(b->cwd);
                             if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
@@ -308,6 +333,7 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                         }
                         if (vfs_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
                             if (vfs_vfd_is_procfs(fdn)) {
+                                *slash = '/';
                                 if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
                                     vfs_vfd_close(fdn);
                                     return -ENOENT;
@@ -328,6 +354,7 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                                 ((ro_file_map_lookup(b->cwd, b->proc_guest, PATH_MAX) &&
                                   !strcmp(b->proc_candidate, b->proc_guest)) ||
                                  ro_file_map_reverse(b->proc_candidate, b->proc_guest, PATH_MAX))) {
+                                *slash = '/';
                                 count = (long)strlen(b->cwd);
                                 if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
                                 memcpy((void *)a[2], b->cwd, (size_t)count);
@@ -349,8 +376,21 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                                          sizeof(b->proc_candidate))) {
             strcpy(b->cwd, b->proc_candidate);
         } else {
-            int rc = vfs_guest_link_target(b, b->cwd);
-            if (rc < 0) return rc;
+            int mapped_ok = 0;
+            struct vfs_open_origin orig;
+            if (self_fdn >= 0 && b->cwd[0] == '/' && fd_runtime_fd_origin(self_fdn, &orig)) {
+                struct vfs_open_origin saved = b->anchor;
+                b->anchor = orig;
+                if (vfs_observed_guest_path(b, b->cwd, b->proc_candidate) == 0) {
+                    strcpy(b->cwd, b->proc_candidate);
+                    mapped_ok = 1;
+                }
+                b->anchor = saved;
+            }
+            if (!mapped_ok) {
+                int rc = vfs_guest_link_target(b, b->cwd);
+                if (rc < 0) return rc;
+            }
         }
     }
     count = (long)strlen(b->cwd);
@@ -363,9 +403,14 @@ long vfs_proc_readlink(Bridge *b, long a[6])
  * this view: generated from the table. -ENOENT: the kernel's file. */
 long vfs_proc_mounts(Bridge *b, int flags)
 {
-    if (compare_paths("/proc", b->guest) != PATH1_IS_PREFIX)
+    const char *base = NULL;
+    if (compare_paths("/proc", b->guest) == PATH1_IS_PREFIX)
+        base = b->guest;
+    else if (compare_paths("/proc", b->host) == PATH1_IS_PREFIX)
+        base = b->host;
+    else
         return -ENOENT;
-    const char *cursor = b->guest + strlen("/proc/");
+    const char *cursor = base + strlen("/proc/");
     long pid = 0;
     /* A file of its own on HongMeng, a link to self/mounts on Linux. */
     if (!strcmp(cursor, "mounts")) {
@@ -402,6 +447,134 @@ long vfs_proc_mounts(Bridge *b, int flags)
         return rc;
     }
     return fd;
+}
+
+/* /proc/<self|pid>[/task/<tid>]/fdinfo/<N>: rewrite mnt_id: to match virtual
+ * /proc/self/mountinfo & statx(STATX_MNT_ID) when mount emulation is active. */
+long vfs_proc_fdinfo(Bridge *b, int flags)
+{
+    const char *base = NULL;
+    if (compare_paths("/proc", b->guest) == PATH1_IS_PREFIX)
+        base = b->guest;
+    else if (compare_paths("/proc", b->host) == PATH1_IS_PREFIX)
+        base = b->host;
+    else
+        return -ENOENT;
+    const char *cursor = base + strlen("/proc/");
+    long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long pid = 0;
+    if (!strncmp(cursor, "self/", 5) || !strncmp(cursor, "thread-self/", 12)) {
+        pid = self_pid;
+        cursor = strchr(cursor, '/');
+    } else {
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') pid = pid * 10 + (*cursor++ - '0');
+        if (pid != self_pid && (!ns_pid_active() || ns_pid_vpid_to_real((int32_t)pid) != self_pid))
+            return -ENOENT;
+    }
+    if (!strncmp(cursor, "/task/", 6)) {
+        cursor += 6;
+        if (*cursor < '1' || *cursor > '9') return -ENOENT;
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    }
+    if (strncmp(cursor, "/fdinfo/", 8) != 0)
+        return -ENOENT;
+    cursor += 8;
+    if (*cursor < '0' || *cursor > '9')
+        return -ENOENT;
+    long target_fd = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        target_fd = target_fd * 10 + (*cursor++ - '0');
+        if (target_fd >= 1048576) return -ENOENT;
+    }
+    if (*cursor != '\0')
+        return -ENOENT;
+
+    /* Resolve guest path of target_fd into b->proc_guest (preserving b->guest). */
+    if (vfs_host_fd(b, (int)target_fd, b->proc_guest) != 0)
+        return -ENOENT;
+    size_t mid = 0;
+    if (binding_table_mount_id(&b->table, b->proc_guest, &mid) != 0)
+        return -ENOENT;
+    uint64_t virt_id = vfs_virt_mnt_id(mid);
+
+    long kfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (kfd < 0) return kfd;
+    size_t total = 0;
+    while (total < sizeof(b->proc_data)) {
+        long r = raw_syscall(__NR_read, kfd, (long)(b->proc_data + total),
+                             (long)(sizeof(b->proc_data) - total), 0, 0, 0);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    raw_syscall(__NR_close, kfd, 0, 0, 0, 0, 0);
+
+    long mfd = raw_syscall(__NR_memfd_create, (long)"fdinfo",
+                           (flags & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0, 0, 0, 0, 0);
+    if (mfd < 0) return mfd;
+
+    char mnt_line[48];
+    size_t ml = 0;
+    const char *pfx = "mnt_id:\t";
+    while (pfx[ml]) { mnt_line[ml] = pfx[ml]; ml++; }
+    {
+        char digs[24];
+        int dn = 0;
+        uint64_t v = virt_id;
+        do { digs[dn++] = (char)('0' + (v % 10)); v /= 10; } while (v && dn < 24);
+        while (dn > 0) mnt_line[ml++] = digs[--dn];
+        mnt_line[ml++] = '\n';
+    }
+
+    char out_buf[4096];
+    size_t out_used = 0;
+    int replaced = 0;
+    long rc = 0;
+    size_t pos = 0;
+    while (pos < total && rc >= 0) {
+        size_t nl = pos;
+        while (nl < total && b->proc_data[nl] != '\n') nl++;
+        size_t line_len = (nl < total) ? (nl - pos + 1) : (nl - pos);
+        const char *lp = b->proc_data + pos;
+        const char *src = lp;
+        size_t slen = line_len;
+        if (line_len >= 7 && !strncmp(lp, "mnt_id:", 7)) {
+            src = mnt_line;
+            slen = ml;
+            replaced = 1;
+        }
+        if (out_used + slen > sizeof(out_buf)) {
+            rc = write_all_fd((int)mfd, out_buf, out_used);
+            out_used = 0;
+            if (rc < 0) break;
+        }
+        if (slen <= sizeof(out_buf)) {
+            memcpy(out_buf + out_used, src, slen);
+            out_used += slen;
+        } else {
+            rc = write_all_fd((int)mfd, src, slen);
+        }
+        pos += line_len;
+    }
+    if (rc >= 0 && !replaced) {
+        if (out_used + ml > sizeof(out_buf)) {
+            rc = write_all_fd((int)mfd, out_buf, out_used);
+            out_used = 0;
+        }
+        if (rc >= 0) {
+            memcpy(out_buf + out_used, mnt_line, ml);
+            out_used += ml;
+        }
+    }
+    if (rc >= 0 && out_used > 0)
+        rc = write_all_fd((int)mfd, out_buf, out_used);
+    if (rc >= 0)
+        rc = raw_syscall(__NR_lseek, mfd, 0, 0, 0, 0, 0);
+    if (rc < 0) {
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        return rc;
+    }
+    return mfd;
 }
 
 static size_t append_u32(char *dst, size_t cap, size_t pos, uint32_t v)
@@ -525,15 +698,20 @@ long vfs_proc_status(Bridge *b, int flags)
         int is_cpus_list = (vcpus > 0 && line_len >= 18 && !strncmp(lp, "Cpus_allowed_list:", 18));
         int is_mems_zero = (is_hm && line_len >= 22 && !strncmp(lp, "Mems_allowed:\t00000000", 22));
         int hide_sec = (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys);
+        int emu_sec = (pid == self_pid && (seccomp_emu_mode() != 0 || seccomp_emu_no_new_privs() != 0));
         int is_sigcgt = (hide_sec && line_len >= 7 && !strncmp(lp, "SigCgt:", 7));
         int is_sigign = (hide_sec && line_len >= 7 && !strncmp(lp, "SigIgn:", 7));
-        int is_seccomp = (hide_sec && line_len >= 8 && !strncmp(lp, "Seccomp:", 8));
-        int is_secfilt = (hide_sec && line_len >= 16 && !strncmp(lp, "Seccomp_filters:", 16));
-        int is_nnp = (hide_sec && line_len >= 11 && !strncmp(lp, "NoNewPrivs:", 11));
-        int is_cap_zero = (ids[1] != 0 && line_len >= 7 &&
+        int is_seccomp = ((hide_sec || emu_sec) && line_len >= 8 && !strncmp(lp, "Seccomp:", 8));
+        int is_secfilt = ((hide_sec || emu_sec) && line_len >= 16 && !strncmp(lp, "Seccomp_filters:", 16));
+        int is_nnp = ((hide_sec || emu_sec) && line_len >= 11 && !strncmp(lp, "NoNewPrivs:", 11));
+        int caps_cleared = (ids[1] != 0) ||
+                           (pid == self_pid && g_payload_config.ns.cap_bnd_set &&
+                            g_payload_config.ns.cap_bnd_mask == 0);
+        int is_cap_zero = (caps_cleared && line_len >= 7 &&
                            (!strncmp(lp, "CapInh:", 7) ||
                             !strncmp(lp, "CapPrm:", 7) ||
                             !strncmp(lp, "CapEff:", 7) ||
+                            !strncmp(lp, "CapBnd:", 7) ||
                             !strncmp(lp, "CapAmb:", 7)));
 
         const char *emit_ptr = lp;
@@ -619,13 +797,19 @@ long vfs_proc_status(Bridge *b, int flags)
                     line[llen++] = '\n';
                 }
             } else if (is_seccomp) {
-                const char *s = "Seccomp:\t0\n";
-                llen = strlen(s);
-                memcpy(line, s, llen);
+                int m = (pid == self_pid) ? seccomp_emu_mode() : 0;
+                const char *lbl = "Seccomp:\t";
+                llen = strlen(lbl);
+                memcpy(line, lbl, llen);
+                llen = append_u32(line, sizeof(line) - 2, llen, (uint32_t)m);
+                line[llen++] = '\n';
             } else if (is_nnp) {
-                const char *s = "NoNewPrivs:\t0\n";
-                llen = strlen(s);
-                memcpy(line, s, llen);
+                int nnp = (pid == self_pid) ? seccomp_emu_no_new_privs() : 0;
+                const char *lbl = "NoNewPrivs:\t";
+                llen = strlen(lbl);
+                memcpy(line, lbl, llen);
+                llen = append_u32(line, sizeof(line) - 2, llen, (uint32_t)nnp);
+                line[llen++] = '\n';
             } else if (is_cap_zero) {
                 memcpy(line, lp, 7);
                 const char *z = "\t0000000000000000\n";
@@ -633,9 +817,12 @@ long vfs_proc_status(Bridge *b, int flags)
                 memcpy(line + 7, z, zl);
                 llen = 7 + zl;
             } else {
-                const char *s = "Seccomp_filters:\t0\n";
-                llen = strlen(s);
-                memcpy(line, s, llen);
+                int fc = (pid == self_pid) ? seccomp_emu_filter_count() : 0;
+                const char *lbl = "Seccomp_filters:\t";
+                llen = strlen(lbl);
+                memcpy(line, lbl, llen);
+                llen = append_u32(line, sizeof(line) - 2, llen, (uint32_t)fc);
+                line[llen++] = '\n';
             }
             emit_ptr = line;
             emit_len = llen;
@@ -1331,7 +1518,8 @@ long vfs_proc_fallback(Bridge *b, int flags)
     else {
         const char *nl = proc_net_leaf(b->guest);
         if (nl) {
-            if (!strcmp(nl, "tcp") || !strcmp(nl, "tcp6")) kind = 8;
+            if (!strcmp(nl, "tcp")) kind = 8;
+            else if (!strcmp(nl, "tcp6")) kind = 12;
             else if (!strcmp(nl, "udp") || !strcmp(nl, "udp6")) kind = 9;
             else if (!strcmp(nl, "unix")) kind = 10;
             else if (!strcmp(nl, "arp")) kind = 11;
@@ -1350,7 +1538,7 @@ long vfs_proc_fallback(Bridge *b, int flags)
         __atomic_fetch_or(&g_proc_denied_mask, kbit, __ATOMIC_RELEASE);
     }
 
-    char buf[4096];
+    char buf[8192];
     size_t p = 0;
     const size_t cap = sizeof(buf);
     uint32_t ncpus = g_payload_config.cpu_mask ? popcount64(g_payload_config.cpu_mask) : 1;
@@ -1455,9 +1643,10 @@ long vfs_proc_fallback(Bridge *b, int flags)
         /* Empty readable /proc/modules */
     } else if (kind == 7) {
         p = append_str(buf, cap, p, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
-    } else if (kind == 8) {
+    } else if (kind == 8 || kind == 12) {
         p = append_str(buf, cap, p,
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n");
+        p += svbox_tcp_format_proc(kind == 12 ? 1 : 0, buf + p, cap - p);
     } else if (kind == 9) {
         p = append_str(buf, cap, p,
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops             \n");
@@ -1748,8 +1937,30 @@ long vfs_proc_filter_pids(int fd, void *buffer, long length)
             }
         }
         int keep = 1;
-        if (is_pid_dir)
-            keep = proc_pid_is_container(name, self_pid, loader, loader_len);
+        if (is_pid_dir) {
+            if (ns_pid_active()) {
+                long rpid = 0;
+                for (const char *p = name; *p; p++) rpid = rpid * 10 + (*p - '0');
+                int32_t vp = ns_pid_real_to_vpid((int32_t)rpid);
+                if (vp <= 0) {
+                    keep = 0;
+                } else {
+                    char vbuf[16];
+                    int dc = 0;
+                    unsigned int v = (unsigned int)vp;
+                    do { vbuf[dc++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+                    size_t orig_len = strlen(name);
+                    if ((size_t)dc <= orig_len) {
+                        char *dst = (char *)bytes + at + 19;
+                        for (int k = 0; k < dc; k++)
+                            dst[k] = vbuf[dc - 1 - k];
+                        dst[dc] = '\0';
+                    }
+                }
+            } else {
+                keep = proc_pid_is_container(name, self_pid, loader, loader_len);
+            }
+        }
         if (keep) {
             if (kept != at)
                 memmove(bytes + kept, bytes + at, size);
@@ -1823,6 +2034,8 @@ static void peer_derive_comm(const struct svbox_proc_entry *ent, int has_ent, ch
 long vfs_proc_peer_call(Bridge *b, long number, long a[6], const char *path)
 {
     (void)b;
+    if (g_payload_config.isolate)
+        return -ENOENT;
     if (!path || strncmp(path, "/proc/", 6) != 0)
         return -ENOENT;
     const char *cur = path + 6;

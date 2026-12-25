@@ -110,6 +110,9 @@ bool union_root(struct union_view *u)
     const payload_config_t *cfg = &g_payload_config;
     if (cfg->lower_count <= 0 || !cfg->root[0]) return false;
     u->ro_cacheable = !cfg->isolate;
+    u->ro_upper = u->ro_cacheable &&
+                  cfg->guard >= GUARD_PATHS &&
+                  cfg->mount_access_observe[0] == 'r';
     u->layer[0] = cfg->root;
     u->image[0] = NULL;
     u->count = 1;
@@ -141,6 +144,7 @@ int union_views(struct union_view *views, int max, char (*storage)[CONFIG_MAX_PA
         struct union_view *u = &views[n++];
         u->count = 1 + count;
         u->ro_cacheable = false;
+        u->ro_upper = false;
         u->layer[0] = mounts[i].host;
         u->image[0] = NULL;
         for (int k = 0; k < count; k++) { u->layer[1 + k] = lowers[k]; u->image[1 + k] = NULL; }
@@ -426,18 +430,39 @@ static int walk(const struct union_view *u, const char *rel, struct union_hit *h
         struct vfs_upper_dir_info cur_udir;
         struct stat first_st;
         uint32_t next_mask = 0, child_mask = 0;
+        bool checked_all_plain_lowers = false;
+        uint32_t plain_lower_mask = 0;
         for (int i = 0; i < u->count; i++) {
+            if (i == 1 && u->ro_cacheable && !whiteout && (mask >> 1) != 0) {
+                uint32_t lm = mask >> 1;
+                bool all_plain = true;
+                for (int k = 1; k < u->count; k++) {
+                    if ((lm & (1u << (k - 1))) && u->image[k]) {
+                        all_plain = false;
+                        break;
+                    }
+                }
+                if (all_plain) {
+                    if (vfs_ro_absent_in_all_lowers(lm, rel, next))
+                        break;
+                    checked_all_plain_lowers = true;
+                    plain_lower_mask = lm;
+                }
+            }
             if (!(mask & (1u << i))) continue;
             int rc = join(path, u->layer[i], u->length[i], rel, next, NULL);
             if (rc < 0) return rc;
             struct stat st;
-            if (i > 0 && u->ro_cacheable && !u->image[i]) {
+            if (((i > 0 && u->ro_cacheable) || (i == 0 && u->ro_upper)) && !u->image[i]) {
                 bool has_below_layers = (mask >> (i + 1)) != 0;
+                bool need_wh = has_below_layers || (i == 0 && need_below);
                 char opq_path[PATH_MAX], wh_path[PATH_MAX];
                 const char *opq_p = NULL, *wh_p = NULL;
                 if (has_below_layers) {
                     if (join(opq_path, u->layer[i], u->length[i], rel, next, OPAQUE) == 0)
                         opq_p = opq_path;
+                }
+                if (need_wh) {
                     int wrc = join(wh_path, u->layer[i], u->length[i], rel, start, ".wh.");
                     size_t at = wrc < 0 ? 0 : strlen(wh_path);
                     if (wrc < 0 || at + (next - start) >= PATH_MAX) return -ENAMETOOLONG;
@@ -448,7 +473,7 @@ static int walk(const struct union_view *u, const char *rel, struct union_hit *h
                 bool empty_dir = false, is_opq = false, has_wh = false;
                 int found = vfs_ro_lookup(i, path, rel, next,
                                           has_below_layers && !stop, opq_p,
-                                          has_below_layers, wh_p,
+                                          need_wh, wh_p,
                                           &st, &empty_dir, &is_opq, &has_wh);
                 if (found > 0) {
                     bool is_dir = (st.st_mode & S_IFMT_) == S_IFDIR_;
@@ -458,7 +483,8 @@ static int walk(const struct union_view *u, const char *rel, struct union_hit *h
                         first_st = st;
                         first_has_st = true;
                     }
-                    below = true;
+                    if (i > 0)
+                        below = true;
                     if (!stop) {
                         if (first_dir && is_dir) {
                             next_mask |= 1u << i;
@@ -472,8 +498,11 @@ static int walk(const struct union_view *u, const char *rel, struct union_hit *h
                     }
                     if (stop && (!last || !need_below || below)) break;
                 } else {
-                    if (has_wh)
+                    if (has_wh) {
+                        if (i == 0 && first < 0)
+                            whiteout = true;
                         break;
+                    }
                 }
             } else if (i == 0 && u->ro_cacheable && p_udir_valid &&
                        !vfs_upper_bloom_may_contain(&p_udir, rel + start, next - start)) {
@@ -546,6 +575,8 @@ static int walk(const struct union_view *u, const char *rel, struct union_hit *h
                 }
             }
         }
+        if (checked_all_plain_lowers && !below && !whiteout)
+            vfs_ro_mark_absent_in_all_lowers(plain_lower_mask, rel, next);
         if (defer_upper_opq && (child_mask & ~1u)) {
             if (join(path, u->layer[0], u->length[0], rel, next, OPAQUE) == 0 && exists(path)) {
                 next_mask = 1u;

@@ -22,6 +22,16 @@ static uint32_t make_beq(int delta_words)
 	return 0x54000000u | (((uint32_t)delta_words & 0x7ffffu) << 5);
 }
 
+static uint32_t make_bne(int delta_words)
+{
+	return 0x54000001u | (((uint32_t)delta_words & 0x7ffffu) << 5);
+}
+
+static uint32_t make_tbz_w1_bit0(int delta_words)
+{
+	return 0x36000001u | (((uint32_t)delta_words & 0x3fffu) << 5);
+}
+
 /* Compact stub with BTI landing pad; data starts at STUB_DATA_OFFSET (0xa0). */
 uintptr_t stub_emit(void *slot, uintptr_t payload_addr, uintptr_t return_addr)
 {
@@ -73,16 +83,19 @@ uintptr_t stub_emit(void *slot, uintptr_t payload_addr, uintptr_t return_addr)
 		code[i] = tmpl[i];
 
     /* Route stackless fast-passthrough syscalls (rt_sigreturn=139, exit=93,
-     * futex=98) through the free tail slots (words 32..38) straight to word 16
-     * (svc #0; b return_addr) without touching guest SP. */
+     * and futex=98 waits where (op & 1)==0) through the free tail slots
+     * (words 32..39) straight to word 16 (svc #0; b return_addr) without
+     * touching guest SP. futex wakes (op & 1 != 0) enter entry.S so active
+     * multi-waiter futex_waitv threads wake in 0us. */
     code[1]  = make_branch((uintptr_t)slot + 1 * 4, (uintptr_t)slot + 32 * 4);
     code[32] = 0x71022d1f; /* cmp w8, #0x8b (__NR_rt_sigreturn) */
     code[33] = make_beq(16 - 33);
     code[34] = 0x7101751f; /* cmp w8, #0x5d (__NR_exit) */
     code[35] = make_beq(16 - 35);
     code[36] = 0x7101891f; /* cmp w8, #0x62 (__NR_futex) */
-    code[37] = make_beq(16 - 37);
-    code[38] = make_branch((uintptr_t)slot + 38 * 4, (uintptr_t)slot + 3 * 4);
+    code[37] = make_bne(3 - 37);
+    code[38] = make_tbz_w1_bit0(16 - 38); /* FUTEX_WAIT* -> stackless svc #0 */
+    code[39] = make_branch((uintptr_t)slot + 39 * 4, (uintptr_t)slot + 3 * 4);
 
     /* Separate clone entry restores the original SP before SVC and returns
      * through a stack-independent continuation on either parent/child stack. */

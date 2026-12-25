@@ -255,6 +255,36 @@ SLOW_SYSCALL(__NR_sync_file_range)
 #ifdef __NR_flock
 SLOW_SYSCALL(__NR_flock)
 #endif
+#ifdef __NR_set_robust_list
+SLOW_SYSCALL(__NR_set_robust_list)
+#endif
+#ifdef __NR_get_robust_list
+SLOW_SYSCALL(__NR_get_robust_list)
+#endif
+#ifdef __NR_semget
+SLOW_SYSCALL(__NR_semget)
+#endif
+#ifdef __NR_semctl
+SLOW_SYSCALL(__NR_semctl)
+#endif
+#ifdef __NR_semtimedop
+SLOW_SYSCALL(__NR_semtimedop)
+#endif
+#ifdef __NR_semop
+SLOW_SYSCALL(__NR_semop)
+#endif
+#ifdef __NR_shmget
+SLOW_SYSCALL(__NR_shmget)
+#endif
+#ifdef __NR_shmctl
+SLOW_SYSCALL(__NR_shmctl)
+#endif
+#ifdef __NR_shmat
+SLOW_SYSCALL(__NR_shmat)
+#endif
+#ifdef __NR_shmdt
+SLOW_SYSCALL(__NR_shmdt)
+#endif
 #ifdef __NR_ioctl
 SLOW_SYSCALL(__NR_ioctl)
 #endif
@@ -350,6 +380,9 @@ SLOW_SYSCALL(__NR_io_pgetevents)
 #endif
 #ifdef __NR_bind
 SLOW_SYSCALL(__NR_bind)
+#endif
+#ifdef __NR_listen
+SLOW_SYSCALL(__NR_listen)
 #endif
 #ifdef __NR_connect
 SLOW_SYSCALL(__NR_connect)
@@ -521,6 +554,9 @@ SLOW_SYSCALL(__NR_acct)
 #endif
 #ifdef __NR_reboot
 SLOW_SYSCALL(__NR_reboot)
+#endif
+#ifdef __NR_futex_waitv
+SLOW_SYSCALL(__NR_futex_waitv)
 #endif
 #ifdef __NR_syslog
 SLOW_SYSCALL(__NR_syslog)

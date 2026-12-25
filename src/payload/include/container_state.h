@@ -11,7 +11,9 @@
 #ifndef CONTAINER_STATE_H
 #define CONTAINER_STATE_H
 #include <stdint.h>
+#ifndef _SYS_STAT_H
 #include <asm/stat.h>
+#endif
 #include "config.h"
 
 /* ---- R4: mounts made inside the container ----
@@ -42,7 +44,7 @@ struct mount_entry {
 /* The lowerdirs of an overlay mount (topmost first), by its entry's id; a
  * record whose id no live entry has is free. Kept apart from the entries:
  * every path call copies those. */
-#define MOUNT_OVERLAYS 8
+#define MOUNT_OVERLAYS 64
 struct mount_overlay {
     uint32_t id, count;
     char lower[CONFIG_MAX_LOWERS][CONFIG_MAX_PATH];
@@ -75,6 +77,21 @@ _Static_assert(MOUNT_TABLE_SIZE == CONFIG_MOUNT_TABLE_BYTES, "the loader sizes t
 int mounts_enabled(void);
 uint64_t mounts_version(void);
 int mounts_unshare(void);
+int mounts_cow_unshare(void);
+int mounts_cow_prepare_parent(void);
+void mounts_cow_abort_parent(void);
+int mounts_cow_enter_child(int parent_prepared);
+int mounts_ensure_writable(void);
+void mounts_bump_gen(void);
+long mounts_rebase_root(const char *new_root_guest);
+long mounts_pivot_root(const char *new_root_guest, const char *put_old_rel);
+void mounts_bump_subtree_ids(const char *prefix);
+/* If host_path is the backing host path of any active mount entry (e.g.
+ * bwrap --ro-bind-data creating a temp file, bind-mounting it, and unlinking
+ * the source path), rename it to a hidden sibling and update the mount table
+ * so the mounted destination stays alive like Linux VFS inode pinning.
+ * Returns 1 if pinned (unlink satisfied), 0 if not referenced, <0 on error. */
+int mounts_pin_unlinked_host(const char *host_path);
 /* Copies the used slots (count returned, at most max); free slots have an
  * empty guest. */
 int mounts_snapshot(struct mount_entry *out, int max);

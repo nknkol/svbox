@@ -3,6 +3,7 @@
 #include <ucontext.h>
 #include "loader.h"
 #include "elf_abi.h"
+#include "prof.h"
 
 /* --seccomp-backstop: a seccomp filter traps every syscall that does not
  * come from the loader image or the payload (both at fixed addresses, so
@@ -14,6 +15,7 @@
  * clone cannot run inside a signal handler. */
 static unsigned long g_payload_entry;
 static int g_trap_host_sigsys;
+static struct svbox_prof_state *g_backstop_prof;
 extern char __ehdr_start[], _end[];
 
 static long backstop_call(unsigned long entry, const unsigned long *r)
@@ -120,7 +122,13 @@ static void loader_sigsys_handler(int sig, siginfo_t *si, void *ucontext)
 			}
 			return;
 		}
+		uint64_t t0 = g_backstop_prof ? prof_cntvct() : 0;
 		long ret = backstop_call(g_payload_entry, regs);
+		if (g_backstop_prof) {
+			uint32_t b = (nr < SVBOX_PROF_MAX_NR) ? (uint32_t)nr : SVBOX_PROF_MAX_NR;
+			__atomic_fetch_add(&g_backstop_prof->sigsys_count[b], 1ULL, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&g_backstop_prof->sigsys_ticks[b], prof_cntvct() - t0, __ATOMIC_RELAXED);
+		}
 		regs[0] = (unsigned long)ret;
 		/* rt_sigreturn restores current->blocked from uc->uc_sigmask,
 		 * which would otherwise undo any rt_sigprocmask executed here. */
@@ -476,6 +484,8 @@ static int backstop_filter(int fast_io, int userspace_exec, int managed_arena)
 	for (unsigned i = 0; i < sizeof(cold_allowed) / sizeof(cold_allowed[0]); i++) {
 		if ((userspace_exec || managed_arena) && cold_allowed[i] == 220 /* clone */)
 			continue;
+		if (g_backstop_prof && cold_allowed[i] == 94 /* exit_group */)
+			continue;
 		BPF(0x15, 0, 0, cold_allowed[i]);
 	}
 	int cold_end = n;
@@ -547,6 +557,7 @@ void backstop_install(unsigned long payload_entry, int with_filter,
 {
 	g_payload_entry = payload_entry;
 	g_trap_host_sigsys = trap_host_sigsys;
+	g_backstop_prof = (struct svbox_prof_state *)(uintptr_t)payload_config_of(payload_entry)->prof_state_addr;
 	if (with_filter && g_payload_lo != PAYLOAD_FIXED_BASE)
 		z_errx(1, "seccomp backstop: payload not at its fixed address");
 	/* NODEFER + explicit SA_RESTORER: a guest handler run from here may

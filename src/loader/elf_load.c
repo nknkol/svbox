@@ -16,6 +16,13 @@ int g_loader_no_inline_patch = 0;
 int g_loader_seccomp_backstop = 0;
 int g_loader_direct_exec_map = 0;
 int g_loader_replace_payload = 0;
+int g_loader_ro_exec_policy = 0;
+uint32_t g_loader_lazy_disabled = 0;
+uint32_t g_loader_shared_rx_disabled = 0;
+uint32_t g_loader_lazy_thresh = 1u * 1024u * 1024u;
+uint32_t g_loader_lazy_chunk_shift = 17u;
+struct init_lazy_seg g_loader_lazy_segs[CONFIG_MAX_INIT_LAZY_SEGS];
+unsigned g_loader_lazy_count = 0;
 
 int platform_is_harmonyos(void)
 {
@@ -113,6 +120,75 @@ void elf_read_headers(int fd, Elf_Ehdr *ehdr, Elf_Phdr *phdr, const char *file)
 		z_errx(1, "fixed image below the null guard %s", file);
 }
 
+/* Scan ELF64 section headers to find the page-aligned union [exec_lo, exec_hi)
+ * of all SHF_ALLOC|SHF_EXECINSTR sections overlapping PT_LOAD `ph`.
+ * Returns 1 when valid section headers allow splitting non-executable RO data
+ * (such as .rodata/.eh_frame merged into a --no-rosegment RX PT_LOAD) out of
+ * the PROT_NONE lazy-exec range so kernel copy_from_user() never hits EFAULT. */
+static int elf_find_exec_page_bounds(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *ph,
+				     uint64_t img_size, unsigned long *exec_lo_out,
+				     unsigned long *exec_hi_out)
+{
+	if (ph->p_filesz != ph->p_memsz)
+		return 0;
+	if ((ph->p_offset & (PAGE_SIZE - 1)) != (ph->p_vaddr & (PAGE_SIZE - 1)))
+		return 0;
+	if (!ehdr->e_shoff || ehdr->e_shentsize != 64 || !ehdr->e_shnum || ehdr->e_shnum > 4096)
+		return 0;
+	uint64_t sh_bytes = (uint64_t)ehdr->e_shnum * 64ull;
+	if (ehdr->e_shoff > img_size || sh_bytes > img_size - ehdr->e_shoff)
+		return 0;
+
+	unsigned long ph_lo = ph->p_vaddr;
+	unsigned long ph_hi = ph->p_vaddr + ph->p_memsz;
+	unsigned long seg_lo = TRUNC_PG(ph_lo);
+	unsigned long seg_hi = ROUND_PG(ph_hi);
+	unsigned long min_x = ~0ul, max_x = 0;
+
+	unsigned char batch[64 * 64];
+	uint16_t idx = 0;
+	while (idx < ehdr->e_shnum) {
+		uint16_t chunk = (ehdr->e_shnum - idx > 64u) ? 64u : (uint16_t)(ehdr->e_shnum - idx);
+		size_t bytes = (size_t)chunk * 64u;
+		long n = z_syscall(__NR_pread64, fd, batch, bytes,
+				   (long)(ehdr->e_shoff + (uint64_t)idx * 64ull));
+		if (n != (long)bytes)
+			return 0;
+		for (uint16_t j = 0; j < chunk; j++) {
+			const unsigned char *sh = batch + (size_t)j * 64u;
+			uint64_t flags = 0, addr = 0, sz = 0;
+			z_memcpy(&flags, sh + 8, 8);
+			z_memcpy(&addr, sh + 16, 8);
+			z_memcpy(&sz, sh + 32, 8);
+			/* SHF_ALLOC (0x2) | SHF_EXECINSTR (0x4) */
+			if ((flags & 6ull) != 6ull || !sz || addr + sz < addr)
+				continue;
+			if (addr + sz <= ph_lo || addr >= ph_hi)
+				continue;
+			unsigned long lo = TRUNC_PG(addr < ph_lo ? ph_lo : addr);
+			unsigned long hi = ROUND_PG(addr + sz > ph_hi ? ph_hi : addr + sz);
+			if (lo < min_x) min_x = lo;
+			if (hi > max_x) max_x = hi;
+		}
+		idx += chunk;
+	}
+	if (ehdr->e_entry >= ph_lo && ehdr->e_entry < ph_hi) {
+		unsigned long elo = TRUNC_PG(ehdr->e_entry);
+		unsigned long ehi = ROUND_PG(ehdr->e_entry + 4ul);
+		if (elo < min_x) min_x = elo;
+		if (ehi > max_x) max_x = ehi;
+	}
+	if (min_x >= max_x)
+		return 0;
+	if (min_x < seg_lo) min_x = seg_lo;
+	if (max_x > seg_hi) max_x = seg_hi;
+	if (min_x >= max_x)
+		return 0;
+	*exec_lo_out = min_x;
+	*exec_hi_out = max_x;
+	return 1;
+}
+
 /* Maps a validated image and returns its load bias (0 for a fixed image).
  * Executable segments are anonymous copies (code
  * signing refuses executable file pages), hooked while still writable and
@@ -154,11 +230,14 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 	unsigned long bias = dyn ? (unsigned long)base - minva : 0;
 	struct stat img_st;
 	uint64_t img_dev = 0, img_ino = 0, img_size = 0;
+	int64_t img_mtime_sec = 0, img_mtime_nsec = 0;
 	if (z_syscall(__NR_fstat, fd, &img_st) == 0) {
 		img_dev = (uint64_t)img_st.st_dev;
 		img_ino = (uint64_t)img_st.st_ino;
 		if (img_st.st_size > 0)
 			img_size = (uint64_t)img_st.st_size;
+		z_memcpy(&img_mtime_sec, (const char *)&img_st + 88, 8);
+		z_memcpy(&img_mtime_nsec, (const char *)&img_st + 96, 8);
 	}
 
 	for (int i = 0; i < ehdr->e_phnum; i++) {
@@ -177,6 +256,133 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 		    z_mmap(start, size, prot, MAP_FIXED | MAP_PRIVATE, fd,
 			   (off_t)TRUNC_PG(ph->p_offset)) != (void *)-1)
 			continue;
+		/* Stage 2: demand-paged lazy exec loading for large executable PT_LOAD
+		 * segments. Keep [start, start+size) PROT_NONE, back it with a RO
+		 * file view, pre-reserve adjacent PROT_NONE stub islands, and let the
+		 * payload's SIGSEGV handler copy + patch chunks on demand. */
+		if ((prot & PROT_EXEC) && !g_loader_no_inline_patch &&
+		    !g_loader_lazy_disabled && g_loader_ro_exec_policy == 0 &&
+		    g_loader_lazy_thresh > 0 && size >= g_loader_lazy_thresh &&
+		    g_loader_lazy_count < CONFIG_MAX_INIT_LAZY_SEGS &&
+		    img_size > 0 && ph->p_filesz > 0 &&
+		    ph->p_offset <= img_size && ph->p_filesz <= img_size - ph->p_offset) {
+			unsigned long lo_i = TRUNC_PG(ph->p_vaddr);
+			unsigned long hi_i = ROUND_PG(ph->p_vaddr + ph->p_memsz);
+			int page_disjoint = 1;
+			for (int j = 0; j < ehdr->e_phnum; j++) {
+				if (j == i || phdr[j].p_type != PT_LOAD)
+					continue;
+				unsigned long lo_j = TRUNC_PG(phdr[j].p_vaddr);
+				unsigned long hi_j = ROUND_PG(phdr[j].p_vaddr + phdr[j].p_memsz);
+				if (lo_i < hi_j && hi_i > lo_j) {
+					page_disjoint = 0;
+					break;
+				}
+			}
+			if (page_disjoint) {
+				unsigned long lazy_lo = lo_i;
+				unsigned long lazy_hi = hi_i;
+				unsigned long exec_lo = 0, exec_hi = 0;
+				int split_ok = 0;
+				if (elf_find_exec_page_bounds(fd, ehdr, ph, img_size, &exec_lo, &exec_hi) &&
+				    (exec_lo > lo_i || exec_hi < hi_i)) {
+					unsigned long base_foff = TRUNC_PG(ph->p_offset);
+					int ok_lead = 1, ok_trail = 1;
+					if (exec_lo > lo_i) {
+						ok_lead = (z_mmap((void *)(bias + lo_i), exec_lo - lo_i,
+								  PROT_READ, MAP_FIXED | MAP_PRIVATE, fd,
+								  (off_t)base_foff) != (void *)-1);
+					}
+					if (ok_lead && exec_hi < hi_i) {
+						ok_trail = (z_mmap((void *)(bias + exec_hi), hi_i - exec_hi,
+								   PROT_READ, MAP_FIXED | MAP_PRIVATE, fd,
+								   (off_t)(base_foff + (exec_hi - lo_i))) != (void *)-1);
+					}
+					if (ok_lead && ok_trail) {
+						lazy_lo = exec_lo;
+						lazy_hi = exec_hi;
+						split_ok = 1;
+					} else {
+						/* Roll back any partial RO split back to PROT_NONE. */
+						if (exec_lo > lo_i)
+							z_mmap((void *)(bias + lo_i), exec_lo - lo_i,
+							       PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+						if (exec_hi < hi_i)
+							z_mmap((void *)(bias + exec_hi), hi_i - exec_hi,
+							       PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+					}
+				}
+				unsigned long va_start = split_ok ? ((lazy_lo == lo_i) ? ph->p_vaddr : lazy_lo)
+								  : ph->p_vaddr;
+				unsigned long va_end = ph->p_vaddr + ph->p_filesz;
+				if (split_ok && va_end > lazy_hi)
+					va_end = lazy_hi;
+				unsigned long l_vaddr_off = va_start - lazy_lo;
+				unsigned long l_file_off = ph->p_offset + (va_start - ph->p_vaddr);
+				unsigned long l_filesz = (va_end > va_start) ? (va_end - va_start) : 0;
+				size_t l_size = lazy_hi - lazy_lo;
+				void *l_start = (void *)(bias + lazy_lo);
+				unsigned long pg_rem = l_file_off & (PAGE_SIZE - 1);
+				size_t view_len = ROUND_PG(l_filesz + pg_rem);
+				void *view = l_filesz ? z_mmap(NULL, view_len, PROT_READ, MAP_PRIVATE, fd,
+							       (off_t)TRUNC_PG(l_file_off))
+						      : (void *)-1;
+				if (view != (void *)-1) {
+					struct init_lazy_seg *ls = &g_loader_lazy_segs[g_loader_lazy_count++];
+					z_memset(ls, 0, sizeof(*ls));
+					ls->seg_start = (uint64_t)(uintptr_t)l_start;
+					ls->seg_size = (uint64_t)l_size;
+					ls->vaddr_off = (uint64_t)l_vaddr_off;
+					ls->filesz = (uint64_t)l_filesz;
+					ls->file_off = (uint64_t)l_file_off;
+					ls->view_addr = (uint64_t)(uintptr_t)view;
+					ls->view_len = (uint64_t)view_len;
+					ls->view_pg_rem = (uint64_t)pg_rem;
+					ls->dev = img_dev;
+					ls->ino = img_ino;
+					ls->file_size = img_size;
+					ls->mtime_sec = img_mtime_sec;
+					ls->mtime_nsec = img_mtime_nsec;
+					ls->final_prot = (uint32_t)(prot | PROT_READ);
+					ls->chunk_shift = g_loader_lazy_chunk_shift;
+					ls->shared_rx_fd = -1;
+					if (!g_loader_shared_rx_disabled && !(prot & PROT_WRITE) &&
+					    (l_file_off & (PAGE_SIZE - 1)) == (l_vaddr_off & (PAGE_SIZE - 1))) {
+						void *rxp = z_mmap(NULL, PAGE_SIZE, PROT_READ | PROT_EXEC,
+								   MAP_PRIVATE, fd, (off_t)TRUNC_PG(l_file_off));
+						if (rxp != (void *)-1) {
+							z_munmap(rxp, PAGE_SIZE);
+							long rxfd = z_syscall(__NR_fcntl, fd,
+									      1030 /* F_DUPFD_CLOEXEC */, 930);
+							if (rxfd >= 0)
+								ls->shared_rx_fd = (int32_t)rxfd;
+						}
+					}
+					hook_reserve_lazy_islands((uintptr_t)l_start,
+								  (uintptr_t)l_start + l_size, l_size,
+								  &ls->before_base, &ls->before_size,
+								  &ls->after_base, &ls->after_size);
+					if (g_loader_vma_count < CONFIG_MAX_INIT_VMAS) {
+						struct init_vma *iv = &g_loader_vmas[g_loader_vma_count++];
+						iv->start = (uint64_t)(uintptr_t)start;
+						iv->end = (uint64_t)(uintptr_t)start + (uint64_t)size;
+						iv->file_off = (uint64_t)TRUNC_PG(ph->p_offset);
+						iv->dev = img_dev;
+						iv->ino = img_ino;
+						iv->is_interp = g_loader_vma_is_interp;
+						iv->_pad = 0;
+					}
+					continue;
+				} else if (split_ok) {
+					if (exec_lo > lo_i)
+						z_mmap((void *)(bias + lo_i), exec_lo - lo_i,
+						       PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+					if (exec_hi < hi_i)
+						z_mmap((void *)(bias + exec_hi), hi_i - exec_hi,
+						       PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				}
+			}
+		}
 		unsigned char *p = z_mmap(start, size, PROT_READ | PROT_WRITE,
 					  MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (p == (void *)-1)

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "clone_notify.h"
 #include "host_syscall.h"
+#include "seccomp_emu.h"
 extern long raw_syscall(long, long, long, long, long, long, long);
 
 /* A pin prevents reuse while a reaper inspects immutable fields. Completing
@@ -25,6 +26,7 @@ struct clone_transaction {
     struct clone_return saved;
     struct clone_event event;
     unsigned abandoned;
+    int cow_prepped;
     long child_tid; /* 0 unknown, -1 no child (kernel error), positive known */
 };
 struct clone_pool { struct clone_transaction slots[CLONE_NOTIFY_CAPACITY]; };
@@ -46,6 +48,30 @@ __attribute__((weak)) void payload_stack_clone_finish(unsigned long flags, long 
 /* The shared memory arena (hybrid_exec.c); absent in unit tests. */
 __attribute__((weak)) void hybrid_arena_clone_finish(unsigned long flags, long result)
 { (void)flags; (void)result; }
+/* Runtime profiler (prof.c); absent in unit tests. */
+__attribute__((weak)) void prof_post_fork(void)
+{}
+/* Lazy exec engine (lazy_exec.c); absent in unit tests. */
+__attribute__((weak)) void lazy_exec_post_fork(void)
+{}
+/* Namespace domain engine (ns_domain.c); absent in unit tests. */
+__attribute__((weak)) int ns_domain_prepare_parent(unsigned long ns_flags)
+{ (void)ns_flags; return 0; }
+__attribute__((weak)) void ns_domain_abort_parent(unsigned long ns_flags, int prepared)
+{ (void)ns_flags; (void)prepared; }
+__attribute__((weak)) void ns_domain_enter_child(unsigned long ns_flags, int is_fork)
+{ (void)ns_flags; (void)is_fork; }
+__attribute__((weak)) long ns_pid_clone_parent(unsigned long flags, long real_child_pid)
+{ (void)flags; (void)real_child_pid; return 0; }
+
+/* Read by clone_entry.S: default 1 so standalone unit tests run full notify;
+ * cleared in SVBOX_PR_BOOTSTRAP when no clone hooks need CLONE_THREAD interception. */
+int g_clone_needs_hook = 1;
+
+void clone_notify_set_hook_needed(int needed)
+{
+    __atomic_store_n(&g_clone_needs_hook, needed ? 1 : 0, __ATOMIC_RELEASE);
+}
 
 #include <stddef.h>
 __attribute__((weak)) long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
@@ -231,21 +257,36 @@ __attribute__((weak)) int svbox_userspace_exec_enabled(void)
     return 0;
 }
 
+#define SV_CLONE_NEW_MASK_ 0x7e020080ul
+
 struct clone_prepare clone_entry_prepare(unsigned long saved_x9, unsigned long continuation,
                                          unsigned long flags)
 {
+    unsigned long ns_flags = flags & SV_CLONE_NEW_MASK_;
+    if (ns_flags && (flags & (CLONE_THREAD | CLONE_VM)))
+        return (struct clone_prepare){-EINVAL, flags};
     if (svbox_userspace_exec_enabled() &&
-        (flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
+        (flags & CLONE_VFORK) && !(flags & CLONE_THREAD) && !(flags & CLONE_FS)) {
         flags &= ~(unsigned long)(CLONE_VM | CLONE_VFORK);
     }
     long tx = clone_notify_prepare(saved_x9, continuation, flags);
-    return (struct clone_prepare){tx, flags};
+    if (tx < 0 && tx > -4096)
+        return (struct clone_prepare){tx, flags};
+    struct clone_transaction *tx_ptr = (struct clone_transaction *)tx;
+    tx_ptr->cow_prepped = ns_flags ? ns_domain_prepare_parent(ns_flags) : 0;
+    /* Strip CLONE_NEW* before host kernel svc #0; child enters parallel domain
+     * in clone_notify_finish() using the original flags saved in t->event.flags. */
+    return (struct clone_prepare){tx, flags & ~SV_CLONE_NEW_MASK_};
 }
 
 struct clone_return clone_notify_finish(void *transaction, long result)
 {
     struct clone_transaction *t = transaction;
     struct clone_return saved = t->saved;
+    unsigned long ev_flags = t->event.flags;
+    int cow_prepped = t->cow_prepped;
+    if (result < 0 && cow_prepped)
+        ns_domain_abort_parent(ev_flags & SV_CLONE_NEW_MASK_, 1);
     long child = result < 0 ? -1 : result ? result :
         raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
     /* A failed identity lookup is uncertainty, not proof that no child exists. */
@@ -254,11 +295,46 @@ struct clone_return clone_notify_finish(void *transaction, long result)
         __atomic_compare_exchange_n(&t->child_tid, &unknown, child, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
-    broker_clone_finish(t->event.flags, result);
-    payload_stack_clone_finish(t->event.flags, result);
-    hybrid_arena_clone_finish(t->event.flags, result);
+    broker_clone_finish(ev_flags, result);
+    payload_stack_clone_finish(ev_flags, result);
+    hybrid_arena_clone_finish(ev_flags, result);
+    if (result == 0 && !(ev_flags & CLONE_VM)) {
+        lazy_exec_post_fork();
+        prof_post_fork();
+        seccomp_emu_post_fork();
+        ns_domain_enter_child(ev_flags & SV_CLONE_NEW_MASK_, 1 | (cow_prepped ? 2 : 0));
+    }
     clone_observer_finish(&t->event, result);
     release(t, result < 0 ? PARENT_DONE | CHILD_DONE :
                result ? PARENT_DONE : CHILD_DONE, 0);
+    return saved;
+}
+
+struct clone_return clone_entry_finish(void *transaction, long result, unsigned long *saved_regs)
+{
+    struct clone_transaction *t = transaction;
+    unsigned long ev_flags = t->event.flags;
+    struct clone_return saved = clone_notify_finish(transaction, result);
+    if (!saved_regs)
+        return saved;
+    if (result > 0) {
+        long vp = ns_pid_clone_parent(ev_flags, result);
+        if (vp > 0) {
+            saved_regs[0] = (unsigned long)vp;
+            if ((ev_flags & 0x00100000ul /* CLONE_PARENT_SETTID */) && saved_regs[2])
+                __atomic_store_n((int32_t *)(uintptr_t)saved_regs[2], (int32_t)vp, __ATOMIC_RELEASE);
+            if ((ev_flags & 0x01000000ul /* CLONE_CHILD_SETTID */) && (ev_flags & CLONE_VM) && saved_regs[4])
+                __atomic_store_n((int32_t *)(uintptr_t)saved_regs[4], (int32_t)vp, __ATOMIC_RELEASE);
+        }
+    } else if (result == 0) {
+        extern long ns_pid_clone_child_tid(void);
+        long vt = ns_pid_clone_child_tid();
+        if (vt > 0) {
+            if ((ev_flags & CLONE_THREAD) && (ev_flags & 0x00100000ul /* CLONE_PARENT_SETTID */) && saved_regs[2])
+                __atomic_store_n((int32_t *)(uintptr_t)saved_regs[2], (int32_t)vt, __ATOMIC_RELEASE);
+            if ((ev_flags & 0x01000000ul /* CLONE_CHILD_SETTID */) && saved_regs[4])
+                __atomic_store_n((int32_t *)(uintptr_t)saved_regs[4], (int32_t)vt, __ATOMIC_RELEASE);
+        }
+    }
     return saved;
 }

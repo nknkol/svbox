@@ -26,6 +26,15 @@ long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off);
 void svbox_internal_munmap(void *addr, size_t len);
 /* Reclaim pooled stub-island pages associated with an unmapped code range. */
 void hook_on_munmap(uintptr_t addr, size_t len);
+/* Verified-clean JIT RX cache (skips redundant rescan when no PROT_WRITE intervened). */
+int  hook_rx_cache_check(uintptr_t addr, size_t len);
+void hook_rx_cache_add(uintptr_t addr, size_t len);
+void hook_rx_cache_invalidate(uintptr_t addr, size_t len);
+/* Untouched PROT_NONE anonymous reservation tracker (avoids faulting in never-written
+ * zero pages when V8/JIT commits PROT_NONE -> RWX/RX via mprotect). */
+void hook_zero_anon_add(uintptr_t addr, size_t len);
+void hook_zero_anon_remove(uintptr_t addr, size_t len);
+int  hook_zero_anon_consume(uintptr_t addr, size_t len);
 
 /* Track file-backed executable mappings copied into anonymous pages so
  * /proc/self/maps and /proc/self/smaps report their original paths/offsets. */

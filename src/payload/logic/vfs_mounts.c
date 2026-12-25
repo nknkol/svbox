@@ -2,6 +2,8 @@
 /* PRoot path backend, mounts: the R4 mount table (mount, umount2), tmpfs,
  * R6 overlay and emulated loop devices, /proc/filesystems. */
 #include "vfs_bridge_internal.h"
+#include "ns_domain.h"
+#include "fd_runtime.h"
 
 /* ---- R4: mount, umount2 and the /proc mount tables (docs/OCI.md) ----
  * A mount changes the shared table every process of the container reads
@@ -538,6 +540,102 @@ static long overlay_mount(Bridge *b, const char *guest, const char *source, cons
     return mounts_add_overlay(e, (const char (*)[CONFIG_MAX_PATH])lowers[first], count - first, NULL);
 }
 
+struct bind_overlay_scratch {
+    char orig_lowers[CONFIG_MAX_LOWERS][CONFIG_MAX_PATH];
+    char sub_lowers[CONFIG_MAX_LOWERS][CONFIG_MAX_PATH];
+    char img[CONFIG_MAX_PATH];
+    char cand[CONFIG_MAX_PATH];
+};
+
+static long add_bind_entry(Bridge *b, struct mount_entry *e, int from, const char *source_guest,
+                           bool is_dir)
+{
+    bool from_overlay = (from >= 0 && from < b->mount_count && b->mounts[from].kind == MOUNT_OVERLAY);
+    bool from_root_union = (from < 0 && b->union_on && b->root_union && b->view_count > 0 &&
+                            b->final_view == &b->views[0]);
+    if (is_dir && (from_overlay || from_root_union)) {
+        const char *m_guest = from_overlay ? b->mounts[from].guest : "/";
+        const char *m_host = from_overlay ? b->mounts[from].host : b->views[0].layer[0];
+        size_t mlen = strlen(m_guest);
+        if (from_overlay && !strcmp(m_guest, source_guest)) {
+            strcpy(e->host, m_host);
+            e->id = b->mounts[from].id;
+            long rc = mounts_add_overlay(e, NULL, 0, NULL);
+            if (rc == 0)
+                return 0;
+            /* Fallback to plain bind if overlay slots are exhausted. */
+            e->id = 0;
+            e->kind = MOUNT_BIND;
+            return mounts_add(e);
+        }
+        const char *sub = NULL;
+        if (!from_overlay) {
+            sub = (!strcmp(source_guest, "/")) ? "" : source_guest;
+        } else if (mlen < strlen(source_guest) && source_guest[mlen] == '/') {
+            sub = source_guest + mlen;
+        }
+        if (sub) {
+            size_t sublen = strlen(sub);
+            struct bind_overlay_scratch *sc =
+                (struct bind_overlay_scratch *)vfs_scratch_alloc(sizeof(*sc));
+            if ((unsigned long)sc < (unsigned long)-4095) {
+                int nl = 0;
+                if (from_overlay) {
+                    nl = mounts_overlay_lowers(b->mounts[from].id, sc->orig_lowers,
+                                               CONFIG_MAX_LOWERS, sc->img);
+                } else {
+                    for (int k = 1; k < b->views[0].count && nl < CONFIG_MAX_LOWERS; k++)
+                        strcpy(sc->orig_lowers[nl++], b->views[0].layer[k]);
+                }
+                int sub_cnt = 0;
+                struct stat dst;
+                bool has_upper = false;
+                size_t ulen = strlen(m_host);
+                while (ulen > 1 && m_host[ulen - 1] == '/') ulen--;
+                if (ulen + sublen < CONFIG_MAX_PATH) {
+                    memcpy(sc->cand, m_host, ulen);
+                    memcpy(sc->cand + ulen, sub, sublen + 1);
+                    if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)sc->cand, (long)&dst, 0, 0, 0) == 0 &&
+                        (dst.st_mode & S_IFMT) == S_IFDIR)
+                        has_upper = true;
+                }
+                for (int k = 0; k < nl && sub_cnt < CONFIG_MAX_LOWERS; k++) {
+                    size_t ll = strlen(sc->orig_lowers[k]);
+                    while (ll > 1 && sc->orig_lowers[k][ll - 1] == '/') ll--;
+                    if (ll + sublen < CONFIG_MAX_PATH) {
+                        char lcand[CONFIG_MAX_PATH];
+                        memcpy(lcand, sc->orig_lowers[k], ll);
+                        memcpy(lcand + ll, sub, sublen + 1);
+                        if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)lcand, (long)&dst, 0, 0, 0) == 0 &&
+                            (dst.st_mode & S_IFMT) == S_IFDIR)
+                            strcpy(sc->sub_lowers[sub_cnt++], lcand);
+                    }
+                }
+                long rc = -1;
+                if (has_upper && sub_cnt > 0) {
+                    strcpy(e->host, sc->cand);
+                    rc = mounts_add_overlay(e, (const char (*)[CONFIG_MAX_PATH])sc->sub_lowers, sub_cnt, NULL);
+                } else if (!has_upper && sub_cnt >= 2) {
+                    strcpy(e->host, sc->sub_lowers[0]);
+                    rc = mounts_add_overlay(e, (const char (*)[CONFIG_MAX_PATH])(sc->sub_lowers + 1),
+                                            sub_cnt - 1, NULL);
+                } else if (!has_upper && sub_cnt == 1) {
+                    /* Subdirectory exists solely in one lower layer: bind that real host
+                     * directory directly instead of the non-existent upper alias path. */
+                    strcpy(e->host, sc->sub_lowers[0]);
+                } else if (has_upper) {
+                    strcpy(e->host, sc->cand);
+                }
+                vfs_scratch_free(sc, sizeof(*sc));
+                if (rc == 0)
+                    return 0;
+            }
+        }
+    }
+    e->kind = MOUNT_BIND;
+    return mounts_add(e);
+}
+
 long vfs_mount_call(Bridge *b, long a[6])
 {
     const char *source = (const char *)a[0], *target = (const char *)a[1];
@@ -549,6 +647,7 @@ long vfs_mount_call(Bridge *b, long a[6])
         (source && !guest_string(source, PATH_MAX)) || (data && !guest_string(data, 4096)))
         return -EFAULT;
     b->optimistic_allowed = false;
+    b->resolve_proc_fd = true;
     long ret = vfs_resolve(b, AT_FDCWD, target, true);
     if (ret < 0)
         return ret;
@@ -568,11 +667,28 @@ long vfs_mount_call(Bridge *b, long a[6])
     if (flags & MS_REMOUNT_) {
         int slot = mounts_find(b->mounts, b->mount_count, guest);
         if (slot < 0) {
-            /* The root and the configured binds cannot change. */
+            /* Monotonic tightening on '/' or configured binds is allowed
+             * (needed by bwrap --ro-bind / / and --remount-ro); escalating
+             * from read-only to read-write remains forbidden. */
             size_t id;
             if (binding_table_mount_id(&b->table, guest, &id) < 0) return -EINVAL;
             const char *at = id ? b->table.entries[id - 1].guest : "/";
-            return strcmp(at, guest) ? -EINVAL : -EPERM;
+            if (strcmp(at, guest)) return -EINVAL;
+            if (id <= (size_t)g_payload_config.bind_count &&
+                g_payload_config.mount_access_observe[0] &&
+                g_payload_config.guard >= GUARD_PATHS) {
+                char cur = g_payload_config.mount_access_observe[id];
+                if (per_mount & MS_RDONLY_) {
+                    if (cur == 'w') {
+                        g_payload_config.mount_access_observe[id] = 'r';
+                        mounts_bump_gen();
+                        vfs_dentry_invalidate();
+                    }
+                    return 0;
+                }
+                return (cur == 'r' || cur == 'd') ? -EPERM : 0;
+            }
+            return 0;
         }
         uint32_t access = b->mounts[slot].access;
         /* Read-only can always be added; taking it away needs the source's
@@ -580,7 +696,9 @@ long vfs_mount_call(Bridge *b, long a[6])
         if (per_mount & MS_RDONLY_) access = cap_access(access, MS_RDONLY_);
         else if (access == 'r' && !(b->mounts[slot].flags & MS_RDONLY_)) access = 'r';
         else if (access == 'r') access = b->mounts[slot].kind == MOUNT_BIND ? access : 'w';
-        return mounts_set_flags(guest, (uint32_t)per_mount, access);
+        ret = mounts_set_flags(guest, (uint32_t)per_mount, access);
+        if (ret == 0) vfs_dentry_invalidate();
+        return ret;
     }
     if (flags & MS_MOVE_) {
         if (!source) return -EFAULT;
@@ -591,7 +709,9 @@ long vfs_mount_call(Bridge *b, long a[6])
         if (!strcmp(b->guest, guest)) return 0;
         Comparison c = compare_paths(b->guest, guest);
         if (c == PATH1_IS_PREFIX) return -ELOOP;
-        return mounts_move(b->guest, guest);
+        ret = mounts_move(b->guest, guest);
+        if (ret == 0) vfs_dentry_invalidate();
+        return ret;
     }
     if (flags & MS_BIND_) {
         if (!source) return -EFAULT;
@@ -602,10 +722,12 @@ long vfs_mount_call(Bridge *b, long a[6])
         ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st, 0, 0, 0);
         if (ret < 0) return ret;
         memset(e, 0, sizeof(*e)); /* resolution may use the same scratch */
-        if (((st.st_mode & S_IFMT) == S_IFDIR) != ((target_st.st_mode & S_IFMT) == S_IFDIR))
+        bool is_dir = (st.st_mode & S_IFMT) == S_IFDIR;
+        if (is_dir != ((target_st.st_mode & S_IFMT) == S_IFDIR))
             return -ENOTDIR;
-        /* R6: a bind of the merged view is merged too (named by the upper). */
-        if (b->union_on && vfs_bridge_alias(b, b->host, b->union_named)) strcpy(b->host, b->union_named);
+        /* R6: a bind of a merged directory is merged too (named by the upper);
+         * a single file bind must keep its real lower host path directly. */
+        if (is_dir && b->union_on && vfs_bridge_alias(b, b->host, b->union_named)) strcpy(b->host, b->union_named);
         if (strlen(b->host) >= CONFIG_MAX_PATH) return -ENAMETOOLONG;
         strcpy(e->host, b->host);
         strcpy(e->guest, guest);
@@ -628,38 +750,103 @@ long vfs_mount_call(Bridge *b, long a[6])
         }
         char *source_guest = b->first_host; /* the source, canonical */
         strcpy(source_guest, b->guest);
-        ret = mounts_add(e);
-        if (ret < 0 || !(flags & MS_REC_))
+        ret = add_bind_entry(b, e, from, source_guest, is_dir);
+        if (ret < 0 || !(flags & MS_REC_)) {
+            if (ret == 0) vfs_dentry_invalidate();
             return ret;
-        /* --rbind: the mounts below the source appear below the target. */
+        }
+        /* --rbind: the mounts below the source appear below the target.
+         * Add configured binds in ascending path-length order (parents before
+         * children regardless of CLI -v order so parent binds never shadow
+         * nested child binds in mounts_hidden()), then dynamic mounts in
+         * ascending id order. */
         size_t slen = strlen(source_guest), glen = strlen(guest);
-        for (size_t i = 0; i < b->table.count; i++) {
-            const PathBinding *p = &b->table.entries[i];
-            if (p->guest == UNMOUNTED || compare_paths(source_guest, p->guest) != PATH1_IS_PREFIX)
-                continue;
+        size_t bc = (size_t)g_payload_config.bind_count;
+        uint8_t added_bind[CONFIG_MAX_BINDS];
+        memset(added_bind, 0, sizeof(added_bind));
+        for (;;) {
+            int best_b = -1;
+            size_t best_len = (size_t)-1;
+            for (size_t i = 0; i < bc && i < b->table.count; i++) {
+                if (added_bind[i]) continue;
+                const PathBinding *p = &b->table.entries[i];
+                if (p->guest == UNMOUNTED || compare_paths(source_guest, p->guest) != PATH1_IS_PREFIX)
+                    continue;
+                size_t pl = strlen(p->guest);
+                if (best_b < 0 || pl < best_len) {
+                    best_b = (int)i;
+                    best_len = pl;
+                }
+            }
+            if (best_b < 0)
+                break;
+            added_bind[best_b] = 1;
+            const PathBinding *p = &b->table.entries[best_b];
             const char *rest = p->guest + (slen == 1 ? 0 : slen);
             if (glen + strlen(rest) >= CONFIG_MAX_PATH || strlen(p->host) >= CONFIG_MAX_PATH)
                 return -ENAMETOOLONG;
             struct mount_entry *sub = e;
+            memset(sub, 0, sizeof(*sub));
             strcpy(sub->guest, guest);
             strcat(sub->guest, rest);
             strcpy(sub->host, p->host);
+            sub->kind = MOUNT_BIND;
+            sub->flags = (uint32_t)per_mount;
             sub->access = cap_access(mount_access_of(b, p->guest), flags);
-            if (i >= (size_t)g_payload_config.bind_count) {
-                const struct mount_entry *m = &b->mounts[i - (size_t)g_payload_config.bind_count];
-                memcpy(sub->source, m->source, sizeof(sub->source));
-                memcpy(sub->fstype, m->fstype, sizeof(sub->fstype));
-                sub->flags = m->flags | (uint32_t)per_mount;
-            } else {
-                const char *name = mounts_fs_name(p->host);
-                memset(sub->fstype, 0, sizeof(sub->fstype));
-                memset(sub->source, 0, sizeof(sub->source));
-                strncpy(sub->fstype, name, sizeof(sub->fstype) - 1);
-                strncpy(sub->source, name, sizeof(sub->source) - 1);
-            }
+            const char *name = mounts_fs_name(p->host);
+            strncpy(sub->fstype, name, sizeof(sub->fstype) - 1);
+            strncpy(sub->source, name, sizeof(sub->source) - 1);
             ret = mounts_add(sub);
             if (ret < 0) return ret;
         }
+        uint32_t last_id = 0;
+        for (;;) {
+            int best = -1;
+            uint32_t best_id = 0;
+            for (size_t i = bc; i < b->table.count; i++) {
+                const PathBinding *p = &b->table.entries[i];
+                if (p->guest == UNMOUNTED || compare_paths(source_guest, p->guest) != PATH1_IS_PREFIX)
+                    continue;
+                const struct mount_entry *m = &b->mounts[i - bc];
+                if (m->id <= last_id)
+                    continue;
+                if (best < 0 || m->id < best_id) {
+                    best = (int)i;
+                    best_id = m->id;
+                }
+            }
+            if (best < 0)
+                break;
+            last_id = best_id;
+            const PathBinding *p = &b->table.entries[best];
+            const struct mount_entry *m = &b->mounts[(size_t)best - bc];
+            const char *rest = p->guest + (slen == 1 ? 0 : slen);
+            if (glen + strlen(rest) >= CONFIG_MAX_PATH || strlen(p->host) >= CONFIG_MAX_PATH)
+                return -ENAMETOOLONG;
+            struct mount_entry *sub = e;
+            memset(sub, 0, sizeof(*sub));
+            strcpy(sub->guest, guest);
+            strcat(sub->guest, rest);
+            strcpy(sub->host, m->kind == MOUNT_OVERLAY ? m->host : p->host);
+            sub->kind = MOUNT_BIND;
+            sub->access = cap_access(mount_access_of(b, p->guest), flags);
+            memcpy(sub->source, m->source, sizeof(sub->source));
+            memcpy(sub->fstype, m->fstype, sizeof(sub->fstype));
+            sub->flags = m->flags | (uint32_t)per_mount;
+            if (m->kind == MOUNT_OVERLAY) {
+                sub->id = m->id;
+                ret = mounts_add_overlay(sub, NULL, 0, NULL);
+                if (ret < 0) {
+                    sub->id = 0;
+                    sub->kind = MOUNT_BIND;
+                    ret = mounts_add(sub);
+                }
+            } else {
+                ret = mounts_add(sub);
+            }
+            if (ret < 0) return ret;
+        }
+        vfs_dentry_invalidate();
         return 0;
     }
     if (flags & MS_PROPAGATION_)
@@ -702,7 +889,9 @@ long vfs_mount_call(Bridge *b, long a[6])
     e->flags = (uint32_t)per_mount;
     e->access = cap_access(mount_access_of(b, guest) == 'd' ? 'd' : host ? mount_access_of(b, guest) : 'w',
                            flags);
-    return mounts_add(e);
+    ret = mounts_add(e);
+    if (ret == 0) vfs_dentry_invalidate();
+    return ret;
 }
 
 long vfs_umount_call(Bridge *b, long a[6])
@@ -714,10 +903,15 @@ long vfs_umount_call(Bridge *b, long a[6])
     if (!guest_string(target, PATH_MAX))
         return -EFAULT;
     b->optimistic_allowed = false;
+    b->resolve_proc_fd = true;
     long ret = vfs_resolve(b, AT_FDCWD, target, !(flags & 8));
     if (ret < 0)
         return ret;
     if (mounts_find(b->mounts, b->mount_count, b->guest) < 0) {
+        if (ns_domain_consume_pivot_old_root(b->guest, (flags & 2) != 0)) {
+            vfs_dentry_invalidate();
+            return 0;
+        }
         size_t id;
         if (binding_table_mount_id(&b->table, b->guest, &id) < 0) return -EINVAL;
         const char *at = id ? b->table.entries[id - 1].guest : "/";
@@ -728,7 +922,10 @@ long vfs_umount_call(Bridge *b, long a[6])
     if (slot >= 0) memcpy(source, b->mounts[slot].source, sizeof(source));
     source[sizeof(source) - 1] = 0;
     ret = mounts_remove(b->guest, (flags & 2) != 0);
-    if (!ret) loop_unmounted(source);
+    if (!ret) {
+        loop_unmounted(source);
+        vfs_dentry_invalidate();
+    }
     return ret;
 }
 
@@ -760,4 +957,351 @@ long vfs_proc_filesystems(Bridge *b, int flags)
         return rc;
     }
     return fd;
+}
+
+static void strip_trailing_dot_slash(char *p)
+{
+    size_t n = strlen(p);
+    for (;;) {
+        while (n > 1 && p[n - 1] == '/')
+            p[--n] = '\0';
+        if (n >= 2 && p[n - 2] == '/' && p[n - 1] == '.') {
+            n -= (n == 2) ? 1 : 2;
+            p[n] = '\0';
+            continue;
+        }
+        break;
+    }
+}
+
+static long rebase_vfs_root(Bridge *b, const char *new_guest_in, const char *new_host_in,
+                            const char *put_old_rel)
+{
+    if (!new_guest_in || !new_host_in || !new_host_in[0])
+        return -EINVAL;
+    if (strlen(new_guest_in) >= CONFIG_MAX_PATH || strlen(new_host_in) >= CONFIG_MAX_PATH)
+        return -ENAMETOOLONG;
+    char new_guest[CONFIG_MAX_PATH], new_host[CONFIG_MAX_PATH];
+    strcpy(new_guest, new_guest_in);
+    strcpy(new_host, new_host_in);
+    strip_trailing_dot_slash(new_guest);
+    strip_trailing_dot_slash(new_host);
+    if (!strcmp(new_guest, "/"))
+        return 0;
+
+    payload_config_t *cfg = &g_payload_config;
+    size_t rlen = strlen(new_guest);
+    while (rlen > 1 && new_guest[rlen - 1] == '/')
+        rlen--;
+
+    /* Capture the effective access mode of the new root BEFORE mutating binds/mounts. */
+    uint32_t new_root_acc = mount_access_of(b, new_guest);
+    int nr_slot = mounts_find(b->mounts, b->mount_count, new_guest);
+    size_t mid = 0;
+    int from_bind_or_mount = (binding_table_mount_id(&b->table, new_guest, &mid) == 0 && mid > 0);
+
+    if (nr_slot >= 0 && b->mounts[nr_slot].kind == MOUNT_OVERLAY) {
+        char img[CONFIG_MAX_PATH];
+        strcpy(cfg->root, b->mounts[nr_slot].host);
+        int nl = mounts_overlay_lowers(b->mounts[nr_slot].id, cfg->lower, CONFIG_MAX_LOWERS, img);
+        cfg->lower_count = nl;
+        for (int i = 0; i < CONFIG_MAX_LOWERS; i++)
+            cfg->lower_image[i][0] = '\0';
+        if (img[0] && nl > 0)
+            strcpy(cfg->lower_image[nl - 1], img);
+    } else if (cfg->lower_count > 0 && cfg->root[0] && !from_bind_or_mount) {
+        char cand[CONFIG_MAX_PATH];
+        size_t o_len = strlen(cfg->root);
+        while (o_len > 1 && cfg->root[o_len - 1] == '/') o_len--;
+        struct stat st;
+        if (o_len + rlen < CONFIG_MAX_PATH) {
+            memcpy(cand, cfg->root, o_len);
+            memcpy(cand + o_len, new_guest, rlen);
+            cand[o_len + rlen] = '\0';
+            if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)cand, (long)&st, 0, 0, 0) == 0 &&
+                (st.st_mode & S_IFMT) == S_IFDIR)
+                strcpy(cfg->root, cand);
+            else
+                strcpy(cfg->root, new_host);
+        } else {
+            strcpy(cfg->root, new_host);
+        }
+        int kept = 0;
+        for (int i = 0; i < cfg->lower_count && i < CONFIG_MAX_LOWERS; i++) {
+            size_t ll = strlen(cfg->lower[i]);
+            while (ll > 1 && cfg->lower[i][ll - 1] == '/') ll--;
+            if (ll + rlen < CONFIG_MAX_PATH) {
+                memcpy(cand, cfg->lower[i], ll);
+                memcpy(cand + ll, new_guest, rlen);
+                cand[ll + rlen] = '\0';
+                if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)cand, (long)&st, 0, 0, 0) == 0 &&
+                    (st.st_mode & S_IFMT) == S_IFDIR) {
+                    strcpy(cfg->lower[kept], cand);
+                    if (kept != i)
+                        memcpy(cfg->lower_image[kept], cfg->lower_image[i], CONFIG_MAX_PATH);
+                    kept++;
+                }
+            }
+        }
+        cfg->lower_count = kept;
+    } else {
+        strcpy(cfg->root, new_host);
+        cfg->lower_count = 0;
+    }
+
+    int kept_binds = 0;
+    int has_obs = cfg->mount_access_observe[0] != '\0';
+    int nr_is_dyn = (mounts_find(b->mounts, b->mount_count, new_guest) >= 0);
+    char new_obs[CONFIG_MAX_BINDS + 2];
+    if (has_obs)
+        new_obs[0] = (char)new_root_acc;
+    for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+        const char *g = cfg->binds[i].src;
+        if (!nr_is_dyn && !strncmp(g, new_guest, rlen) && g[rlen] == '/') {
+            if (kept_binds != i)
+                cfg->binds[kept_binds] = cfg->binds[i];
+            size_t rest_len = strlen(g + rlen);
+            memmove(cfg->binds[kept_binds].src, g + rlen, rest_len + 1);
+            cfg->binds[kept_binds].fold = 0;
+            if (has_obs)
+                new_obs[kept_binds + 1] = cfg->mount_access_observe[i + 1];
+            kept_binds++;
+        }
+    }
+    cfg->bind_count = kept_binds;
+    if (has_obs) {
+        new_obs[kept_binds + 1] = '\0';
+        memcpy(cfg->mount_access_observe, new_obs, (size_t)kept_binds + 2);
+    }
+
+    if (mounts_enabled())
+        mounts_pivot_root(new_guest, put_old_rel);
+    cfg->mode = CONFIG_MODE_CONTAINER;
+    mounts_bump_gen();
+    vfs_dentry_invalidate();
+    fd_runtime_on_root_rebase();
+    return 0;
+}
+
+long vfs_chroot_call(Bridge *b, long a[6])
+{
+    const char *path = (const char *)a[0];
+    if (!guest_string(path, PATH_MAX))
+        return -EFAULT;
+    if (!fake_ids_capable(18 /* CAP_SYS_CHROOT */) && !g_payload_config.ns.user_caps_granted)
+        return -EPERM;
+    b->optimistic_allowed = false;
+    long ret = vfs_resolve(b, AT_FDCWD, path, true);
+    if (ret < 0)
+        return ret;
+    struct stat st;
+    ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st, 0, 0, 0);
+    if (ret < 0)
+        return ret;
+    if ((st.st_mode & S_IFMT) != S_IFDIR)
+        return -ENOTDIR;
+    char nr_guest[CONFIG_MAX_PATH], nr_host[CONFIG_MAX_PATH];
+    if (strlen(b->guest) >= CONFIG_MAX_PATH || strlen(b->host) >= CONFIG_MAX_PATH)
+        return -ENAMETOOLONG;
+    strcpy(nr_guest, b->guest);
+    strcpy(nr_host, b->host);
+    return rebase_vfs_root(b, nr_guest, nr_host, NULL);
+}
+
+struct pivot_saved {
+    char old_root_host[CONFIG_MAX_PATH];
+    uint32_t old_root_acc;
+    int old_lower_count;
+    char old_lowers[CONFIG_MAX_LOWERS][CONFIG_MAX_PATH];
+    int old_bind_count;
+    struct {
+        char guest[CONFIG_MAX_PATH];
+        char host[CONFIG_MAX_PATH];
+        uint32_t access;
+    } old_binds[CONFIG_MAX_BINDS];
+};
+
+long vfs_pivot_root_call(Bridge *b, long a[6])
+{
+    const char *new_root = (const char *)a[0];
+    const char *put_old = (const char *)a[1];
+    if (!guest_string(new_root, PATH_MAX) || !guest_string(put_old, PATH_MAX))
+        return -EFAULT;
+    if (!fake_ids_capable(21 /* CAP_SYS_ADMIN */) &&
+        !g_payload_config.ns.user_caps_granted &&
+        !(g_payload_config.ns.active_mask & SV_CLONE_NEWNS))
+        return -EPERM;
+
+    b->optimistic_allowed = false;
+    long ret = vfs_resolve(b, AT_FDCWD, new_root, true);
+    if (ret < 0)
+        return ret;
+    struct stat st;
+    ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st, 0, 0, 0);
+    if (ret < 0)
+        return ret;
+    if ((st.st_mode & S_IFMT) != S_IFDIR)
+        return -ENOTDIR;
+    if (strlen(b->guest) >= CONFIG_MAX_PATH || strlen(b->host) >= CONFIG_MAX_PATH)
+        return -ENAMETOOLONG;
+    char nr_guest[CONFIG_MAX_PATH], nr_host[CONFIG_MAX_PATH];
+    strcpy(nr_guest, b->guest);
+    strcpy(nr_host, b->host);
+
+    ret = vfs_resolve(b, AT_FDCWD, put_old, true);
+    if (ret < 0)
+        return ret;
+    ret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st, 0, 0, 0);
+    if (ret < 0)
+        return ret;
+    if ((st.st_mode & S_IFMT) != S_IFDIR)
+        return -ENOTDIR;
+    if (strlen(b->guest) >= CONFIG_MAX_PATH)
+        return -ENAMETOOLONG;
+    char po_guest[CONFIG_MAX_PATH];
+    strcpy(po_guest, b->guest);
+
+    /* Idiom 1: pivot_root(".", ".") -> rebase root and mark virtual old root pending detach. */
+    if (!strcmp(nr_guest, po_guest)) {
+        ret = rebase_vfs_root(b, nr_guest, nr_host, NULL);
+        if (ret < 0)
+            return ret;
+        ns_domain_set_pivot_old_root();
+        raw_syscall(__NR_chdir, (long)g_payload_config.root, 0, 0, 0, 0, 0);
+        return 0;
+    }
+
+    /* Idiom 2: pivot_root(new_root, put_old) with put_old strictly inside new_root. */
+    size_t nr_len = strlen(nr_guest);
+    while (nr_len > 1 && nr_guest[nr_len - 1] == '/') nr_len--;
+    const char *rel_put_old = NULL;
+    if (nr_len == 1 && nr_guest[0] == '/') {
+        rel_put_old = po_guest;
+    } else if (!strncmp(po_guest, nr_guest, nr_len) && po_guest[nr_len] == '/') {
+        rel_put_old = po_guest + nr_len;
+    } else {
+        return -EINVAL;
+    }
+    size_t po_len = strlen(rel_put_old);
+    while (po_len > 1 && rel_put_old[po_len - 1] == '/') po_len--;
+
+    struct pivot_saved *sv = (struct pivot_saved *)vfs_scratch_alloc(sizeof(*sv));
+    if ((unsigned long)sv >= (unsigned long)-4095)
+        return -ENOMEM;
+    memset(sv, 0, sizeof(*sv));
+    payload_config_t *cfg = &g_payload_config;
+    strcpy(sv->old_root_host, cfg->root[0] ? cfg->root : "/");
+    sv->old_root_acc = mount_access_of(b, "/");
+    sv->old_lower_count = cfg->lower_count;
+    for (int i = 0; i < cfg->lower_count && i < CONFIG_MAX_LOWERS; i++)
+        strcpy(sv->old_lowers[i], cfg->lower[i]);
+
+    /* Capture old-root configured binds so they can be promoted as dynamic
+     * mounts under rel_put_old. When nr_guest is itself a dynamic mount
+     * (e.g. bwrap mounting a staging tmpfs on /tmp before pivot_root), any
+     * configured bind at/under nr_guest was stacked underneath it and belongs
+     * to the old root — detaching nr_dyn_slot uncovers it at rel_put_old. */
+    int nr_dyn_slot = mounts_find(b->mounts, b->mount_count, nr_guest);
+    int has_obs = (cfg->mount_access_observe[0] != '\0' && cfg->guard >= GUARD_PATHS);
+    for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+        const char *g = cfg->binds[i].src;
+        if (nr_dyn_slot < 0 && !strncmp(g, nr_guest, nr_len) &&
+            (g[nr_len] == '/' || g[nr_len] == '\0'))
+            continue;
+        int hidden = 0;
+        for (int j = 0; j < b->mount_count; j++) {
+            if (j == nr_dyn_slot || !b->mounts[j].guest[0])
+                continue;
+            if (compare_paths(b->mounts[j].guest, g) == PATH1_IS_PREFIX ||
+                !strcmp(b->mounts[j].guest, g)) {
+                hidden = 1;
+                break;
+            }
+        }
+        if (hidden)
+            continue;
+        size_t glen = strlen(g);
+        if (po_len + glen >= CONFIG_MAX_PATH)
+            continue;
+        int k = sv->old_bind_count++;
+        memcpy(sv->old_binds[k].guest, rel_put_old, po_len);
+        memcpy(sv->old_binds[k].guest + po_len, g, glen + 1);
+        strcpy(sv->old_binds[k].host, cfg->binds[i].dst);
+        if (has_obs) {
+            char c = cfg->mount_access_observe[i + 1];
+            sv->old_binds[k].access = (c == 'r' || c == 'd') ? (uint32_t)c : 'w';
+        } else {
+            sv->old_binds[k].access = 'w';
+        }
+    }
+
+    ret = rebase_vfs_root(b, nr_guest, nr_host, rel_put_old);
+    if (ret < 0) {
+        vfs_scratch_free(sv, sizeof(*sv));
+        return ret;
+    }
+    ret = mounts_ensure_writable();
+    if (ret < 0) {
+        vfs_scratch_free(sv, sizeof(*sv));
+        return ret;
+    }
+    struct mount_entry e;
+    memset(&e, 0, sizeof(e));
+    strcpy(e.guest, rel_put_old);
+    strcpy(e.host, sv->old_root_host);
+    const char *fsn = mounts_fs_name(sv->old_root_host);
+    strncpy(e.fstype, fsn, sizeof(e.fstype) - 1);
+    strncpy(e.source, "/dev/root", sizeof(e.source) - 1);
+    e.kind = MOUNT_BIND;
+    e.flags = (sv->old_root_acc == 'r') ? (uint32_t)MS_RDONLY_ : 0u;
+    e.access = sv->old_root_acc;
+    if (sv->old_lower_count > 0)
+        ret = mounts_add_overlay(&e, (const char (*)[CONFIG_MAX_PATH])sv->old_lowers,
+                                 sv->old_lower_count, NULL);
+    else
+        ret = mounts_add(&e);
+    if (ret < 0) {
+        vfs_scratch_free(sv, sizeof(*sv));
+        return ret;
+    }
+
+    /* Mount promoted old binds above rel_put_old in ascending guest path-length
+     * order (parents before children regardless of CLI -v order so a parent
+     * bind like /home/user never gets a higher mount id than /home/user/Host),
+     * then bump moved dynamic mounts above them for exact stacking & MNT_DETACH. */
+    uint8_t added_old[CONFIG_MAX_BINDS];
+    memset(added_old, 0, sizeof(added_old));
+    for (;;) {
+        int best_i = -1;
+        size_t best_len = (size_t)-1;
+        for (int i = 0; i < sv->old_bind_count; i++) {
+            if (added_old[i]) continue;
+            size_t gl = strlen(sv->old_binds[i].guest);
+            if (best_i < 0 || gl < best_len) {
+                best_i = i;
+                best_len = gl;
+            }
+        }
+        if (best_i < 0)
+            break;
+        added_old[best_i] = 1;
+        memset(&e, 0, sizeof(e));
+        strcpy(e.guest, sv->old_binds[best_i].guest);
+        strcpy(e.host, sv->old_binds[best_i].host);
+        const char *bfsn = mounts_fs_name(e.host);
+        strncpy(e.fstype, bfsn, sizeof(e.fstype) - 1);
+        strncpy(e.source, bfsn, sizeof(e.source) - 1);
+        e.kind = MOUNT_BIND;
+        e.flags = (sv->old_binds[best_i].access == 'r') ? (uint32_t)MS_RDONLY_ : 0u;
+        e.access = sv->old_binds[best_i].access;
+        long brc = mounts_add(&e);
+        if (brc < 0)
+            break;
+    }
+    mounts_bump_subtree_ids(rel_put_old);
+    vfs_scratch_free(sv, sizeof(*sv));
+
+    raw_syscall(__NR_chdir, (long)g_payload_config.root, 0, 0, 0, 0, 0);
+    vfs_dentry_invalidate();
+    return 0;
 }

@@ -103,6 +103,13 @@ extern int g_loader_no_inline_patch;
 extern int g_loader_seccomp_backstop;
 extern int g_loader_direct_exec_map;
 extern int g_loader_replace_payload;
+extern int g_loader_ro_exec_policy;
+extern uint32_t g_loader_lazy_disabled;
+extern uint32_t g_loader_shared_rx_disabled;
+extern uint32_t g_loader_lazy_thresh;
+extern uint32_t g_loader_lazy_chunk_shift;
+extern struct init_lazy_seg g_loader_lazy_segs[CONFIG_MAX_INIT_LAZY_SEGS];
+extern unsigned g_loader_lazy_count;
 void elf_read_headers(int fd, Elf_Ehdr *ehdr, Elf_Phdr *phdr, const char *file);
 unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 			     unsigned long payload_entry, const char *file);
@@ -115,8 +122,14 @@ void hook_set_scratch(const char *scratch_dir);
 void hook_release_cache(void);
 long install_hook_file(void *target_base, size_t target_size, void *payload_entry, int prot,
 		       int fd, unsigned long file_off);
+void hook_reserve_lazy_islands(uintptr_t seg_lo, uintptr_t seg_hi, size_t seg_size,
+			       uint64_t *before_base, uint64_t *before_size,
+			       uint64_t *after_base, uint64_t *after_size);
 extern uint64_t g_loader_islands[64][2];
 extern unsigned g_loader_island_count;
+extern uint64_t g_loader_brk_buf;
+extern uint32_t g_loader_brk_count;
+extern uint32_t g_loader_brk_bytes;
 
 /* signals.c */
 typedef void (*signal_handler_t)(int, siginfo_t *, void *);

@@ -31,9 +31,6 @@ FD_UNSUPPORTED(__NR_fspick)
 #ifdef __NR_open_by_handle_at
 FD_UNSUPPORTED(__NR_open_by_handle_at)
 #endif
-#ifdef __NR_seccomp
-FD_UNSUPPORTED(__NR_seccomp)
-#endif
 #ifdef __NR_io_uring_setup
 FD_UNSUPPORTED(__NR_io_uring_setup)
 #endif

@@ -91,6 +91,7 @@ typedef struct {
     /* The final lstat of a followed resolution found no symlink: that is
      * the stat result for the same host path (saves one host walk). */
     bool final_valid;
+    bool final_symlink_followed;
     /* final_stat describes the object b->host names (checked before the
      * guarded walk rewrites b->host; the walk pins that same inode). */
     bool final_match;
@@ -103,6 +104,7 @@ typedef struct {
     char last_map_host[PATH_MAX];
     /* Isolation mode: every host lookup is a round trip to the broker. */
     bool optimistic_allowed, optimistic, optimistic_used, force_full;
+    bool resolve_proc_fd;
     const struct link_hints *hints;
     /* Guarded modes: walked parent directory descriptors. */
     bool secure;
@@ -177,6 +179,10 @@ int vfs_union_fd(Bridge *b, int fd);
 bool vfs_lexical_path(const char *path);
 int vfs_resolve(Bridge *b, int dirfd, const char *path, bool follow);
 void vfs_dentry_invalidate(void);
+int vfs_walk_has_reserved_fds(void);
+int vfs_walk_fd_is_reserved(int fd);
+int vfs_walk_collect_reserved_fds(int *out, int cap);
+void vfs_walk_close_mount_roots(void);
 
 /* ro_file_map.c */
 int ro_file_map_lookup(const char *guest, char *host_out, size_t cap);
@@ -188,18 +194,22 @@ int ro_file_map_lookup_by_fd(int fd, const char *guest_path, char *host_out, siz
 
 /* vfs_ops.c */
 long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *origin);
+uint64_t vfs_virt_mnt_id(size_t mid);
 
 /* vfs_mounts.c */
 int vfs_loop_device(const char *guest);
 long vfs_loop_path_call(long number, long a[6], int device);
 long vfs_mount_call(Bridge *b, long a[6]);
 long vfs_umount_call(Bridge *b, long a[6]);
+long vfs_chroot_call(Bridge *b, long a[6]);
+long vfs_pivot_root_call(Bridge *b, long a[6]);
 long vfs_proc_filesystems(Bridge *b, int flags);
 
 /* vfs_procfs.c */
 long vfs_proc_cmdline(Bridge *b, int flags);
 int vfs_proc_link(void *opaque, char *out, const char *path, const char *component, Comparison comparison);
 long vfs_proc_mounts(Bridge *b, int flags);
+long vfs_proc_fdinfo(Bridge *b, int flags);
 long vfs_proc_status(Bridge *b, int flags);
 long vfs_proc_cgroup(Bridge *b, int flags);
 long vfs_proc_environ(Bridge *b, int flags);
@@ -213,6 +223,8 @@ long vfs_proc_readlink(Bridge *b, long a[6]);
 long vfs_proc_peer_call(Bridge *b, long number, long a[6], const char *path);
 int vfs_proc_map_files_guard(Bridge *b, long number, long a[6], long *out_rc);
 void vfs_vfd_record(int fd, const char *guest_path);
+void vfs_vfd_record_ns(int fd, const char *guest_path, uint8_t ns_kind);
+uint8_t vfs_vfd_ns_kind(int fd);
 int vfs_vfd_guest_path(int fd, char *out, size_t cap);
 
 #endif

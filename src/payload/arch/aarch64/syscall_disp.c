@@ -12,11 +12,16 @@
 #include "net_view.h"
 #include "net_stack.h"
 #include "fake_ids.h"
+#include "sysv_ipc.h"
 #include "host_syscall.h"
 #include "fd_runtime.h"
 #include "hook_runtime.h"
+#define PAYLOAD_BUILD 1
 #include "platform.h"
+#include "prof.h"
 #include "vdev.h"
+#include "ns_domain.h"
+#include "seccomp_emu.h"
 
 static inline long dispatch_call(long n, long args[6])
 {
@@ -29,7 +34,7 @@ static inline long dispatch_call(long n, long args[6])
 typedef struct {
     unsigned long regs[30]; /* x0 - x29 */
     unsigned long lr;       /* x30 */
-    unsigned long _pad;
+    unsigned long guest_pc; /* explicit guest svc_pc+4 (BRK path) or 0 (stub LR) */
 } pt_regs;
 
 long raw_syscall(long sys_no, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -42,6 +47,9 @@ static int pre_dispatch_device_hooks(long sys_no, long a[6], long *ret)
         return 1;
     /* Generic userspace virtual network & TUN stack (--net-sock PATH). */
     if (net_stack_enabled() && net_stack_pre_syscall(sys_no, a, ret))
+        return 1;
+    /* Stage 4B: virtual NETLINK_ROUTE loopback setup under CLONE_NEWNET. */
+    if (ns_net_active() && ns_net_rtnl_syscall(sys_no, a, ret))
         return 1;
     /* R6: loop devices are the payload's (before the guarded ioctl policy). */
     if (sys_no == __NR_ioctl && mounts_enabled() &&
@@ -90,7 +98,20 @@ long svbox_run_ioctl(int fd, unsigned long cmd, unsigned long arg)
 
 /* Runs on a payload stack (payload_stack.c), with regs (the saved general
  * registers) on the guest's. */
+static long syscall_dispatcher_body(long sys_no, pt_regs *regs);
+
 long syscall_dispatcher(long sys_no, pt_regs *regs)
+{
+    if (__builtin_expect(prof_enabled(), 0)) {
+        uint64_t t0 = prof_cntvct();
+        long ret = syscall_dispatcher_body(sys_no, regs);
+        prof_record_slow(sys_no, prof_cntvct() - t0);
+        return ret;
+    }
+    return syscall_dispatcher_body(sys_no, regs);
+}
+
+static long syscall_dispatcher_body(long sys_no, pt_regs *regs)
 {
     long *a = (long *)regs->regs;
     /* A thread unmapping the stack it entered on (musl's __unmapself: munmap
@@ -105,6 +126,14 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     /* The backends may rewrite their copy; the saved registers stay. */
     long args[6] = {a[0], a[1], a[2], a[3], a[4], a[5]};
     long ret;
+
+    if (__builtin_expect(__atomic_load_n(&g_seccomp_active, __ATOMIC_ACQUIRE) != 0, 0)) {
+        uintptr_t guest_ip = regs->guest_pc
+            ? (uintptr_t)regs->guest_pc
+            : seccomp_emu_stub_ret_pc((uintptr_t)regs->lr);
+        if (seccomp_emu_eval(sys_no, regs->regs, guest_ip, &ret))
+            return ret;
+    }
 
     if (sys_no >= __NR_setxattrat && sys_no <= __NR_file_setattr)
         return -ENOSYS; /* Untranslated newer path calls (syscall_nums.h). */
@@ -166,12 +195,16 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
         union_lazy_stat(sys_no, a); /* R6: layer image placeholders */
         platform_fixup_stat_dev(sys_no, a);
     }
-    /* struct utsname: six 65-byte fields; sysname, nodename, release. */
+    /* struct utsname: six 65-byte fields; sysname(0), nodename(65), release(130), domainname(325). */
     if (!ret && sys_no == __NR_uname && a[0]) {
         if (g_payload_config.kernel_sysname[0])
             memcpy((char *)a[0], g_payload_config.kernel_sysname, 65);
-        if (g_payload_config.hostname[0])
+        if (g_payload_config.ns.uts_active) {
+            memcpy((char *)a[0] + 65, g_payload_config.ns.uts_hostname, 65);
+            memcpy((char *)a[0] + 325, g_payload_config.ns.uts_domainname, 65);
+        } else if (g_payload_config.hostname[0]) {
             memcpy((char *)a[0] + 65, g_payload_config.hostname, 65);
+        }
         if (g_payload_config.kernel_release[0])
             memcpy((char *)a[0] + 130, g_payload_config.kernel_release, 65);
     }
@@ -194,5 +227,6 @@ long syscall_dispatcher(long sys_no, pt_regs *regs)
     }
     if (ret >= 0 && net_stack_enabled())
         net_stack_post_syscall(sys_no, a, ret, capacity);
+    svbox_tcp_track_syscall(sys_no, a, ret);
     return ret;
 }

@@ -118,6 +118,7 @@ static int path_under(const char *prefix, const char *path, int strict)
 static int table_state;
 static void *table_slot;
 static uint32_t g_mounts_unshare_gen = 0;
+static int g_mount_cow_pending = 0;
 
 static struct mount_table *table(void)
 {
@@ -127,6 +128,14 @@ static struct mount_table *table(void)
 }
 
 int mounts_enabled(void) { return g_payload_config.mount_table_fd >= 0; }
+
+static int bind_meta_ready;
+
+void mounts_bump_gen(void)
+{
+    __atomic_store_n(&bind_meta_ready, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_mounts_unshare_gen, 1u, __ATOMIC_RELEASE);
+}
 
 uint64_t mounts_version(void)
 {
@@ -140,9 +149,7 @@ uint64_t mounts_version(void)
 int mounts_unshare(void)
 {
     int old_fd = g_payload_config.mount_table_fd;
-    if (old_fd < 0)
-        return 0;
-    struct mount_table *old_t = table();
+    struct mount_table *old_t = (old_fd >= 0) ? table() : NULL;
     long mfd = raw_syscall(__NR_memfd_create, (long)"mounts-ns", 0, 0, 0, 0, 0);
     if (mfd < 0)
         return (int)mfd;
@@ -158,24 +165,321 @@ int mounts_unshare(void)
     }
     struct mount_table *new_t = (struct mount_table *)mapped;
     if (old_t) {
-        memcpy(new_t, old_t, MOUNT_TABLE_SIZE);
+        uint32_t v;
+        do {
+            v = read_begin(&old_t->lock, &old_t->version);
+            memcpy(new_t, old_t, MOUNT_TABLE_SIZE);
+        } while (read_retry(&old_t->version, v));
         new_t->lock = 0;
+        new_t->version = 0;
+        new_t->reserved[0] = 0; /* new private table has 0 COW watchers */
     }
-    if (raw_syscall(__NR_dup3, mfd, old_fd, 0, 0, 0, 0) < 0) {
-        svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
+    if (old_fd >= 0) {
+        if (raw_syscall(__NR_dup3, mfd, old_fd, 0, 0, 0, 0) < 0) {
+            svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
+            raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+            return -EIO;
+        }
         raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
-        return -EIO;
+    } else {
+        long pinned = raw_syscall(__NR_fcntl, mfd, 0 /* F_DUPFD */, CONFIG_MOUNT_TABLE_FD, 0, 0, 0);
+        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+        if (pinned < 0) {
+            svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
+            return (int)pinned;
+        }
+        g_payload_config.mount_table_fd = (int32_t)pinned;
     }
-    raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
     hook_note_internal((uintptr_t)new_t, MOUNT_TABLE_SIZE);
     void *prev = __atomic_exchange_n(&table_slot, new_t, __ATOMIC_ACQ_REL);
     __atomic_store_n(&table_state, 2, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_mounts_unshare_gen, 1u, __ATOMIC_RELEASE);
+    int was_cow = __atomic_exchange_n(&g_mount_cow_pending, 0, __ATOMIC_ACQ_REL);
     if (prev) {
+        if (was_cow) {
+            struct mount_table *pt = (struct mount_table *)prev;
+            uint32_t cw = __atomic_load_n(&pt->reserved[0], __ATOMIC_ACQUIRE);
+            while (cw > 0 && !__atomic_compare_exchange_n(&pt->reserved[0], &cw, cw - 1u, 0,
+                                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ;
+        }
         hook_unnote_internal((uintptr_t)prev, MOUNT_TABLE_SIZE);
         svbox_internal_munmap(prev, MOUNT_TABLE_SIZE);
     }
     return 0;
+}
+
+int mounts_cow_unshare(void)
+{
+    if (g_payload_config.mount_table_fd < 0)
+        return mounts_unshare();
+    struct mount_table *t = table();
+    if (!t)
+        return mounts_unshare();
+    if (!__atomic_load_n(&g_mount_cow_pending, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&t->reserved[0], 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&g_mount_cow_pending, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+int mounts_cow_prepare_parent(void)
+{
+    if (g_payload_config.mount_table_fd < 0)
+        return 0;
+    struct mount_table *t = table();
+    if (!t)
+        return 0;
+    __atomic_fetch_add(&t->reserved[0], 1u, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
+void mounts_cow_abort_parent(void)
+{
+    struct mount_table *t = table();
+    if (!t)
+        return;
+    uint32_t cw = __atomic_load_n(&t->reserved[0], __ATOMIC_ACQUIRE);
+    while (cw > 0 && !__atomic_compare_exchange_n(&t->reserved[0], &cw, cw - 1u, 0,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        ;
+}
+
+int mounts_cow_enter_child(int parent_prepared)
+{
+    if (g_payload_config.mount_table_fd < 0)
+        return mounts_unshare();
+    if (parent_prepared) {
+        __atomic_store_n(&g_mount_cow_pending, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return mounts_cow_unshare();
+}
+
+int mounts_ensure_writable(void)
+{
+    if (g_payload_config.mount_table_fd < 0)
+        return mounts_unshare();
+    if (__atomic_load_n(&g_mount_cow_pending, __ATOMIC_ACQUIRE))
+        return mounts_unshare();
+    struct mount_table *t = table();
+    if (t && __atomic_load_n(&t->reserved[0], __ATOMIC_ACQUIRE) > 0)
+        return mounts_unshare();
+    return 0;
+}
+
+long mounts_pivot_root(const char *new_root_guest, const char *put_old_rel)
+{
+    if (!mounts_enabled() || !new_root_guest || !strcmp(new_root_guest, "/"))
+        return 0;
+    int wrc = mounts_ensure_writable();
+    if (wrc < 0)
+        return wrc;
+    struct mount_table *t = table();
+    if (!t)
+        return 0;
+    size_t rlen = strlen(new_root_guest);
+    while (rlen > 1 && new_root_guest[rlen - 1] == '/')
+        rlen--;
+    size_t plen = 0;
+    if (put_old_rel && put_old_rel[0]) {
+        plen = strlen(put_old_rel);
+        while (plen > 1 && put_old_rel[plen - 1] == '/')
+            plen--;
+    }
+    write_begin(&t->lock, &t->version);
+    uint32_t count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+    int top_idx = -1;
+    uint32_t top_id = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mount_entry *e = &t->entries[i];
+        if (e->guest[0] &&
+            !strncmp(e->guest, new_root_guest, rlen) && e->guest[rlen] == '\0' &&
+            (top_idx < 0 || e->id > top_id)) {
+            top_idx = (int)i;
+            top_id = e->id;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        struct mount_entry *e = &t->entries[i];
+        if (!e->guest[0])
+            continue;
+        int is_under = !strncmp(e->guest, new_root_guest, rlen) && e->guest[rlen] == '/';
+        int is_exact = !strncmp(e->guest, new_root_guest, rlen) && e->guest[rlen] == '\0';
+        if (top_idx >= 0 && (int)i == top_idx) {
+            /* The topmost mount at new_root_guest becomes the new "/". */
+            e->guest[0] = 0;
+        } else if (is_under && (top_idx < 0 || e->id > top_id)) {
+            size_t rest_len = strlen(e->guest + rlen);
+            memmove(e->guest, e->guest + rlen, rest_len + 1);
+        } else if (is_exact && top_idx < 0) {
+            e->guest[0] = 0;
+        } else if (plen > 0) {
+            /* Mounts outside new_root (or stacked underneath top_idx before it
+             * was mounted) belong to the old root and move under put_old_rel. */
+            size_t glen = strlen(e->guest);
+            if (plen + glen < CONFIG_MAX_PATH) {
+                memmove(e->guest + plen, e->guest, glen + 1);
+                memcpy(e->guest, put_old_rel, plen);
+            } else {
+                e->guest[0] = 0;
+            }
+        } else {
+            e->guest[0] = 0;
+        }
+    }
+    while (t->count && !t->entries[t->count - 1].guest[0])
+        t->count--;
+    write_end(&t->lock, &t->version);
+    mounts_bump_gen();
+    return 0;
+}
+
+long mounts_rebase_root(const char *new_root_guest)
+{
+    return mounts_pivot_root(new_root_guest, NULL);
+}
+
+void mounts_bump_subtree_ids(const char *prefix)
+{
+    if (!mounts_enabled() || !prefix || !prefix[0])
+        return;
+    if (mounts_ensure_writable() < 0)
+        return;
+    struct mount_table *t = table();
+    if (!t)
+        return;
+    write_begin(&t->lock, &t->version);
+    uint32_t count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+    int pf = mounts_find(t->entries, (int)count, prefix);
+    if (pf >= 0) {
+        uint32_t pivot_id = t->entries[pf].id;
+        uint32_t last_id = 0;
+        for (;;) {
+            int best = -1;
+            uint32_t best_id = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                struct mount_entry *e = &t->entries[i];
+                if (!e->guest[0] || !path_under(prefix, e->guest, 1))
+                    continue;
+                if (e->id <= last_id || e->id >= pivot_id)
+                    continue;
+                if (best < 0 || e->id < best_id) {
+                    best = (int)i;
+                    best_id = e->id;
+                }
+            }
+            if (best < 0)
+                break;
+            last_id = best_id;
+            uint32_t new_id = ++t->next_id;
+            t->entries[best].id = new_id;
+            if (t->entries[best].kind == MOUNT_OVERLAY) {
+                for (int k = 0; k < MOUNT_OVERLAYS; k++) {
+                    if (t->overlay[k].id == best_id) {
+                        t->overlay[k].id = new_id;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    write_end(&t->lock, &t->version);
+    mounts_bump_gen();
+}
+
+int mounts_pin_unlinked_host(const char *host_path)
+{
+    if (!mounts_enabled() || !host_path || !host_path[0])
+        return 0;
+    char resolved[CONFIG_MAX_PATH];
+    if (!strncmp(host_path, "/proc/self/fd/", 14)) {
+        const char *p = host_path + 14;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p > host_path + 14 && (*p == '/' || *p == '\0')) {
+            char fdlink[32];
+            size_t flen = (size_t)(p - host_path);
+            if (flen < sizeof(fdlink)) {
+                memcpy(fdlink, host_path, flen);
+                fdlink[flen] = '\0';
+                long rl = raw_syscall(__NR_readlinkat, -100 /* AT_FDCWD */,
+                                      (long)fdlink, (long)resolved,
+                                      (long)(sizeof(resolved) - 1), 0, 0);
+                if (rl > 0) {
+                    size_t rest_len = strlen(p);
+                    if ((size_t)rl + rest_len < sizeof(resolved)) {
+                        memcpy(resolved + rl, p, rest_len + 1);
+                        host_path = resolved;
+                    }
+                }
+            }
+        }
+    }
+    struct mount_table *t = table();
+    if (!t)
+        return 0;
+    uint32_t count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+    int found = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mount_entry *e = &t->entries[i];
+        if (e->guest[0] && e->host[0] && !strcmp(e->host, host_path)) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+        return 0;
+    if (mounts_ensure_writable() < 0)
+        return 0;
+    t = table();
+    if (!t)
+        return 0;
+    const char *slash = NULL;
+    for (const char *p = host_path; *p; p++)
+        if (*p == '/') slash = p;
+    size_t dlen = slash ? (size_t)(slash - host_path) : 0;
+    if (dlen + 40 >= CONFIG_MAX_PATH)
+        return 0;
+    static uint32_t g_pin_seq;
+    uint32_t seq = __atomic_add_fetch(&g_pin_seq, 1, __ATOMIC_RELAXED);
+    long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    char pinned[CONFIG_MAX_PATH];
+    size_t pos = 0;
+    if (dlen > 0) {
+        memcpy(pinned, host_path, dlen);
+        pos = dlen;
+    }
+    pinned[pos++] = '/';
+    const char *pfx = ".svbox-bind-";
+    while (*pfx) pinned[pos++] = *pfx++;
+    char digs[16];
+    int dn = 0;
+    unsigned long uv = (unsigned long)(pid > 0 ? pid : 0);
+    do { digs[dn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && dn < 15);
+    while (dn > 0) pinned[pos++] = digs[--dn];
+    pinned[pos++] = '-';
+    dn = 0;
+    uv = seq;
+    do { digs[dn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && dn < 15);
+    while (dn > 0) pinned[pos++] = digs[--dn];
+    pinned[pos] = '\0';
+
+    long rrc = raw_syscall(__NR_renameat2, -100 /* AT_FDCWD */, (long)host_path,
+                           -100 /* AT_FDCWD */, (long)pinned, 0, 0);
+    if (rrc < 0)
+        return 0;
+
+    write_begin(&t->lock, &t->version);
+    count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+    for (uint32_t i = 0; i < count; i++) {
+        struct mount_entry *e = &t->entries[i];
+        if (e->guest[0] && e->host[0] && !strcmp(e->host, host_path)) {
+            memcpy(e->host, pinned, pos + 1);
+        }
+    }
+    write_end(&t->lock, &t->version);
+    mounts_bump_gen();
+    return 1;
 }
 
 int mounts_snapshot(struct mount_entry *out, int max)
@@ -249,6 +553,10 @@ int mounts_find(const struct mount_entry *e, int count, const char *guest)
 
 long mounts_add(const struct mount_entry *entry)
 {
+    if (!mounts_enabled())
+        return -ENOSYS;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
     struct mount_table *t = table();
     if (!t)
         return -ENOSYS;
@@ -282,6 +590,10 @@ static int id_live(const struct mount_table *t, uint32_t id)
 long mounts_add_overlay(const struct mount_entry *entry, const char (*lowers)[CONFIG_MAX_PATH], int count,
                         const char *image)
 {
+    if (!mounts_enabled())
+        return -ENOSYS;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
     struct mount_table *t = table();
     if (!t)
         return -ENOSYS;
@@ -419,6 +731,10 @@ int mounts_overlays(void)
 
 long mounts_remove(const char *guest, int detach)
 {
+    if (!mounts_enabled())
+        return -EINVAL;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
     struct mount_table *t = table();
     if (!t)
         return -EINVAL;
@@ -449,6 +765,10 @@ long mounts_remove(const char *guest, int detach)
 
 long mounts_set_flags(const char *guest, uint32_t flags, uint32_t access)
 {
+    if (!mounts_enabled())
+        return -EINVAL;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
     struct mount_table *t = table();
     if (!t)
         return -EINVAL;
@@ -465,6 +785,10 @@ long mounts_set_flags(const char *guest, uint32_t flags, uint32_t access)
 
 long mounts_move(const char *from, const char *to)
 {
+    if (!mounts_enabled())
+        return -EINVAL;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
     struct mount_table *t = table();
     if (!t)
         return -EINVAL;
@@ -590,6 +914,33 @@ static void put_row(struct out *o, const struct row *r, int info)
     }
     struct stat st;
     unsigned long dev = host_syscall(__NR_newfstatat, AT_FDCWD_, (long)r->host, (long)&st, 0, 0, 0) ? 0 : st.st_dev;
+    /* Match platform.c stat normalization: HarmonyOS hmdfs reports st_dev == 0
+     * which guest stat() normalizes to 1 (0:1). Give virtual mounts distinct
+     * anonymous major=0 device numbers when host stat fails or returns 0. */
+    if (!strcmp(r->guest, "/")) {
+        if (dev == 0) dev = 1;
+    } else if (!strcmp(r->fstype, "tmpfs") || !strcmp(r->fstype, "devpts") ||
+               !strcmp(r->fstype, "sysfs") || !strcmp(r->fstype, "cgroup") ||
+               !strcmp(r->fstype, "cgroup2") || !strcmp(r->fstype, "mqueue") ||
+               !strcmp(r->fstype, "bpf") || !strcmp(r->fstype, "selinuxfs")) {
+        dev = (unsigned long)(r->id & 0xff);
+    } else if (dev == 0) {
+        dev = 1;
+    }
+    int is_virt = !strcmp(r->fstype, "proc") ||
+                  !strcmp(r->fstype, "tmpfs") || !strcmp(r->fstype, "devpts") ||
+                  !strcmp(r->fstype, "sysfs") || !strcmp(r->fstype, "cgroup") ||
+                  !strcmp(r->fstype, "cgroup2") || !strcmp(r->fstype, "mqueue") ||
+                  !strcmp(r->fstype, "bpf") || !strcmp(r->fstype, "selinuxfs");
+    const char *mroot = "/";
+    if (!is_virt) {
+        if (!g_payload_config.isolate && r->host && r->host[0] == '/')
+            mroot = r->host;
+        else if (!strcmp(r->guest, "/") && r->host && strcmp(r->host, "/") != 0)
+            mroot = "/svbox-root";
+        else if (r->guest && r->guest[0] == '/')
+            mroot = r->guest;
+    }
     put_number(o, (unsigned long)r->id);
     put(o, " ");
     put_number(o, (unsigned long)r->parent);
@@ -597,7 +948,9 @@ static void put_row(struct out *o, const struct row *r, int info)
     put_number(o, ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xffful));
     put(o, ":");
     put_number(o, (dev & 0xff) | ((dev >> 12) & ~0xfful));
-    put(o, " / ");
+    put(o, " ");
+    put_path(o, mroot);
+    put(o, " ");
     put_path(o, r->guest);
     put(o, " ");
     put_options(o, r->flags);
@@ -615,7 +968,6 @@ struct render_scratch {
     struct out out;
 };
 
-static int bind_meta_ready;
 static uint8_t bind_meta_is_dir[CONFIG_MAX_BINDS];
 static char bind_meta_fstype[CONFIG_MAX_BINDS][16];
 
@@ -656,6 +1008,9 @@ static int normalize_virtual_mount(const char *guest, const char **src_out,
         *src_out = "mqueue"; *fs_out = "mqueue"; return 1;
     }
     if (!strcmp(guest, "/dev/shm")) {
+        *src_out = "tmpfs"; *fs_out = "tmpfs"; return 1;
+    }
+    if (!strcmp(guest, "/tmp") || !strcmp(guest, "/run") || !strncmp(guest, "/run/user/", 10)) {
         *src_out = "tmpfs"; *fs_out = "tmpfs"; return 1;
     }
     if (!strcmp(guest, "/sys")) {
@@ -717,7 +1072,26 @@ long mounts_render(int fd, int info)
                                            MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_, 19, 20};
     }
 
-    for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+    /* Emit configured binds in ascending guest path-length order so parent
+     * binds precede nested child binds in /proc/self/mountinfo regardless of
+     * CLI -v order, while keeping each bind's stable mount id (21 + i). */
+    uint8_t emitted_bind[CONFIG_MAX_BINDS];
+    memset(emitted_bind, 0, sizeof(emitted_bind));
+    for (;;) {
+        int best_i = -1;
+        size_t best_len = (size_t)-1;
+        for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
+            if (emitted_bind[i]) continue;
+            size_t gl = strlen(cfg->binds[i].src);
+            if (best_i < 0 || gl < best_len) {
+                best_i = i;
+                best_len = gl;
+            }
+        }
+        if (best_i < 0)
+            break;
+        emitted_bind[best_i] = 1;
+        int i = best_i;
         const char *guest = cfg->binds[i].src;
         const char *host = cfg->binds[i].dst;
         if (cfg->binds[i].flags & BIND_FLAG_NOMNT)
@@ -764,11 +1138,13 @@ long mounts_render(int fd, int info)
                                        e->fstype[0] ? e->fstype : "none", e->flags,
                                        21 + CONFIG_MAX_BINDS + next, 0};
     }
-    /* mountinfo parents: the newest earlier row whose mountpoint covers it. */
+    /* mountinfo parents: the newest earlier row whose mountpoint covers it
+     * (including overmounts on the exact same mountpoint so bwrap marks
+     * shadowed entries covered). */
     for (int i = 1; i < rows; i++) {
         s->rows[i].parent = s->rows[0].id;
         for (int j = i - 1; j >= 0; j--)
-            if (path_under(s->rows[j].guest, s->rows[i].guest, 1)) {
+            if (path_under(s->rows[j].guest, s->rows[i].guest, 0)) {
                 s->rows[i].parent = s->rows[j].id;
                 break;
             }
@@ -913,12 +1289,17 @@ static long update(const struct stat *st, uint32_t set, uint32_t clear,
     return rc;
 }
 
+static inline uint32_t default_owner_id(int group)
+{
+    return g_payload_config.owner_default_user ? fake_ids_owner(group) : 0u;
+}
+
 void owners_lookup(const struct stat *st, uint32_t *uid, uint32_t *gid, uint32_t *mode)
 {
     struct owner_record r;
     int hit = find(st, &r);
-    *uid = hit && (r.flags & OWNER_IDS) ? r.uid : fake_ids_host_owned(st->st_uid, 0) ? 0 : st->st_uid;
-    *gid = hit && (r.flags & OWNER_IDS) ? r.gid : fake_ids_host_owned(st->st_gid, 1) ? 0 : st->st_gid;
+    *uid = hit && (r.flags & OWNER_IDS) ? r.uid : fake_ids_host_owned(st->st_uid, 0) ? default_owner_id(0) : st->st_uid;
+    *gid = hit && (r.flags & OWNER_IDS) ? r.gid : fake_ids_host_owned(st->st_gid, 1) ? default_owner_id(1) : st->st_gid;
     *mode = hit && (r.flags & OWNER_MODE) ? r.mode : st->st_mode & 07777;
 }
 
@@ -993,7 +1374,7 @@ long owners_chown(const struct stat *st, long uid, long gid)
     if (!fake_ids_capable(0 /* CAP_CHOWN */) &&
         (new_uid != cur_uid || (new_gid != cur_gid && (fake_ids_fs(0) != cur_uid || !in_groups(new_gid)))))
         return -EPERM;
-    if (!new_uid && !new_gid)
+    if (new_uid == default_owner_id(0) && new_gid == default_owner_id(1))
         return update(st, 0, OWNER_IDS, 0, 0, 0);
     return update(st, OWNER_IDS, 0, new_uid, new_gid, 0);
 }
@@ -1025,8 +1406,9 @@ void owners_created(const struct stat *st)
     if (!db())
         return;
     uint32_t uid = fake_ids_fs(0), gid = fake_ids_fs(1);
+    uint32_t set = (uid != default_owner_id(0) || gid != default_owner_id(1)) ? OWNER_IDS : 0;
     /* A reused inode number must not keep a deleted file's record. */
-    update(st, uid || gid ? OWNER_IDS : 0, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, uid, gid, 0);
+    update(st, set, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, uid, gid, 0);
 }
 
 void owners_forget(const struct stat *st)
@@ -1068,7 +1450,7 @@ long owners_mark_symlink(const struct stat *st)
     if (!db())
         return -EIO;
     uint32_t uid = fake_ids_fs(0), gid = fake_ids_fs(1);
-    uint32_t set = OWNER_SYMLINK | (uid || gid ? OWNER_IDS : 0);
+    uint32_t set = OWNER_SYMLINK | ((uid != default_owner_id(0) || gid != default_owner_id(1)) ? OWNER_IDS : 0);
     return update(st, set, OWNER_IDS | OWNER_MODE | OWNER_SYMLINK, uid, gid, 0);
 }
 
@@ -1110,9 +1492,9 @@ long owners_check_access(const struct stat *st, unsigned mode, int use_effective
     int hit = find(st, &rec);
     int mode_from_db = hit && (rec.flags & OWNER_MODE);
     uint32_t fuid = (hit && (rec.flags & OWNER_IDS)) ? rec.uid
-                  : (fake_ids_host_owned(st->st_uid, 0) ? 0u : (uint32_t)st->st_uid);
+                  : (fake_ids_host_owned(st->st_uid, 0) ? default_owner_id(0) : (uint32_t)st->st_uid);
     uint32_t fgid = (hit && (rec.flags & OWNER_IDS)) ? rec.gid
-                  : (fake_ids_host_owned(st->st_gid, 1) ? 0u : (uint32_t)st->st_gid);
+                  : (fake_ids_host_owned(st->st_gid, 1) ? default_owner_id(1) : (uint32_t)st->st_gid);
     uint32_t fmode = mode_from_db ? rec.mode : (uint32_t)(st->st_mode & 07777u);
 
     uint32_t ids[8];

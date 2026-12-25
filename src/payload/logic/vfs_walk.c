@@ -2,6 +2,7 @@
 /* VFS path resolution, merged-view lookup, reverse mapping, guarded mount
  * root walking, and union copy-up/create preparation. */
 #include "vfs_bridge_internal.h"
+#include "ns_domain.h"
 #include "payload_util.h"
 
 /* The view holding a host path (union_find), NULL if none. */
@@ -70,6 +71,22 @@ static int host_map_hit(Bridge *b, const char *guest, char *host, struct union_h
         return 0;
     }
     int rc = binding_table_map(&b->table, GUEST, guest, host);
+    if (rc >= 0 && !strcmp(host, "/dev/full")) {
+        /* HarmonyOS SELinux denies access to /dev/full with EACCES, breaking
+         * bwrap --dev /dev which bind-mounts /dev/{null,zero,full,random,urandom,tty}.
+         * On hosts where /dev/full is inaccessible, fall back to /dev/zero. */
+        static int dev_full_denied = -1;
+        int d = __atomic_load_n(&dev_full_denied, __ATOMIC_ACQUIRE);
+        if (d < 0) {
+            struct stat fst;
+            long sret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)"/dev/full",
+                                    (long)&fst, AT_SYMLINK_NOFOLLOW, 0, 0);
+            d = (sret == -EACCES || sret == -EPERM) ? 1 : 0;
+            __atomic_store_n(&dev_full_denied, d, __ATOMIC_RELEASE);
+        }
+        if (d)
+            strcpy(host, "/dev/zero");
+    }
     if (rc >= 0 && b->union_on) {
         vfs_bridge_alias(b, host, host);
         const struct union_view *view = upper_view(b, host);
@@ -165,8 +182,10 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
     /* If union_map already gave us the stat of a final symlink during a
      * deferred open, report it immediately so openat skips the wasted ELOOP. */
     if (finality == FINAL_NORMAL && b->defer_final && b->follow_final &&
-        hit.has_stat && (hit.st.st_mode & S_IFMT) == S_IFLNK)
+        hit.has_stat && (hit.st.st_mode & S_IFMT) == S_IFLNK) {
+        b->final_symlink_followed = true;
         return 1;
+    }
 
     if (finality == FINAL_NORMAL && (!b->follow_final || b->defer_final))
         return 0;
@@ -196,8 +215,10 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
     if (ret == -EACCES) {
         char probe[1];
         long link = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)host, (long)probe, 1, 0, 0);
-        if (link >= 0)
+        if (link >= 0) {
+            if (IS_FINAL(finality)) b->final_symlink_followed = true;
             return 1;
+        }
         if (link == -EINVAL)
             return 0;
     }
@@ -215,6 +236,25 @@ have_stat:;
         strcpy(b->final_host, host);
         b->final_valid = true;
     }
+    /* Kernel procfs magic symlinks (/proc/<pid>/fd/<n> -> "socket:[...]",
+     * "pipe:[...]", "anon_inode:[...]", "/memfd:...", or /proc/<pid>/ns/* ->
+     * "net:[...]") do not name filesystem paths: let the host kernel resolve
+     * the final magic symlink directly on stat/open instead of expanding it
+     * as a relative path under /proc/<pid>/fd/. */
+    if (IS_FINAL(finality) && type == S_IFLNK &&
+        (strncmp(guest, "/proc/", 6) == 0 ||
+         (mounts_enabled() && strncmp(host, "/proc/", 6) == 0))) {
+        char probe[32];
+        long ln = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)host,
+                              (long)probe, (long)(sizeof(probe) - 1), 0, 0);
+        if (ln > 0) {
+            probe[ln] = '\0';
+            if (probe[0] != '/' || strncmp(probe, "/memfd:", 7) == 0)
+                return 0;
+        }
+    }
+    if (type == S_IFLNK && IS_FINAL(finality))
+        b->final_symlink_followed = true;
     return type == S_IFLNK;
 }
 
@@ -235,6 +275,14 @@ int vfs_host_readlink(void *opaque, const char *path, char *out, size_t size)
     }
     long rc = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)path, (long)out,
                           size, 0, 0);
+    /* HongMeng Kernel reports /proc/self -> "/proc/<pid>" (absolute) instead of
+     * Linux's relative "<pid>", breaking openat(proc_fd, "self/...") after
+     * pivot_root moves /proc to /oldroot/proc. Normalize to Linux relative form. */
+    if (rc > 6 && (!strcmp(path, "/proc/self") || !strcmp(path, "/proc/thread-self")) &&
+        !strncmp(out, "/proc/", 6)) {
+        rc -= 6;
+        memmove(out, out + 6, (size_t)rc);
+    }
     if (rc == -EINVAL && owners_has_symlinks()) {
         struct stat st;
         if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)path, (long)&st,
@@ -295,8 +343,18 @@ static int visible_guest_path(Bridge *b, const char *host, char *guest)
     char *mapped = b->mapped;
     if (vfs_glue_guest(host, guest)) return 0;
     const char *alias = NULL;
-    if (b->union_on && vfs_bridge_alias(b, host, b->union_named))
-        alias = b->union_named;
+    if (b->union_on) {
+        if (vfs_bridge_alias(b, host, b->union_named)) {
+            alias = b->union_named;
+        } else {
+            for (int v = 0; v < b->view_count; v++) {
+                if (union_alias(&b->views[v], host, b->union_named)) {
+                    alias = b->union_named;
+                    break;
+                }
+            }
+        }
+    }
     if (binding_table_map(&b->table, HOST, host, guest) >= 0 &&
         vfs_host_map(b, guest, mapped) >= 0 &&
         (!strcmp(host, mapped) || (alias && union_same(b, alias, mapped))))
@@ -320,14 +378,19 @@ static int observed_guest_path_len(Bridge *b, const char *host, char *guest, siz
     if (id > b->table.count) return -EXDEV;
     const char *host_prefix = id ? b->table.entries[id-1].host : b->table.root;
     const char *guest_prefix = id ? b->table.entries[id-1].guest : "/";
+    const struct union_view *ov = b->union_on ? upper_view(b, host_prefix) : NULL;
     const char *named = host;
     bool aliased = false;
     Comparison prefix_match = compare_paths(host_prefix, named);
     if (prefix_match != PATHS_ARE_EQUAL && prefix_match != PATH1_IS_PREFIX) {
-        if (b->union_on && vfs_bridge_alias(b, host, b->union_named)) {
-            named = b->union_named;
-            aliased = true;
-            prefix_match = compare_paths(host_prefix, named);
+        if (b->union_on) {
+            int ok = ov ? union_alias(ov, host, b->union_named)
+                        : vfs_bridge_alias(b, host, b->union_named);
+            if (ok) {
+                named = b->union_named;
+                aliased = true;
+                prefix_match = compare_paths(host_prefix, named);
+            }
         }
     }
     if (prefix_match != PATHS_ARE_EQUAL && prefix_match != PATH1_IS_PREFIX)
@@ -343,20 +406,26 @@ static int observed_guest_path_len(Bridge *b, const char *host, char *guest, siz
     if (rc < 0) return rc;
     if (strcmp(host, mapped)) {
         const char *upper_form = aliased ? named : host;
-        if (!aliased && b->union_on && vfs_bridge_alias(b, host, b->union_named))
-            upper_form = b->union_named;
+        if (!aliased && b->union_on) {
+            if (ov ? union_alias(ov, host, b->union_named)
+                   : vfs_bridge_alias(b, host, b->union_named))
+                upper_form = b->union_named;
+        }
         if (!union_same(b, upper_form, mapped))
             return -EXDEV;
     }
     if (matched_out) {
         size_t plen = strlen(host_prefix);
-        if (aliased && b->root_union) {
-            const char *rel = NULL;
-            int layer = union_layer_of(&b->views[0], host, &rel);
-            if (layer > 0) {
-                size_t ulen = b->views[0].length[0];
-                size_t llen = b->views[0].length[layer];
-                plen = (plen >= ulen) ? (llen + (plen - ulen)) : llen;
+        if (aliased) {
+            const struct union_view *av = ov ? ov : (b->root_union ? &b->views[0] : NULL);
+            if (av) {
+                const char *rel = NULL;
+                int layer = union_layer_of(av, host, &rel);
+                if (layer > 0) {
+                    size_t ulen = av->length[0];
+                    size_t llen = av->length[layer];
+                    plen = (plen >= ulen) ? (llen + (plen - ulen)) : llen;
+                }
             }
         }
         *matched_out = plen;
@@ -447,18 +516,64 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow);
 #define RACED 1
 static long mount_root_fd[CONFIG_MOUNT_IDS];
 static unsigned long mount_root_dev[CONFIG_MOUNT_IDS], mount_root_ino[CONFIG_MOUNT_IDS];
-static uint32_t mount_root_tag[CONFIG_MOUNT_IDS];
+static uint64_t mount_root_tag[CONFIG_MOUNT_IDS];
+static uint32_t g_mount_root_fd_count;
+
+int vfs_walk_has_reserved_fds(void)
+{
+    return __atomic_load_n(&g_mount_root_fd_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+int vfs_walk_fd_is_reserved(int fd)
+{
+    if (fd < 512 || __atomic_load_n(&g_mount_root_fd_count, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    long target = (long)fd + 1;
+    for (size_t i = 0; i < CONFIG_MOUNT_IDS; i++) {
+        if (__atomic_load_n(&mount_root_fd[i], __ATOMIC_ACQUIRE) == target)
+            return 1;
+    }
+    return 0;
+}
+
+int vfs_walk_collect_reserved_fds(int *out, int cap)
+{
+    if (!out || cap <= 0 || __atomic_load_n(&g_mount_root_fd_count, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    int n = 0;
+    for (size_t i = 0; i < CONFIG_MOUNT_IDS && n < cap; i++) {
+        long v = __atomic_load_n(&mount_root_fd[i], __ATOMIC_ACQUIRE);
+        if (v > 0)
+            out[n++] = (int)(v - 1);
+    }
+    return n;
+}
+
+void vfs_walk_close_mount_roots(void)
+{
+    if (__atomic_load_n(&g_mount_root_fd_count, __ATOMIC_ACQUIRE) == 0)
+        return;
+    for (size_t i = 0; i < CONFIG_MOUNT_IDS; i++) {
+        long old = __atomic_exchange_n(&mount_root_fd[i], 0, __ATOMIC_ACQ_REL);
+        if (old > 0) {
+            __atomic_store_n(&mount_root_tag[i], 0, __ATOMIC_RELEASE);
+            raw_syscall(__NR_close, old - 1, 0, 0, 0, 0, 0);
+            __atomic_sub_fetch(&g_mount_root_fd_count, 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+}
 
 static long mount_root(Bridge *b, size_t mount, const char *prefix, size_t plen)
 {
     if (mount >= CONFIG_MOUNT_IDS) return -EINVAL;
     size_t slot = mount - 1 - (size_t)g_payload_config.bind_count;
-    uint32_t tag = mount > (size_t)g_payload_config.bind_count && slot < (size_t)b->mount_count ?
-        b->mounts[slot].id : 0;
+    uint32_t id = mount > (size_t)g_payload_config.bind_count && slot < (size_t)b->mount_count ?
+        b->mounts[slot].id : 0u;
+    uint64_t tag = (mounts_version() & ~0xffffffffULL) | (uint64_t)id;
     long fd = __atomic_load_n(&mount_root_fd[mount], __ATOMIC_ACQUIRE) - 1;
     struct stat st;
     if (fd >= 0 && __atomic_load_n(&mount_root_tag[mount], __ATOMIC_ACQUIRE) == tag &&
-        !raw_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) &&
+        !raw_syscall(__NR_newfstatat, fd, (long)"", (long)&st, AT_EMPTY_PATH, 0, 0) &&
         st.st_dev == __atomic_load_n(&mount_root_dev[mount], __ATOMIC_ACQUIRE) &&
         st.st_ino == __atomic_load_n(&mount_root_ino[mount], __ATOMIC_ACQUIRE) &&
         (st.st_mode & S_IFMT) == S_IFDIR)
@@ -470,11 +585,22 @@ static long mount_root(Bridge *b, size_t mount, const char *prefix, size_t plen)
     if (opened < 0) return opened;
     long high = raw_syscall(__NR_fcntl, opened, F_DUPFD_CLOEXEC, 512, 0, 0, 0);
     if (high >= 0) { raw_syscall(__NR_close, opened, 0, 0, 0, 0, 0); opened = high; }
-    if (raw_syscall(__NR_fstat, opened, (long)&st, 0, 0, 0, 0) < 0) return opened;
+    if (raw_syscall(__NR_newfstatat, opened, (long)"", (long)&st, AT_EMPTY_PATH, 0, 0) < 0) {
+        /* Fallback for kernels that disallow AT_EMPTY_PATH on O_PATH: still record & hide it. */
+        if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->mapped, (long)&st, 0, 0, 0) < 0) {
+            raw_syscall(__NR_close, opened, 0, 0, 0, 0, 0);
+            return -ENOENT;
+        }
+    }
     __atomic_store_n(&mount_root_tag[mount], tag, __ATOMIC_RELEASE);
     __atomic_store_n(&mount_root_dev[mount], st.st_dev, __ATOMIC_RELEASE);
     __atomic_store_n(&mount_root_ino[mount], st.st_ino, __ATOMIC_RELEASE);
-    __atomic_store_n(&mount_root_fd[mount], opened + 1, __ATOMIC_RELEASE);
+    long prev = __atomic_exchange_n(&mount_root_fd[mount], opened + 1, __ATOMIC_ACQ_REL);
+    if (prev == 0) {
+        __atomic_add_fetch(&g_mount_root_fd_count, 1u, __ATOMIC_ACQ_REL);
+    } else if (prev > 0 && prev != opened + 1) {
+        raw_syscall(__NR_close, prev - 1, 0, 0, 0, 0, 0);
+    }
     return opened;
 }
 
@@ -488,6 +614,7 @@ static int secure_host(Bridge *b)
     size_t plen = strlen(prefix);
     while (plen > 1 && prefix[plen - 1] == '/') plen--;
     if (!strncmp(prefix, "/proc", 5) && (plen == 5 || prefix[5] == '/')) return 0;
+    if (!strncmp(prefix, "/dev", 4) && (plen == 4 || prefix[4] == '/')) return 0;
     if (plen == 1) plen = 0;
     if (strncmp(b->host, prefix, plen) || (b->host[plen] && b->host[plen] != '/'))
         return 0;
@@ -536,7 +663,7 @@ static int secure_host(Bridge *b)
             raw_syscall(__NR_close, dir, 0, 0, 0, 0, 0);
             if (node < 0) return (int)node;
             struct stat now;
-            if (raw_syscall(__NR_fstat, node, (long)&now, 0, 0, 0, 0) < 0 ||
+            if (raw_syscall(__NR_newfstatat, node, (long)"", (long)&now, AT_EMPTY_PATH, 0, 0) < 0 ||
                 (now.st_mode & S_IFMT) == S_IFLNK ||
                 (b->final_valid && (now.st_dev != b->final_stat.st_dev ||
                                     now.st_ino != b->final_stat.st_ino))) {
@@ -636,6 +763,7 @@ static int union_prepare(Bridge *b)
         strcpy(b->host + n, b->union_rel);
         b->union_layer = 0;
         b->final_valid = false;
+    b->final_symlink_followed = false;
     }
     return 0;
 }
@@ -651,7 +779,14 @@ int vfs_union_fd(Bridge *b, int fd)
     while (count) link[at++] = digits[--count];
     link[at] = 0;
     int n = vfs_host_readlink(b, link, b->fd_host, PATH_MAX - 1);
-    if (n < 0) return n == -ENOENT ? -EBADF : n;
+    if (n < 0) {
+        /* On HongMeng Kernel, readlink(/proc/self/fd/<N>) can return -ENOENT for
+         * anonymous/socket/pipe FDs. Distinguish a valid non-path FD (return 0:
+         * not in a read-only union lower layer) from an invalid FD (-EBADF). */
+        if (n == -ENOENT && raw_syscall(__NR_fcntl, fd, F_GETFD, 0, 0, 0, 0) >= 0)
+            return 0;
+        return n == -ENOENT ? -EBADF : n;
+    }
     b->fd_host[n] = 0;
     const char *rel;
     int layer = 0;
@@ -689,7 +824,7 @@ int vfs_resolve(Bridge *b, int dirfd, const char *path, bool follow)
     return rc;
 }
 
-#define PARENT_DENTRY_SLOTS 32u
+#define PARENT_DENTRY_SLOTS 128u
 #define PARENT_DENTRY_GMAX  256u
 #define PARENT_DENTRY_HMAX  384u
 
@@ -698,10 +833,13 @@ struct parent_dentry_slot {
     uint32_t gen;
     uint64_t hash;
     uint64_t mount_ver;
+    uint32_t dir_mask;
+    uint32_t child_mask;
     uint16_t glen;
     uint16_t clen;
     uint16_t hlen;
-    uint16_t _pad;
+    uint8_t  is_union;
+    uint8_t  _pad;
     char guest[PARENT_DENTRY_GMAX];
     char canon[PARENT_DENTRY_GMAX];
     char host[PARENT_DENTRY_HMAX];
@@ -765,7 +903,9 @@ static bool split_canonical_parent(const char *path, size_t *plen_out,
 
 static bool parent_dentry_lookup(const Bridge *b, const char *parent, size_t plen,
                                  char *canon_out, size_t *clen_out,
-                                 char *host_out, size_t *hlen_out)
+                                 char *host_out, size_t *hlen_out,
+                                 uint8_t *is_union_out,
+                                 uint32_t *dir_mask_out, uint32_t *child_mask_out)
 {
     uint64_t h = dentry_hash(parent, plen);
     uint32_t gen = __atomic_load_n(&g_parent_dentry_gen, __ATOMIC_ACQUIRE);
@@ -778,26 +918,50 @@ static bool parent_dentry_lookup(const Bridge *b, const char *parent, size_t ple
         return false;
     uint16_t clen = slot->clen;
     uint16_t hlen = slot->hlen;
-    if (clen == 0u || clen >= PARENT_DENTRY_GMAX || hlen == 0u || hlen >= PARENT_DENTRY_HMAX)
+    uint8_t is_union = slot->is_union;
+    uint32_t dmask = slot->dir_mask;
+    uint32_t cmask = slot->child_mask;
+    if (clen == 0u || clen >= PARENT_DENTRY_GMAX || (!is_union && (hlen == 0u || hlen >= PARENT_DENTRY_HMAX)))
         return false;
     if (!dentry_bytes_eq(slot->guest, parent, plen))
         return false;
     memcpy(canon_out, slot->canon, clen);
     canon_out[clen] = '\0';
-    memcpy(host_out, slot->host, hlen);
-    host_out[hlen] = '\0';
+    if (!is_union) {
+        memcpy(host_out, slot->host, hlen);
+        host_out[hlen] = '\0';
+    }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) != s1)
         return false;
     *clen_out = clen;
     *hlen_out = hlen;
+    *is_union_out = is_union;
+    *dir_mask_out = dmask;
+    *child_mask_out = cmask;
     return true;
 }
 
-static bool parent_is_cacheable(const Bridge *b, const char *parent, size_t plen)
+static bool parent_is_cacheable(const Bridge *b, const char *parent, size_t plen, bool allow_union)
 {
-    if (b->reads || b->secure || b->optimistic || b->final_view != NULL ||
-        g_payload_config.guard != GUARD_NONE)
+    if (b->reads || b->secure || b->optimistic || b->mutation ||
+        g_payload_config.guard > GUARD_PATHS)
+        return false;
+    if (!allow_union && b->final_view != NULL)
+        return false;
+    if (b->union_on && b->root_union) {
+        char pcheck[PARENT_DENTRY_GMAX];
+        memcpy(pcheck, parent, plen);
+        pcheck[plen] = '\0';
+        size_t pmid = 0;
+        if (binding_table_mount_id(&b->table, pcheck, &pmid) == 0) {
+            if (!allow_union && pmid == 0)
+                return false;
+            if (allow_union && pmid != 0)
+                return false;
+        }
+    }
+    if (allow_union && (!b->union_on || !b->root_union || b->final_view != &b->views[0]))
         return false;
     /* Never cache /proc or /dev subtrees. */
     if ((plen >= 5 && dentry_bytes_eq(parent, "/proc", 5) && (plen == 5 || parent[5] == '/')) ||
@@ -825,11 +989,13 @@ static bool parent_is_cacheable(const Bridge *b, const char *parent, size_t plen
 
 static void parent_dentry_store(const Bridge *b, const char *parent, size_t plen,
                                 const char *canon_parent, size_t clen,
-                                const char *host_parent, size_t hlen)
+                                const char *host_parent, size_t hlen,
+                                uint8_t is_union,
+                                uint32_t dir_mask, uint32_t child_mask)
 {
     if (plen == 0 || plen >= PARENT_DENTRY_GMAX ||
         clen == 0 || clen >= PARENT_DENTRY_GMAX ||
-        hlen == 0 || hlen >= PARENT_DENTRY_HMAX)
+        (!is_union && (hlen == 0 || hlen >= PARENT_DENTRY_HMAX)))
         return;
     uint64_t h = dentry_hash(parent, plen);
     uint32_t gen = __atomic_load_n(&g_parent_dentry_gen, __ATOMIC_ACQUIRE);
@@ -843,16 +1009,34 @@ static void parent_dentry_store(const Bridge *b, const char *parent, size_t plen
     slot->gen = gen;
     slot->hash = h;
     slot->mount_ver = b->cached_mount_ver;
+    slot->dir_mask = is_union ? dir_mask : 0u;
+    slot->child_mask = is_union ? child_mask : 0u;
     slot->glen = (uint16_t)plen;
     slot->clen = (uint16_t)clen;
-    slot->hlen = (uint16_t)hlen;
+    slot->hlen = is_union ? 0u : (uint16_t)hlen;
+    slot->is_union = is_union;
     memcpy(slot->guest, parent, plen);
     slot->guest[plen] = '\0';
     memcpy(slot->canon, canon_parent, clen);
     slot->canon[clen] = '\0';
-    memcpy(slot->host, host_parent, hlen);
-    slot->host[hlen] = '\0';
+    if (!is_union) {
+        memcpy(slot->host, host_parent, hlen);
+        slot->host[hlen] = '\0';
+    }
     __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static bool simple_basename(const char *s, size_t n)
+{
+    if (n == 0 || n >= 256)
+        return false;
+    if ((n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.'))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '/' || s[i] == '\0')
+            return false;
+    }
+    return true;
 }
 
 static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
@@ -865,45 +1049,126 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
     b->union_layer = -1;
     b->follow_final = follow;
     b->final_valid = false;
+    b->final_symlink_followed = false;
     b->secure_nofollow = false;
     b->map_view = NULL;
     b->final_view = NULL;
 
-    /* Fast path: verified non-union bind-mount parent directory dentry cache.
-     * Eliminates O(depth) ancestor newfstatat + mount-table scans on hot small-file I/O. */
+    /* Fast path: verified bind-mount & root-union parent directory dentry cache.
+     * Eliminates O(depth) ancestor newfstatat + union_map + mount-table scans on
+     * read-only openat/stat/access/readlink under GUARD_NONE and GUARD_PATHS. */
     size_t plen = 0, blen = 0;
     const char *base = NULL;
-    bool can_cache_parent = !b->reads && !b->secure && !b->optimistic &&
-                            g_payload_config.guard == GUARD_NONE &&
+    bool can_cache_parent = !b->reads && !b->secure && !b->optimistic && !b->mutation &&
+                            g_payload_config.guard <= GUARD_PATHS &&
                             split_canonical_parent(path, &plen, &base, &blen);
     if (can_cache_parent) {
         size_t clen = 0, hlen = 0;
-        if (parent_dentry_lookup(b, path, plen, b->guest, &clen, b->host, &hlen) &&
-            clen + 1 + blen < PATH_MAX && hlen + 1 + blen < PATH_MAX) {
+        uint8_t is_union = 0;
+        uint32_t dmask = 0, cmask = 0;
+        if (parent_dentry_lookup(b, path, plen, b->guest, &clen, b->host, &hlen,
+                                 &is_union, &dmask, &cmask) &&
+            clen + 1 + blen < PATH_MAX) {
             b->guest[clen] = '/';
             memcpy(b->guest + clen + 1, base, blen + 1);
-            b->host[hlen] = '/';
-            memcpy(b->host + hlen + 1, base, blen + 1);
-            if (!follow || b->defer_final) {
-                b->dentry_hit = true;
-                return 0;
-            }
-            struct stat st;
-            long sret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st,
-                                    AT_SYMLINK_NOFOLLOW, 0, 0);
-            if (sret == 0) {
-                unsigned int ft = st.st_mode & S_IFMT;
-                if (ft != S_IFLNK && !(ft == S_IFREG && owners_is_symlink(&st))) {
-                    b->final_stat = st;
-                    strcpy(b->final_host, b->host);
-                    b->final_valid = true;
+            if (!is_union && hlen + 1 + blen < PATH_MAX) {
+                b->host[hlen] = '/';
+                memcpy(b->host + hlen + 1, base, blen + 1);
+                if (!follow || b->defer_final) {
                     b->dentry_hit = true;
                     return 0;
                 }
-                /* Final component is a symlink: fall through to full resolver. */
-            } else if (sret == -ENOENT) {
-                b->dentry_hit = true;
-                return 0;
+                struct stat st;
+                long sret = raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&st,
+                                        AT_SYMLINK_NOFOLLOW, 0, 0);
+                if (sret == 0) {
+                    unsigned int ft = st.st_mode & S_IFMT;
+                    if (ft != S_IFLNK && !(ft == S_IFREG && owners_is_symlink(&st))) {
+                        b->final_stat = st;
+                        strcpy(b->final_host, b->host);
+                        b->final_valid = true;
+                        b->dentry_hit = true;
+                        return 0;
+                    }
+                    /* Final component is a symlink: fall through to full resolver. */
+                } else if (sret == -ENOENT) {
+                    b->dentry_hit = true;
+                    return 0;
+                }
+            } else if (is_union && b->union_on && b->root_union && b->view_count > 0) {
+                const struct union_view *uv = &b->views[0];
+                size_t ulen = uv->length[0];
+                size_t total_glen = clen + 1 + blen;
+                if (ulen + total_glen < PATH_MAX) {
+                    memcpy(b->host, uv->layer[0], ulen);
+                    memcpy(b->host + ulen, b->guest, total_glen + 1);
+                    if (uv->ro_upper && dmask != 0u) {
+                        b->umemo.view = uv;
+                        memcpy(b->umemo.rel, b->guest, clen);
+                        b->umemo.rel[clen] = '\0';
+                        b->umemo.length = clen;
+                        b->umemo.mask = dmask;
+                        b->umemo.child_mask = cmask;
+                        b->umemo.upper_dir_valid = false;
+                        b->umemo.valid = true;
+                    }
+                    struct union_hit hit;
+                    hit.layer = -1;
+                    hit.has_stat = false;
+                    hit.dirs = 0;
+                    int u = union_map(uv, b->host, &hit, &b->umemo);
+                    if (u >= 0) {
+                        /* Fast 1-hop same-directory relative symlink resolution
+                         * (e.g. /usr/lib/aarch64-linux-gnu/libgtk-3.so.0 -> libgtk-3.so.0.x.y). */
+                        if (hit.has_stat && follow &&
+                            ((hit.st.st_mode & S_IFMT) == S_IFLNK)) {
+                            char lbuf[256];
+                            int ln = vfs_host_readlink(b, b->host, lbuf, sizeof(lbuf) - 1);
+                            if (ln > 0 && simple_basename(lbuf, (size_t)ln) &&
+                                clen + 1 + (size_t)ln < PATH_MAX &&
+                                ulen + clen + 1 + (size_t)ln < PATH_MAX) {
+                                lbuf[ln] = '\0';
+                                memcpy(b->guest + clen + 1, lbuf, (size_t)ln + 1);
+                                memcpy(b->host, uv->layer[0], ulen);
+                                memcpy(b->host + ulen, b->guest, clen + 1 + (size_t)ln + 1);
+                                if (uv->ro_upper && dmask != 0u) {
+                                    b->umemo.view = uv;
+                                    memcpy(b->umemo.rel, b->guest, clen);
+                                    b->umemo.rel[clen] = '\0';
+                                    b->umemo.length = clen;
+                                    b->umemo.mask = dmask;
+                                    b->umemo.child_mask = cmask;
+                                    b->umemo.upper_dir_valid = false;
+                                    b->umemo.valid = true;
+                                }
+                                hit.layer = -1;
+                                hit.has_stat = false;
+                                hit.dirs = 0;
+                                u = union_map(uv, b->host, &hit, &b->umemo);
+                            }
+                        }
+                        if (u >= 0 && hit.has_stat) {
+                            unsigned int ft = hit.st.st_mode & S_IFMT;
+                            if (!follow || (ft != S_IFLNK && !(ft == S_IFREG && owners_is_symlink(&hit.st)))) {
+                                b->final_stat = hit.st;
+                                strcpy(b->final_host, b->host);
+                                b->final_valid = true;
+                                b->final_view = uv;
+                                b->map_view = uv;
+                                b->dentry_hit = true;
+                                int prc = union_prepare(b);
+                                if (prc == 0)
+                                    return 0;
+                            }
+                            /* Multi-hop symlink or prepare fallback: fall through to full resolver. */
+                        } else if (u >= 0 && hit.layer == -1 && hit.dirs == 0 && !vfs_glue_ancestor(b, b->guest)) {
+                            /* Cached negative lookup across upper + all --lower layers:
+                             * pure read-only queries short-circuit -ENOENT with 0 syscalls. */
+                            return -ENOENT;
+                        }
+                    }
+                    b->umemo.valid = false;
+                }
             }
         }
     }
@@ -942,7 +1207,8 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
             return -EACCES;
     }
     if (rc >= 0 && b->mutation && g_payload_config.guard >= GUARD_PATHS &&
-        !(mounts_enabled() && vfs_loop_device(b->guest) != -1)) {
+        !(mounts_enabled() && vfs_loop_device(b->guest) != -1) &&
+        !ns_domain_match_proc_file(b->guest, NULL)) {
         size_t mount;
         rc = binding_table_mount_id(&b->table, b->guest, &mount);
         if (rc < 0) return rc;
@@ -957,24 +1223,54 @@ static int resolve_once(Bridge *b, int dirfd, const char *path, bool follow)
         int u = union_prepare(b);
         if (u < 0) return u;
     }
-    /* Populate parent dentry cache when full resolution proved final basename is not a symlink
-     * (both b->guest and b->host end with "/" + base) and both requested & canonical parents are cacheable. */
-    if (rc == 0 && can_cache_parent && b->union_layer < 0) {
+    /* Populate parent dentry cache when full resolution proved parent is cacheable
+     * (either non-symlink final basename, or same-directory symlink inside a root-union dir). */
+    if (rc == 0 && can_cache_parent) {
         size_t total_glen = strlen(b->guest);
         size_t total_hlen = strlen(b->host);
-        if (total_glen > blen + 1 && total_hlen > blen + 1 &&
-            b->guest[total_glen - blen - 1] == '/' &&
-            b->host[total_hlen - blen - 1] == '/' &&
-            dentry_bytes_eq(b->guest + total_glen - blen, base, blen) &&
-            dentry_bytes_eq(b->host + total_hlen - blen, base, blen)) {
-            size_t canon_plen = total_glen - blen - 1;
-            if (canon_plen < PARENT_DENTRY_GMAX &&
-                parent_is_cacheable(b, path, plen) &&
-                (canon_plen == plen && dentry_bytes_eq(b->guest, path, plen)
-                     ? true
-                     : parent_is_cacheable(b, b->guest, canon_plen))) {
-                parent_dentry_store(b, path, plen, b->guest, canon_plen, b->host, total_hlen - blen - 1);
+        bool same_base = (total_glen > blen + 1 && total_hlen > blen + 1 &&
+                          b->guest[total_glen - blen - 1] == '/' &&
+                          b->host[total_hlen - blen - 1] == '/' &&
+                          dentry_bytes_eq(b->guest + total_glen - blen, base, blen) &&
+                          dentry_bytes_eq(b->host + total_hlen - blen, base, blen));
+        bool is_union = (b->final_view == &b->views[0] && b->union_on && b->root_union);
+        size_t canon_plen = 0;
+        size_t host_plen = 0;
+        bool ok_pop = false;
+        if (same_base && !b->final_symlink_followed) {
+            canon_plen = total_glen - blen - 1;
+            host_plen = total_hlen - blen - 1;
+            ok_pop = (b->union_layer < 0 && !is_union) || is_union;
+        } else if (is_union && total_glen > plen + 1 &&
+                   b->guest[plen] == '/' &&
+                   dentry_bytes_eq(b->guest, path, plen)) {
+            /* Final component was a same-directory symlink (e.g. libfoo.so.0 -> libfoo.so.0.1);
+             * verify there is no further '/' after plen. */
+            const char *tail = b->guest + plen + 1;
+            bool plain = true;
+            for (size_t k = 0; tail[k]; k++) {
+                if (tail[k] == '/') { plain = false; break; }
             }
+            if (plain) {
+                canon_plen = plen;
+                ok_pop = true;
+            }
+        }
+        if (ok_pop && canon_plen > 0 && canon_plen < PARENT_DENTRY_GMAX &&
+            parent_is_cacheable(b, path, plen, is_union) &&
+            (canon_plen == plen && dentry_bytes_eq(b->guest, path, plen)
+                 ? true
+                 : parent_is_cacheable(b, b->guest, canon_plen, is_union))) {
+            uint32_t dmask = 0u, cmask = 0u;
+            if (is_union && b->views[0].ro_upper && b->umemo.valid &&
+                b->umemo.view == &b->views[0] && b->umemo.length == canon_plen &&
+                dentry_bytes_eq(b->umemo.rel, b->guest, canon_plen)) {
+                dmask = b->umemo.mask;
+                cmask = b->umemo.child_mask;
+            }
+            parent_dentry_store(b, path, plen, b->guest, canon_plen,
+                                b->host, host_plen, is_union ? 1u : 0u,
+                                dmask, cmask);
         }
     }
     return rc;

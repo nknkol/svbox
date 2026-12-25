@@ -4,6 +4,8 @@
 
 #include "hook_runtime.h"
 #include "config.h"
+#include "lazy_exec.h"
+#include "mem_fastpath.h"
 #include "platform.h"
 #include "sigsafe_lock.h"
 #include "stub.h"
@@ -94,6 +96,8 @@ extern char __ehdr_start[], _end[];
 
 static int protected_add(uintptr_t lo, uintptr_t hi)
 {
+    if (hi > lo)
+        mem_fp_mark_protected(lo, (size_t)(hi - lo));
     uint64_t abase = g_payload_config.internal_arena_base;
     uint64_t asize = g_payload_config.internal_arena_size;
     if (abase && asize && lo >= (uintptr_t)abase && hi <= (uintptr_t)(abase + asize))
@@ -215,7 +219,7 @@ long svbox_internal_mmap(size_t len, int prot, int flags, int fd, long off)
             }
         }
     }
-    return raw_syscall(__NR_mmap, 0, (long)len, prot, flags, fd, off);
+    return raw_syscall(__NR_mmap, 0x3f70000000L, (long)len, prot, flags, fd, off);
 }
 
 void svbox_internal_munmap(void *addr, size_t len)
@@ -328,6 +332,8 @@ static inline void vma_unlock(void)
 
 static inline void vma_note_bounds_locked(uintptr_t s, uintptr_t e)
 {
+    if (e > s)
+        mem_fp_mark_tracked(s, (size_t)(e - s));
     uintptr_t cur_min = __atomic_load_n(&g_vma_min_start, __ATOMIC_RELAXED);
     uintptr_t cur_max = __atomic_load_n(&g_vma_max_end, __ATOMIC_RELAXED);
     if (s < cur_min) __atomic_store_n(&g_vma_min_start, s, __ATOMIC_RELEASE);
@@ -997,6 +1003,7 @@ static void island_pool_record(uintptr_t code_lo, size_t code_len, uintptr_t isl
 {
     if (!code_len || !island_base || !island_len)
         return;
+    mem_fp_mark_tracked(code_lo, code_len);
     pool_lock();
     for (unsigned i = 0; i < POOL_TRACK_MAX; i++) {
         if (!g_tracks[i].island_base) {
@@ -1047,14 +1054,22 @@ void hook_on_munmap(uintptr_t addr, size_t len)
         island_pool_free(free_bases[i], free_lens[i]);
 }
 
+static int runtime_brk_cb(uintptr_t site, void *ctx)
+{
+    (void)ctx;
+    return brk_site_add(site);
+}
+
 long install_hook_prot(void *target_base, size_t target_size, void *payload_entry, int prot)
 {
     if (!target_base || !payload_entry || target_size < 4)
         return 0;
     /* Other threads may already run this code: keep it executable while
      * patching (each branch is a single aligned store). */
-    return island_hook_range((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
-                             PROT_READ | PROT_WRITE | PROT_EXEC, prot);
+    return island_hook_code_hybrid((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
+                                   PROT_READ | PROT_WRITE | PROT_EXEC, prot,
+                                   NULL, 0, NULL, 0, NULL,
+                                   runtime_brk_cb, NULL);
 }
 
 long install_hook_file(void *target_base, size_t target_size, void *payload_entry, int prot,
@@ -1079,32 +1094,228 @@ long install_hook_file(void *target_base, size_t target_size, void *payload_entr
             if (svc_cache_lookup(cache, &key, cached_sites, 1024u, &hit_cnt)) {
                 if (hit_cnt == 0)
                     return 0;
-                return island_hook_sites((uintptr_t)target_base, target_size,
-                                         (uintptr_t)payload_entry, writable, prot,
-                                         cached_sites, hit_cnt);
+                return island_hook_sites_hybrid((uintptr_t)target_base, target_size,
+                                                (uintptr_t)payload_entry, writable, prot,
+                                                cached_sites, hit_cnt,
+                                                runtime_brk_cb, NULL);
             }
         }
     }
 
     struct island_code code[ISLAND_CODE_MAX];
-    /* Section headers do not limit control flow: only with the seccomp
-     * backstop catching anything skipped may scanning trust them. */
     int ranges = g_payload_config.seccomp_backstop ?
         island_code_ranges(fd, file_off, target_size, code) : 0;
     if (ranges < 0) {
-        /* Valid ELF with SHF_EXECINSTR sections elsewhere, 0 overlap here. */
         if (has_key)
             svc_cache_store(cache, &key, NULL, 0);
         return 0;
     }
 
     size_t found_sites = 0;
-    long rc = island_hook_code_ex((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
-                                  writable, prot, code, ranges,
-                                  has_key ? cached_sites : NULL, 1024u, &found_sites);
+    long rc = island_hook_code_hybrid((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
+                                      writable, prot, code, ranges,
+                                      has_key ? cached_sites : NULL, 1024u, &found_sites,
+                                      runtime_brk_cb, NULL);
     if (rc >= 0 && has_key && found_sites <= 1024u)
         svc_cache_store(cache, &key, cached_sites, found_sites);
     return rc;
+}
+
+/* ---- Verified-clean JIT RX cache (skips rescan when no PROT_WRITE intervened) ---- */
+#define RX_CACHE_SLOTS 64u
+struct rx_cache_entry {
+    uintptr_t lo;
+    uintptr_t hi;
+};
+static struct rx_cache_entry g_rx_cache[RX_CACHE_SLOTS];
+static uint32_t g_rx_cache_next;
+static struct svbox_sigsafe_lock g_rx_cache_lock;
+
+int hook_rx_cache_check(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return 0;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return 0;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return 0;
+    int hit = 0;
+    svbox_sigsafe_lock(&g_rx_cache_lock);
+    for (uint32_t i = 0; i < RX_CACHE_SLOTS; i++) {
+        if (g_rx_cache[i].hi && lo >= g_rx_cache[i].lo && hi <= g_rx_cache[i].hi) {
+            hit = 1;
+            break;
+        }
+    }
+    svbox_sigsafe_unlock(&g_rx_cache_lock);
+    return hit;
+}
+
+void hook_rx_cache_add(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    /* Route future mprotect(..., PROT_WRITE) on this bucket to slow_path so
+     * cache invalidation is guaranteed before any write to JIT pages. */
+    mem_fp_mark_mprot_slow(lo, (size_t)(hi - lo));
+    mem_fp_mark_tracked(lo, (size_t)(hi - lo));
+    svbox_sigsafe_lock(&g_rx_cache_lock);
+    for (uint32_t i = 0; i < RX_CACHE_SLOTS; i++) {
+        if (g_rx_cache[i].lo == lo && g_rx_cache[i].hi == hi) {
+            svbox_sigsafe_unlock(&g_rx_cache_lock);
+            return;
+        }
+    }
+    uint32_t slot = g_rx_cache_next++ & (RX_CACHE_SLOTS - 1u);
+    g_rx_cache[slot].lo = lo;
+    g_rx_cache[slot].hi = hi;
+    svbox_sigsafe_unlock(&g_rx_cache_lock);
+}
+
+void hook_rx_cache_invalidate(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    svbox_sigsafe_lock(&g_rx_cache_lock);
+    for (uint32_t i = 0; i < RX_CACHE_SLOTS; i++) {
+        if (g_rx_cache[i].hi && g_rx_cache[i].hi > lo && g_rx_cache[i].lo < hi) {
+            g_rx_cache[i].lo = 0;
+            g_rx_cache[i].hi = 0;
+        }
+    }
+    svbox_sigsafe_unlock(&g_rx_cache_lock);
+}
+
+/* ---- Untouched PROT_NONE anonymous reservation tracker ---- */
+#define ZERO_ANON_SLOTS 64u
+#define ZERO_ANON_MIN   (256u * 1024u)
+#define ZERO_ANON_MAX   (512u * 1024u * 1024u)
+
+struct zero_anon_entry {
+    uintptr_t lo;
+    uintptr_t hi;
+};
+static struct zero_anon_entry g_zero_anon[ZERO_ANON_SLOTS];
+static uint32_t g_zero_anon_active;
+static struct svbox_sigsafe_lock g_zero_anon_lock;
+
+static void zero_anon_carve_locked(uintptr_t lo, uintptr_t hi)
+{
+    for (uint32_t i = 0; i < ZERO_ANON_SLOTS; i++) {
+        uintptr_t s = g_zero_anon[i].lo;
+        uintptr_t e = g_zero_anon[i].hi;
+        if (!e || hi <= s || lo >= e)
+            continue;
+        if (lo <= s && hi >= e) {
+            g_zero_anon[i].lo = 0;
+            g_zero_anon[i].hi = 0;
+            g_zero_anon_active--;
+        } else if (lo <= s) {
+            g_zero_anon[i].lo = hi;
+        } else if (hi >= e) {
+            g_zero_anon[i].hi = lo;
+        } else {
+            /* Split [s, e) -> [s, lo) + [hi, e). */
+            g_zero_anon[i].hi = lo;
+            for (uint32_t j = 0; j < ZERO_ANON_SLOTS; j++) {
+                if (!g_zero_anon[j].hi) {
+                    g_zero_anon[j].lo = hi;
+                    g_zero_anon[j].hi = e;
+                    g_zero_anon_active++;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void hook_zero_anon_add(uintptr_t addr, size_t len)
+{
+    if (len < ZERO_ANON_MIN || len > ZERO_ANON_MAX)
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo || (size_t)(hi - lo) > ZERO_ANON_MAX)
+        return;
+    /* Route all future mprotect/munmap in this region to slow_path so any
+     * transition out of PROT_NONE is guaranteed to remove/consume it. */
+    mem_fp_mark_mprot_slow(lo, (size_t)(hi - lo));
+    mem_fp_mark_tracked(lo, (size_t)(hi - lo));
+    svbox_sigsafe_lock(&g_zero_anon_lock);
+    zero_anon_carve_locked(lo, hi);
+    for (uint32_t i = 0; i < ZERO_ANON_SLOTS; i++) {
+        if (!g_zero_anon[i].hi) {
+            g_zero_anon[i].lo = lo;
+            g_zero_anon[i].hi = hi;
+            __atomic_store_n(&g_zero_anon_active, g_zero_anon_active + 1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    svbox_sigsafe_unlock(&g_zero_anon_lock);
+}
+
+void hook_zero_anon_remove(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_zero_anon_active, __ATOMIC_ACQUIRE))
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    svbox_sigsafe_lock(&g_zero_anon_lock);
+    zero_anon_carve_locked(lo, hi);
+    __atomic_store_n(&g_zero_anon_active, g_zero_anon_active, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_zero_anon_lock);
+}
+
+int hook_zero_anon_consume(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_zero_anon_active, __ATOMIC_ACQUIRE))
+        return 0;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return 0;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return 0;
+    int covered = 0;
+    svbox_sigsafe_lock(&g_zero_anon_lock);
+    for (uint32_t i = 0; i < ZERO_ANON_SLOTS; i++) {
+        uintptr_t s = g_zero_anon[i].lo;
+        uintptr_t e = g_zero_anon[i].hi;
+        if (e && lo >= s && hi <= e) {
+            covered = 1;
+            break;
+        }
+    }
+    zero_anon_carve_locked(lo, hi);
+    __atomic_store_n(&g_zero_anon_active, g_zero_anon_active, __ATOMIC_RELEASE);
+    svbox_sigsafe_unlock(&g_zero_anon_lock);
+    return covered;
 }
 
 int install_hook(void *target_base, size_t target_size, void *payload_entry, size_t payload_size)

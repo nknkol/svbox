@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
+#include "clone_notify.h"
 #include "config.h"
 #include "container_state.h"
 #include "dispatch.h"
@@ -16,9 +17,16 @@
 #include "hook_runtime.h"
 #include "host_syscall.h"
 #include "hybrid_exec.h"
+#include "lazy_exec.h"
+#include "ns_domain.h"
+#include "seccomp_emu.h"
+#include "mem_fastpath.h"
 #include "payload_util.h"
+#define PAYLOAD_BUILD 1
 #include "platform.h"
+#include "prof.h"
 #include "sigsafe_lock.h"
+#include "sysv_ipc.h"
 #include "vdev.h"
 #include "vfs_bridge.h"
 
@@ -94,7 +102,8 @@ static void offline_svc_scan_rx(uintptr_t base, size_t len)
         uintptr_t zero = 0;
         if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &zero, slot_va, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_fetch_add(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+            int n = __atomic_add_fetch(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+            mem_fp_set_offline_pending(n > 0 ? (uint32_t)n : 0u);
             return;
         }
     }
@@ -116,7 +125,8 @@ static void offline_svc_try_activate(uintptr_t lo, size_t len)
         if (slot_va && slot_va >= lo && slot_va + sizeof(uint64_t) <= hi) {
             if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &slot_va, 0, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                __atomic_fetch_sub(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+                int n = __atomic_sub_fetch(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+                mem_fp_set_offline_pending(n > 0 ? (uint32_t)n : 0u);
                 offline_svc_update_fast_io();
                 __atomic_store_n((uint64_t *)slot_va, target, __ATOMIC_RELEASE);
             }
@@ -139,7 +149,8 @@ static void offline_svc_drop_pending(uintptr_t lo, size_t len)
         if (slot_va && slot_va >= lo && slot_va < hi) {
             if (__atomic_compare_exchange_n(&g_offline_svc_pending[i], &slot_va, 0, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                __atomic_fetch_sub(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+                int n = __atomic_sub_fetch(&g_offline_svc_pending_cnt, 1, __ATOMIC_RELEASE);
+                mem_fp_set_offline_pending(n > 0 ? (uint32_t)n : 0u);
             }
         }
     }
@@ -150,11 +161,16 @@ extern void fast_passthrough_after(void);
 /* Tracks whether the guest installed a seccomp filter and whether its BPF
  * returns SECCOMP_RET_TRAP with zero (bit 0) or nonzero (bit 1) trap data. */
 static volatile uint32_t g_guest_seccomp_trap_flags = 0;
-static volatile int g_guest_seccomp_installed = 0;
+volatile int g_guest_seccomp_installed = 0;
 
 static long passthrough(long number, const long a[6])
 {
-    return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    long rc = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (__builtin_expect(rc == -EFAULT && lazy_exec_active(), 0)) {
+        if (lazy_exec_fix_efault(number, a))
+            rc = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }
+    return rc;
 }
 
 typedef unsigned char disp_u8x16 __attribute__((vector_size(16)));
@@ -267,6 +283,44 @@ static int should_skip_inline_patch_fd(int fd)
     return 0;
 }
 
+static int is_foreign_arch_elf_fd(int fd)
+{
+    if (fd < 0 || g_payload_config.isolate)
+        return 0;
+    unsigned char hdr[20];
+    if (raw_syscall(__NR_pread64, fd, (long)hdr, (long)sizeof(hdr), 0, 0, 0) != (long)sizeof(hdr))
+        return 0;
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F')
+        return 0;
+    uint16_t mach = (uint16_t)hdr[18] | ((uint16_t)hdr[19] << 8);
+    return mach != 183 /* EM_AARCH64 */;
+}
+
+static int allow_ro_shared_exec_file(int fd, int prot)
+{
+    if (fd < 0 || (prot & PROT_WRITE))
+        return 0;
+    long fl = raw_syscall(__NR_fcntl, fd, 3 /* F_GETFL */, 0, 0, 0, 0);
+    if (fl < 0 || (fl & 3 /* O_ACCMODE */) != 0 /* O_RDONLY */)
+        return 0;
+    struct stat st;
+    if (raw_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) < 0 ||
+        (st.st_mode & 0170000u /* S_IFMT */) != 0100000u /* S_IFREG */)
+        return 0;
+    char link[48] = "/proc/self/fd/", digits[16], target[32];
+    size_t pos = 14;
+    int dn = 0;
+    unsigned uv = (unsigned)fd;
+    do { digits[dn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && dn < 15);
+    while (dn > 0) link[pos++] = digits[--dn];
+    link[pos] = '\0';
+    long n = raw_syscall(__NR_readlinkat, -100 /* AT_FDCWD */, (long)link, (long)target,
+                         (long)(sizeof(target) - 1), 0, 0);
+    if (n >= 7 && !strncmp(target, "/memfd:", 7))
+        return 0;
+    return 1;
+}
+
 /* An executable file mapping becomes an anonymous copy (code signing
  * refuses executable file pages on HarmonyOS), patched while writable and
  * made executable once. Fail closed: no unhooked syscall is left runnable. */
@@ -274,15 +328,27 @@ static long map_exec_copy(const long a[6])
 {
     unsigned long len = (unsigned long)a[1];
     int prot = (int)a[2], fd = (int)a[4];
+    int skip_patch = should_skip_inline_patch_fd(fd) || is_foreign_arch_elf_fd(fd);
+    if (!skip_patch && g_payload_config.ro_exec_policy == 0 &&
+        lazy_exec_enabled_for_len(len)) {
+        long lret = lazy_exec_map_file(a);
+        if (lret != -ENOSYS)
+            return lret;
+    }
+    if (!skip_patch && g_payload_config.ro_exec_policy == 0) {
+        long sret = lazy_exec_map_shared_eager(a);
+        if (sret != -ENOSYS)
+            return sret;
+    }
     long mapped = raw_syscall(__NR_mmap, a[0], (long)len, PROT_READ | PROT_WRITE,
-                              a[3] | MAP_ANONYMOUS, -1, 0);
+                              (a[3] & ~(0x40L | MAP_TYPE)) | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped < 0)
         return mapped;
     long rc = read_region(fd, (unsigned char *)mapped, len, a[5]);
-    int skip_patch = should_skip_inline_patch_fd(fd) ||
-                     (vdev_compat32_active() && g_payload_config.seccomp_backstop &&
-                      (unsigned long)mapped + len <= 0x100000000UL &&
-                      (unsigned long)mapped + len >= (unsigned long)mapped);
+    skip_patch = skip_patch ||
+                 (vdev_compat32_active() && g_payload_config.seccomp_backstop &&
+                  (unsigned long)mapped + len <= 0x100000000UL &&
+                  (unsigned long)mapped + len >= (unsigned long)mapped);
     if (rc >= 0 && !skip_patch &&
         install_hook_file((void *)mapped, len, (void *)&_start,
                           PROT_READ | PROT_WRITE, fd, (unsigned long)a[5]) < 0) {
@@ -297,6 +363,8 @@ static long map_exec_copy(const long a[6])
         raw_syscall(__NR_munmap, mapped, (long)len, 0, 0, 0, 0);
         return rc;
     }
+    if (a[3] & MAP_FIXED)
+        lazy_exec_remove((uintptr_t)mapped, (size_t)len);
     vma_track_add((uintptr_t)mapped, (size_t)len, (uint64_t)a[5], fd);
     return mapped;
 }
@@ -402,6 +470,7 @@ static void file_priv_vma_add(uintptr_t addr, size_t len)
     g_file_priv_vmas[g_file_priv_count].end = hi;
     g_file_priv_count++;
     file_priv_unlock();
+    mem_fp_mark_tracked(lo, (size_t)(hi - lo));
 }
 
 static void file_priv_vma_remove(uintptr_t addr, size_t len)
@@ -435,6 +504,106 @@ static int file_priv_vma_overlaps(uintptr_t addr, size_t len)
     file_priv_lock();
     for (uint32_t i = 0; i < g_file_priv_count; i++) {
         if (g_file_priv_vmas[i].end > lo && g_file_priv_vmas[i].start < hi) {
+            hit = 1;
+            break;
+        }
+    }
+    file_priv_unlock();
+    return hit;
+}
+
+#define UNLINKED_SHM_VMA_MAX 64
+static struct file_priv_vma g_shm_vmas[UNLINKED_SHM_VMA_MAX];
+static uint32_t g_shm_vma_count = 0;
+
+static void unlinked_shm_vma_remove_locked(uintptr_t lo, uintptr_t hi)
+{
+    uint32_t i = 0;
+    while (i < g_shm_vma_count) {
+        uintptr_t s = g_shm_vmas[i].start;
+        uintptr_t e = g_shm_vmas[i].end;
+        if (e <= lo || s >= hi) {
+            i++;
+            continue;
+        }
+        if (s >= lo && e <= hi) {
+            g_shm_vmas[i] = g_shm_vmas[--g_shm_vma_count];
+            continue;
+        }
+        if (s < lo && e > hi) {
+            g_shm_vmas[i].end = lo;
+            if (g_shm_vma_count < UNLINKED_SHM_VMA_MAX) {
+                g_shm_vmas[g_shm_vma_count].start = hi;
+                g_shm_vmas[g_shm_vma_count].end = e;
+                g_shm_vma_count++;
+            }
+            i++;
+        } else if (s < lo) {
+            g_shm_vmas[i].end = lo;
+            i++;
+        } else {
+            g_shm_vmas[i].start = hi;
+            i++;
+        }
+    }
+}
+
+static void unlinked_shm_vma_add(uintptr_t addr, size_t len)
+{
+    if (!len)
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    file_priv_lock();
+    unlinked_shm_vma_remove_locked(lo, hi);
+    if (g_shm_vma_count >= UNLINKED_SHM_VMA_MAX) {
+        for (uint32_t j = 1; j < UNLINKED_SHM_VMA_MAX; j++)
+            g_shm_vmas[j - 1] = g_shm_vmas[j];
+        g_shm_vma_count = UNLINKED_SHM_VMA_MAX - 1;
+    }
+    g_shm_vmas[g_shm_vma_count].start = lo;
+    g_shm_vmas[g_shm_vma_count].end = hi;
+    g_shm_vma_count++;
+    file_priv_unlock();
+    mem_fp_mark_tracked(lo, (size_t)(hi - lo));
+}
+
+static void unlinked_shm_vma_remove(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_shm_vma_count, __ATOMIC_RELAXED))
+        return;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return;
+    file_priv_lock();
+    unlinked_shm_vma_remove_locked(lo, hi);
+    file_priv_unlock();
+}
+
+static int unlinked_shm_vma_contains(uintptr_t addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&g_shm_vma_count, __ATOMIC_RELAXED))
+        return 0;
+    uintptr_t lo = addr & ~(uintptr_t)4095ul;
+    uintptr_t raw_end = addr + len;
+    if (raw_end < addr)
+        return 0;
+    uintptr_t hi = (raw_end + 4095ul) & ~(uintptr_t)4095ul;
+    if (hi <= lo)
+        return 0;
+    int hit = 0;
+    file_priv_lock();
+    for (uint32_t i = 0; i < g_shm_vma_count; i++) {
+        if (g_shm_vmas[i].start <= lo && g_shm_vmas[i].end >= hi) {
             hit = 1;
             break;
         }
@@ -733,17 +902,344 @@ static int vma_range_has_exec(uintptr_t addr, size_t len)
 
 /* Executable memory is readable (the hook scanner reads it) and hooked
  * before any of it can run. */
-static long map_exec(long number, long a[6])
+static int str_has_sub(const char *s, const char *sub)
+{
+    if (!s || !sub || !*sub) return 0;
+    size_t nl = strlen(sub);
+    for (const char *p = s; *p; p++) {
+        if (*p == sub[0] && !strncmp(p, sub, nl))
+            return 1;
+    }
+    return 0;
+}
+
+/* Exposed to entry.S: number of threads currently sleeping in multi-waiter futex_waitv. */
+volatile uint32_t g_fwaitv_multi_active = 0;
+
+#define FWAITV_SLOTS     128u
+#define FWAITV_MAX_ADDRS 16u
+struct fwaitv_waiter_slot {
+    uint32_t state;         /* 0 = free, 1 = filling, 2 = active */
+    uint32_t nr;            /* stored uaddr count (<= FWAITV_MAX_ADDRS) */
+    uint32_t primary_flags; /* 0 or 128 (FUTEX_PRIVATE_FLAG) */
+    uint32_t _pad;
+    uint64_t primary_uaddr;
+    uint64_t uaddrs[FWAITV_MAX_ADDRS];
+};
+static struct fwaitv_waiter_slot g_fwaitv_slots[FWAITV_SLOTS];
+static uint64_t g_fwaitv_slot_mask[2];
+static uint64_t g_fwaitv_nr1_cnt;
+static uint64_t g_fwaitv_nr2_cnt;
+
+static inline void svbox_enforce_cpuset_self(void)
+{
+    uint64_t mask = g_payload_config.cpu_mask;
+    if (!mask)
+        return;
+    unsigned int cur_cpu = 0;
+    if (raw_syscall(168 /* __NR_getcpu */, (long)(uintptr_t)&cur_cpu, 0, 0, 0, 0, 0) == 0 &&
+        cur_cpu < 64u && !(mask & (1ULL << cur_cpu))) {
+        unsigned long kmask[2] = { (unsigned long)mask, 0ul };
+        raw_syscall(__NR_sched_setaffinity, 0, sizeof(kmask), (long)kmask, 0, 0, 0);
+    }
+}
+
+/* Called after intra-process FUTEX_WAKE(uaddr): wake any sleeping multi-waiter
+ * futex_waitv thread waiting on uaddr in 0us via FUTEX_WAKE_BITSET(0x80000000). */
+static void svbox_fwaitv_notify_wake(uint64_t uaddr)
+{
+    for (unsigned int w = 0; w < 2u; w++) {
+        uint64_t mask = __atomic_load_n(&g_fwaitv_slot_mask[w], __ATOMIC_ACQUIRE);
+        while (mask) {
+            unsigned int bit = (unsigned int)__builtin_ctzll(mask);
+            mask &= (mask - 1ULL);
+            unsigned int idx = (w << 6) | bit;
+            struct fwaitv_waiter_slot *s = &g_fwaitv_slots[idx];
+            if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != 2u)
+                continue;
+            uint32_t n = __atomic_load_n(&s->nr, __ATOMIC_RELAXED);
+            if (n > FWAITV_MAX_ADDRS) n = FWAITV_MAX_ADDRS;
+            uint64_t prim = __atomic_load_n(&s->primary_uaddr, __ATOMIC_RELAXED);
+            if (prim == uaddr)
+                continue; /* kernel FUTEX_WAKE(uaddr) already woke it */
+            for (uint32_t k = 0; k < n; k++) {
+                if (__atomic_load_n(&s->uaddrs[k], __ATOMIC_RELAXED) == uaddr) {
+                    uint32_t pflags = __atomic_load_n(&s->primary_flags, __ATOMIC_RELAXED);
+                    /* Re-verify slot is still active with same primary before waking. */
+                    if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == 2u &&
+                        __atomic_load_n(&s->primary_uaddr, __ATOMIC_RELAXED) == prim) {
+                        raw_syscall(__NR_futex, (long)(uintptr_t)prim,
+                                    10 /* FUTEX_WAKE_BITSET */ | (int)pflags,
+                                    0x7fffffff, 0, 0, (long)0x80000000u);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* Userspace emulation of Linux 5.16+ futex_waitv(2) (syscall 449) on top of
+ * native FUTEX_WAIT_BITSET + intra-process FUTEX_WAKE_BITSET(0x80000000) hook,
+ * giving 0us wakeup for both single-waiter and multi-waiter Wine/Proton fsync. */
+static long svbox_emulate_futex_waitv(long a0, long a1, long a2, long a3, long a4)
+{
+    struct sv_futex_waitv {
+        uint64_t val;
+        uint64_t uaddr;
+        uint32_t flags;
+        uint32_t reserved;
+    };
+    struct sv_timespec {
+        long tv_sec;
+        long tv_nsec;
+    };
+    const struct sv_futex_waitv *waiters = (const struct sv_futex_waitv *)(uintptr_t)a0;
+    unsigned int nr = (unsigned int)a1;
+    unsigned int flags = (unsigned int)a2;
+    const struct sv_timespec *timeout = (const struct sv_timespec *)(uintptr_t)a3;
+    int clockid = (int)a4;
+
+    if (flags != 0 || !waiters || nr == 0 || nr > 128u)
+        return -EINVAL;
+    if (timeout) {
+        if (clockid != 0 /* CLOCK_REALTIME */ && clockid != 1 /* CLOCK_MONOTONIC */)
+            return -EINVAL;
+        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+            return -EINVAL;
+    }
+    for (unsigned int i = 0; i < nr; i++) {
+        if (waiters[i].reserved != 0)
+            return -EINVAL;
+        if ((waiters[i].flags & ~128u /* FUTEX_PRIVATE_FLAG */) != 2u /* FUTEX_32 */)
+            return -EINVAL;
+        if (waiters[i].uaddr == 0 || (waiters[i].uaddr & 3ULL) != 0)
+            return -EINVAL;
+    }
+
+    if (nr == 1u) {
+        uint64_t c1 = __atomic_fetch_add(&g_fwaitv_nr1_cnt, 1ULL, __ATOMIC_RELAXED);
+        if ((c1 & 63ULL) == 0ULL)
+            svbox_enforce_cpuset_self();
+        /* Bitset 0x7FFFFFFF isolates single-waiters from our 0x80000000 multi-waiter wake hook. */
+        int fop = 9 /* FUTEX_WAIT_BITSET */
+                  | ((waiters[0].flags & 128u) ? 128 : 0)
+                  | ((timeout && clockid == 0) ? 256 /* FUTEX_CLOCK_REALTIME */ : 0);
+        long rc = raw_syscall(__NR_futex, (long)(uintptr_t)waiters[0].uaddr,
+                              fop, (long)(uint32_t)waiters[0].val,
+                              (long)(uintptr_t)timeout, 0, (long)0x7FFFFFFFu);
+        return (rc == 0) ? 0 : rc;
+    }
+
+    uint64_t call_cnt = __atomic_fetch_add(&g_fwaitv_nr2_cnt, 1ULL, __ATOMIC_RELAXED);
+    svbox_enforce_cpuset_self();
+
+    /* Multi-waiter: immediate check + short yield spin + native FUTEX_WAIT_BITSET
+     * (bitset 0x80000000) registered in g_fwaitv_slots so intra-process FUTEX_WAKE
+     * on ANY waiters[0..nr-1] wakes this thread in 0us, while cross-process wakes
+     * on primary wake in 0us and cold cross-process waiters wake within <= 0.25-2ms. */
+    static uint64_t g_fwaitv_hot[128];
+    static uint32_t g_fwaitv_hot_idx;
+
+    for (unsigned int i = 0; i < nr; i++) {
+        uint32_t cur = __atomic_load_n((const uint32_t *)(uintptr_t)waiters[i].uaddr, __ATOMIC_ACQUIRE);
+        if (cur != (uint32_t)waiters[i].val)
+            return -EAGAIN;
+    }
+    for (int sp = 0; sp < 48; sp++) {
+        __asm__ volatile("yield" ::: "memory");
+        for (unsigned int i = 0; i < nr; i++) {
+            uint32_t cur = __atomic_load_n((const uint32_t *)(uintptr_t)waiters[i].uaddr, __ATOMIC_ACQUIRE);
+            if (cur != (uint32_t)waiters[i].val)
+                return -EAGAIN;
+        }
+    }
+
+    unsigned int primary = 0;
+    for (unsigned int i = 0; i < nr; i++) {
+        uint64_t ua = waiters[i].uaddr;
+        for (unsigned int h = 0; h < 128u; h++) {
+            if (__atomic_load_n(&g_fwaitv_hot[h], __ATOMIC_RELAXED) == ua) {
+                primary = i;
+                goto found_primary;
+            }
+        }
+    }
+found_primary:;
+
+    /* Claim a waiter slot so intra-process FUTEX_WAKE on ANY waiters[k] wakes us in 0us. */
+    int my_slot = -1;
+    uint32_t start_slot = (uint32_t)(call_cnt & (FWAITV_SLOTS - 1u));
+    for (unsigned int probe = 0; probe < FWAITV_SLOTS; probe++) {
+        unsigned int idx = (start_slot + probe) & (FWAITV_SLOTS - 1u);
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_fwaitv_slots[idx].state, &expected, 1u,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            my_slot = (int)idx;
+            struct fwaitv_waiter_slot *s = &g_fwaitv_slots[idx];
+            uint32_t store_nr = (nr < FWAITV_MAX_ADDRS) ? nr : FWAITV_MAX_ADDRS;
+            s->primary_uaddr = waiters[primary].uaddr;
+            s->primary_flags = waiters[primary].flags & 128u;
+            s->nr = store_nr;
+            for (uint32_t k = 0; k < store_nr; k++)
+                s->uaddrs[k] = waiters[k].uaddr;
+            __atomic_store_n(&s->state, 2u, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&g_fwaitv_slot_mask[idx >> 6], 1ULL << (idx & 63u), __ATOMIC_SEQ_CST);
+            __atomic_fetch_add(&g_fwaitv_multi_active, 1u, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+
+    long ret_val = -ETIMEDOUT;
+    /* Re-check all waiters AFTER publishing slot to eliminate lost-wakeup race. */
+    for (unsigned int i = 0; i < nr; i++) {
+        uint32_t cur = __atomic_load_n((const uint32_t *)(uintptr_t)waiters[i].uaddr, __ATOMIC_ACQUIRE);
+        if (cur != (uint32_t)waiters[i].val) {
+            ret_val = -EAGAIN;
+            goto done_unreg;
+        }
+    }
+
+    const int clk = timeout ? clockid : 1 /* CLOCK_MONOTONIC */;
+    const int fop = 9 /* FUTEX_WAIT_BITSET */
+                    | ((waiters[primary].flags & 128u) ? 128 : 0)
+                    | ((clk == 0) ? 256 /* FUTEX_CLOCK_REALTIME */ : 0);
+    long slice_ns = 250000L; /* 0.25 ms -> ramps up to 2 ms (only needed for cold cross-process wakes) */
+    for (;;) {
+        struct sv_timespec now = { 0, 0 };
+        raw_syscall(__NR_clock_gettime, clk, (long)(uintptr_t)&now, 0, 0, 0, 0);
+        if (timeout && (now.tv_sec > timeout->tv_sec ||
+                        (now.tv_sec == timeout->tv_sec && now.tv_nsec >= timeout->tv_nsec))) {
+            ret_val = -ETIMEDOUT;
+            break;
+        }
+        struct sv_timespec slice_end = now;
+        slice_end.tv_nsec += slice_ns;
+        if (slice_end.tv_nsec >= 1000000000L) {
+            slice_end.tv_sec += 1;
+            slice_end.tv_nsec -= 1000000000L;
+        }
+        if (timeout && (slice_end.tv_sec > timeout->tv_sec ||
+                        (slice_end.tv_sec == timeout->tv_sec && slice_end.tv_nsec > timeout->tv_nsec))) {
+            slice_end = *timeout;
+        }
+        long rc = raw_syscall(__NR_futex, (long)(uintptr_t)waiters[primary].uaddr,
+                              fop, (long)(uint32_t)waiters[primary].val,
+                              (long)(uintptr_t)&slice_end, 0, (long)0x80000000u);
+        if (rc == 0) {
+            /* Woken in 0us by either kernel FUTEX_WAKE(primary) or our FUTEX_WAKE_BITSET hook! */
+            int matched = -1;
+            for (unsigned int i = 0; i < nr; i++) {
+                uint32_t cur = __atomic_load_n((const uint32_t *)(uintptr_t)waiters[i].uaddr, __ATOMIC_ACQUIRE);
+                if (cur != (uint32_t)waiters[i].val) {
+                    matched = (int)i;
+                    break;
+                }
+            }
+            if (matched >= 0) {
+                ret_val = (long)matched;
+                break;
+            }
+            /* Genuine spurious wake or already re-armed: loop back and re-sleep. */
+            continue;
+        }
+        if (rc == -EAGAIN || rc == -EINTR) {
+            ret_val = rc;
+            break;
+        }
+        if (rc != -ETIMEDOUT) {
+            ret_val = rc;
+            break;
+        }
+        for (unsigned int i = 0; i < nr; i++) {
+            uint32_t cur = __atomic_load_n((const uint32_t *)(uintptr_t)waiters[i].uaddr, __ATOMIC_ACQUIRE);
+            if (cur != (uint32_t)waiters[i].val) {
+                if (i != primary) {
+                    uint32_t hslot = __atomic_fetch_add(&g_fwaitv_hot_idx, 1u, __ATOMIC_RELAXED) & 127u;
+                    __atomic_store_n(&g_fwaitv_hot[hslot], waiters[i].uaddr, __ATOMIC_RELAXED);
+                }
+                ret_val = (long)i;
+                goto done_unreg;
+            }
+        }
+        if (slice_ns < 2000000L)
+            slice_ns <<= 1;
+    }
+
+done_unreg:
+    if (my_slot >= 0) {
+        unsigned int idx = (unsigned int)my_slot;
+        __atomic_fetch_sub(&g_fwaitv_multi_active, 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(&g_fwaitv_slot_mask[idx >> 6], ~(1ULL << (idx & 63u)), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_fwaitv_slots[idx].state, 0u, __ATOMIC_RELEASE);
+    }
+    return ret_val;
+}
+
+static int is_wine_proc(void);
+
+/* Returns 1 if fd is an unlinked, non-executable-mode regular file that does
+ * not start with an ELF or PE/MZ header (e.g. Wine wineserver's anonymous
+ * temp-file IPC/session shared memory mapped PROT_READ|PROT_EXEC under WOW64
+ * or READ_IMPLIES_EXEC). Never matches executable binaries. */
+static int is_unlinked_nonexec_data_file(int fd)
+{
+    struct stat st;
+    if (raw_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) != 0)
+        return 0;
+    if ((st.st_mode & 0170000u) != 0100000u)
+        return 0;
+    if (st.st_nlink != 0 || (st.st_mode & 0111u) != 0)
+        return 0;
+    unsigned char hdr[4];
+    long nr = raw_syscall(__NR_pread64, fd, (long)hdr, 4, 0, 0, 0);
+    if (nr >= 4 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F')
+        return 0;
+    if (nr >= 2 && hdr[0] == 'M' && hdr[1] == 'Z')
+        return 0;
+    return 1;
+}
+
+static long map_exec(long number, long a[6], int skip_zero_scan)
 {
     a[2] |= PROT_READ;
+    /* An unlinked, non-executable-mode, non-ELF/non-PE regular file mapped
+     * read-only with PROT_EXEC (both MAP_PRIVATE and MAP_SHARED — e.g. Wine
+     * WOW64 / READ_IMPLIES_EXEC mapping wineserver's shared session_shm
+     * PAGE_READONLY section) is mutable cross-process IPC shared data, never
+     * executable code. Copying it into detached anonymous RAM via
+     * map_exec_copy() breaks Linux page-cache coherency with the writer's
+     * MAP_SHARED mapping; strip PROT_EXEC and keep the real kernel file map. */
+    if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
+        !(a[2] & PROT_WRITE) && is_unlinked_nonexec_data_file((int)a[4])) {
+        long sh_a[6] = { a[0], a[1], a[2] & ~PROT_EXEC, a[3], a[4], a[5] };
+        long sh_rc = passthrough(number, sh_a);
+        if (sh_rc >= 0) {
+            if (a[3] & MAP_FIXED) {
+                vma_track_remove((uintptr_t)sh_rc, (size_t)a[1]);
+                hybrid_exec_remove((uintptr_t)sh_rc, (size_t)a[1]);
+                file_priv_vma_remove((uintptr_t)sh_rc, (size_t)a[1]);
+                unlinked_shm_vma_remove((uintptr_t)sh_rc, (size_t)a[1]);
+                hook_rx_cache_invalidate((uintptr_t)sh_rc, (size_t)a[1]);
+                hook_zero_anon_remove((uintptr_t)sh_rc, (size_t)a[1]);
+                lazy_exec_remove((uintptr_t)sh_rc, (size_t)a[1]);
+            }
+            unlinked_shm_vma_add((uintptr_t)sh_rc, (size_t)a[1]);
+        }
+        return sh_rc;
+    }
     /* A file's executable mapping becomes a hooked private copy, frozen at
      * this point: for a shared mapping, code written later through another
      * mapping of the same object (a JIT's dual mapping of a memfd) would
      * never show, and the copy would run stale bytes. Refused, as HarmonyOS
      * refuses it natively, so the program falls back to anonymous memory. */
     if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
-        (a[3] & MAP_TYPE) != MAP_PRIVATE)
-        return -EACCES;
+        (a[3] & MAP_TYPE) != MAP_PRIVATE) {
+        if (!allow_ro_shared_exec_file((int)a[4], (int)a[2]))
+            return -EACCES;
+        long priv_a[6] = { a[0], a[1], a[2], (a[3] & ~MAP_TYPE) | MAP_PRIVATE, a[4], a[5] };
+        return map_exec_copy(priv_a);
+    }
     if (number == __NR_mmap && !(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0) {
         /* When code pages are kept unmodified (--no-inline-patch with
          * --seccomp-backstop) and executing from an immutable --ro-file-map
@@ -867,6 +1363,7 @@ static long map_exec(long number, long a[6])
             return mret;
         }
     }
+    int was_file_copy = 0;
     long ret;
     if (number == __NR_mmap) {
         ret = passthrough(number, a);
@@ -887,15 +1384,21 @@ static long map_exec(long number, long a[6])
         }
         /* Fresh MAP_ANONYMOUS pages are kernel-zeroed (0 svc #0 instructions);
          * skipping the scan avoids faulting in multi-MiB JIT arenas prematurely. */
-        if (ret >= 0 && (a[3] & MAP_ANONYMOUS))
+        if (ret >= 0 && (a[3] & MAP_ANONYMOUS)) {
+            if (a[3] & MAP_FIXED)
+                lazy_exec_remove((uintptr_t)ret, (size_t)a[1]);
             return ret;
+        }
     } else {
         if (file_priv_vma_overlaps((uintptr_t)a[0], (size_t)a[1])) {
             ret = mprotect_private_exec_copy((unsigned long)a[0], (size_t)a[1], (int)a[2]);
+            was_file_copy = 1;
         } else {
             ret = platform_mprotect_exec(a[0], (unsigned long)a[1], (int)a[2]);
-            if (ret == -EACCES || ret == -EPERM || ret == -EINVAL)
+            if (ret == -EACCES || ret == -EPERM || ret == -EINVAL) {
                 ret = mprotect_private_exec_copy((unsigned long)a[0], (size_t)a[1], (int)a[2]);
+                was_file_copy = 1;
+            }
         }
     }
     if (ret < 0)
@@ -903,24 +1406,38 @@ static long map_exec(long number, long a[6])
     unsigned long base = number == __NR_mmap ? (unsigned long)ret : (unsigned long)a[0];
     /* When --seccomp-backstop is combined with --no-inline-patch*, leave
      * runtime mprotect(..., PROT_EXEC) regions unmodified so self-decrypting
-     * or integrity-checked code stays intact while svc #0 traps cleanly. */
+     * or integrity-checked code stays intact while svc #0 traps cleanly.
+     * Also skip scanning pure anonymous mprotect(..., PROT_EXEC) arenas inside
+     * Wine/FEX processes (64-128 MiB FEX JIT caches and Windows PE VirtualProtect
+     * pages never emit raw Linux svc #0; Linux ELF/SOs still go through mmap or
+     * was_file_copy=1 and remain fully hooked). */
     int skip_mprot_patch = (g_payload_config.seccomp_backstop &&
                             (g_payload_config.no_inline_patch_all ||
                              g_payload_config.no_inline_patch_count > 0 ||
                              (vdev_compat32_active() &&
                               base + (unsigned long)a[1] <= 0x100000000UL &&
-                              base + (unsigned long)a[1] >= base)));
-    if (!skip_mprot_patch &&
-        install_hook_prot((void *)base, (size_t)a[1], (void *)&_start, (int)a[2]) < 0) {
-        /* When --seccomp-backstop is active, leave unpatched svc #0 to the
-         * seccomp SIGSYS backstop instead of failing the mapping. */
-        if (!g_payload_config.seccomp_backstop) {
-            /* Fail closed: drop the mapping (or its execute right). */
-            if (number == __NR_mmap)
-                raw_syscall(__NR_munmap, (long)base, a[1], 0, 0, 0, 0);
-            else
-                raw_syscall(__NR_mprotect, (long)base, a[1], a[2] & ~PROT_EXEC, 0, 0, 0);
-            return -ENOMEM;
+                              base + (unsigned long)a[1] >= base))) ||
+                           (number == __NR_mprotect && !was_file_copy && is_wine_proc());
+    int rx_cached = (number == __NR_mprotect && !(a[2] & PROT_WRITE) &&
+                     hook_rx_cache_check((uintptr_t)base, (size_t)a[1]));
+    if (skip_zero_scan) {
+        if (number == __NR_mprotect && !(a[2] & PROT_WRITE))
+            hook_rx_cache_add((uintptr_t)base, (size_t)a[1]);
+    } else if (!skip_mprot_patch && !rx_cached) {
+        long hrc = install_hook_prot((void *)base, (size_t)a[1], (void *)&_start, (int)a[2]);
+        if (hrc < 0) {
+            /* When --seccomp-backstop is active, leave unpatched svc #0 to the
+             * seccomp SIGSYS backstop instead of failing the mapping. */
+            if (!g_payload_config.seccomp_backstop) {
+                /* Fail closed: drop the mapping (or its execute right). */
+                if (number == __NR_mmap)
+                    raw_syscall(__NR_munmap, (long)base, a[1], 0, 0, 0, 0);
+                else
+                    raw_syscall(__NR_mprotect, (long)base, a[1], a[2] & ~PROT_EXEC, 0, 0, 0);
+                return -ENOMEM;
+            }
+        } else if (number == __NR_mprotect && hrc == 0 && !(a[2] & PROT_WRITE)) {
+            hook_rx_cache_add((uintptr_t)base, (size_t)a[1]);
         }
     }
     return number == __NR_mmap ? ret : 0;
@@ -931,87 +1448,22 @@ static long map_exec(long number, long a[6])
  * and payload images ([LOADER_FIXED_BASE, +16 MiB) and [PAYLOAD_FIXED_BASE,
  * +16 MiB)), so guest seccomp-BPF filters work natively without blocking
  * svbox's internal VFS, broker, or PR_HM_JIT syscalls. */
-struct svbox_sock_filter {
-    uint16_t code;
-    uint8_t jt;
-    uint8_t jf;
-    uint32_t k;
-};
-struct svbox_sock_fprog {
-    uint16_t len;
-    struct svbox_sock_filter *filter;
-};
+/* User-space Seccomp-BPF replaces host kernel seccomp installation so
+ * Chrome/Chromium sandboxes work uniformly on both Linux and HarmonyOS with
+ * zero context switches and without colliding with svbox's payload. */
 
-static long install_wrapped_seccomp(long number, const long a[6], unsigned long fprog_addr)
+static int is_wine_proc(void)
 {
-    if (!fprog_addr)
-        return passthrough(number, a);
-    const struct svbox_sock_fprog *up = (const struct svbox_sock_fprog *)fprog_addr;
-    uint16_t ulen = up->len;
-    const struct svbox_sock_filter *ufilt = up->filter;
-    if (!ufilt || ulen == 0 || ulen > 4087u)
-        return passthrough(number, a);
-
-    uint32_t tflags = 0;
-    for (uint16_t i = 0; i < ulen; i++) {
-        if (ufilt[i].code == 0x06u /* BPF_RET | BPF_K */ &&
-            (ufilt[i].k & 0xffff0000u) == 0x00030000u /* SECCOMP_RET_TRAP */) {
-            tflags |= ((ufilt[i].k & 0xffffu) == 0u) ? 1u : 2u;
-        } else if (ufilt[i].code == 0x16u /* BPF_RET | BPF_A */) {
-            tflags |= 3u;
-        }
-    }
-
-    uintptr_t pay_base = (uintptr_t)&_start;
-    uint32_t ldr_hi = (uint32_t)(LOADER_FIXED_BASE >> 32);
-    uint32_t pay_hi = (uint32_t)(pay_base >> 32);
-    uint32_t pay_lo = (uint32_t)(pay_base & 0xffffffffu);
-    uint32_t pay_end = pay_lo + 0x01000000u;
-    uint32_t fp_after_lo = (uint32_t)((uintptr_t)&fast_passthrough_after & 0xffffffffu);
-    uint32_t fp_svc_lo = (uint32_t)((uintptr_t)&fast_passthrough_svc & 0xffffffffu);
-
-    enum { PREFIX_LEN = 9 };
-    size_t total = (size_t)ulen + PREFIX_LEN;
-    size_t bytes = total * sizeof(struct svbox_sock_filter);
-    struct svbox_sock_filter stack_buf[512];
-    struct svbox_sock_filter *buf = stack_buf;
-    int used_mmap = 0;
-    if (total > 512) {
-        long m = raw_syscall(__NR_mmap, 0, (long)bytes, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m < 0)
-            return -ENOMEM;
-        buf = (struct svbox_sock_filter *)m;
-        used_mmap = 1;
-    }
-    /* Allow internal syscalls from loader and payload ranges while still
-     * routing fast_passthrough's guest svc #0 through the guest filter. */
-    struct svbox_sock_filter prefix[PREFIX_LEN] = {
-        { 0x20, 0, 0, 12u },                  /* 0: ld ip_hi */
-        { 0x15, 0, 7, pay_hi == ldr_hi ? ldr_hi : pay_hi }, /* 1: != hi -> guest[0] */
-        { 0x20, 0, 0, 8u },                   /* 2: ld ip_lo */
-        { 0x35, 0, 4, pay_hi == ldr_hi ? 0x01000000u : 0u }, /* 3: < 16 MiB (loader) -> ALLOW */
-        { 0x35, 0, 4, pay_lo },               /* 4: < pay_lo -> guest[0] */
-        { 0x35, 3, 0, pay_end },              /* 5: >= pay_end -> guest[0] */
-        { 0x15, 2, 0, fp_after_lo },          /* 6: == fast_passthrough_after -> guest[0] */
-        { 0x15, 1, 0, fp_svc_lo },            /* 7: == fast_passthrough_svc -> guest[0] */
-        { 0x06, 0, 0, 0x7fff0000u },          /* 8: ret SECCOMP_RET_ALLOW */
-    };
-    memcpy(buf, prefix, sizeof(prefix));
-    memcpy(buf + PREFIX_LEN, ufilt, (size_t)ulen * sizeof(struct svbox_sock_filter));
-    struct svbox_sock_fprog wp = { (uint16_t)total, buf };
-    long wa[6] = { a[0], a[1], a[2], a[3], a[4], a[5] };
-    wa[2] = (long)&wp;
-    long rc = passthrough(number, wa);
-    if (used_mmap)
-        raw_syscall(__NR_munmap, (long)buf, (long)bytes, 0, 0, 0, 0);
-    if (rc == 0) {
-        if (tflags)
-            __atomic_fetch_or(&g_guest_seccomp_trap_flags, tflags, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_guest_seccomp_installed, 1, __ATOMIC_RELEASE);
-    }
-    return rc;
+    const char *e = g_payload_config.exec_exe;
+    size_t l = strlen(e);
+    if (l >= 5 && !strcmp(e + l - 5, "/wine")) return 1;
+    if (l >= 7 && !strcmp(e + l - 7, "/wine64")) return 1;
+    if (l >= 15 && !strcmp(e + l - 15, "/wine-preloader")) return 1;
+    if (l >= 17 && !strcmp(e + l - 17, "/wine64-preloader")) return 1;
+    return 0;
 }
+
+static uint32_t g_wine_mmap_sh_cnt;
 
 long dispatch_syscall(long number, long a[6])
 {
@@ -1030,8 +1482,25 @@ long dispatch_syscall(long number, long a[6])
         hybrid_arena_clone_finish((unsigned long)a[1], 0);
         return 0;
     }
+    if (number == __NR_prctl && a[0] == SVBOX_PR_BOOTSTRAP) {
+        extern void clone_notify_set_hook_needed(int needed);
+        prof_init();
+        mem_fp_init();
+        lazy_exec_init_from_config();
+        ns_domain_init();
+        int need_clone_hook = (g_payload_config.isolate ||
+                               g_payload_config.guard != GUARD_NONE ||
+                               g_payload_config.hybrid_arena_gb > 0);
+        clone_notify_set_hook_needed(need_clone_hook);
+        return 0;
+    }
     if (number == __NR_execve || number == __NR_execveat)
         return vfs_execve(number, a);
+    if (__builtin_expect(g_ns_pid_active, 0)) {
+        long pid_res;
+        if (ns_pid_syscall(number, a, &pid_res))
+            return pid_res;
+    }
     if (vfs_handles_syscall(number))
         return vfs_syscall(number, a);
     long routed;
@@ -1156,8 +1625,15 @@ long dispatch_syscall(long number, long a[6])
             (unsigned long)a[1] >= (1UL << 28) &&
             (a[3] & MAP_ANONYMOUS) && !(a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
             a[0] = 0x0800000000L;
-        if (a[2] & PROT_EXEC)
-            return map_exec(number, a);
+        if ((a[3] & MAP_FIXED) && a[1] > 0 && lazy_exec_active())
+            lazy_exec_materialize_partial((uintptr_t)a[0], (size_t)a[1]);
+        if (a[2] & PROT_EXEC) {
+            if (a[3] & MAP_FIXED) {
+                hook_zero_anon_remove((uintptr_t)a[0], (size_t)a[1]);
+                unlinked_shm_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+            }
+            return map_exec(number, a, 0);
+        }
         {
             long arena_rc = -ENOSYS;
             if ((a[3] & MAP_ANONYMOUS) && a[1] > 0) {
@@ -1189,37 +1665,76 @@ long dispatch_syscall(long number, long a[6])
                 return arena_rc;
             }
             long rc = passthrough(number, a);
+            /* On HarmonyOS AArch64, OpenHarmony ld-musl sets proprietary flag
+             * 0x40 on file-backed PROT_READ header mmaps to enforce kernel
+             * code-signature verification, returning -EACCES for unsigned
+             * host-mounted musl libraries inside sandboxed HAPs. Retry once
+             * without 0x40 so guest dynamic linking matches Linux semantics
+             * (subsequent PROT_EXEC mappings still go through map_exec_copy). */
+            if (rc == -EACCES && !(a[3] & MAP_ANONYMOUS) && (a[3] & 0x40L)) {
+                long retry_a[6] = { a[0], a[1], a[2], a[3] & ~0x40L, a[4], a[5] };
+                rc = passthrough(number, retry_a);
+            }
             if (rc >= 0) {
                 if (a[3] & MAP_FIXED) {
                     vma_track_remove((uintptr_t)rc, (size_t)a[1]);
                     hybrid_exec_remove((uintptr_t)rc, (size_t)a[1]);
                     file_priv_vma_remove((uintptr_t)rc, (size_t)a[1]);
+                    unlinked_shm_vma_remove((uintptr_t)rc, (size_t)a[1]);
+                    hook_rx_cache_invalidate((uintptr_t)rc, (size_t)a[1]);
+                    hook_zero_anon_remove((uintptr_t)rc, (size_t)a[1]);
+                    lazy_exec_remove((uintptr_t)rc, (size_t)a[1]);
                 }
-                if (!(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 &&
+                if (a[2] == 0 /* PROT_NONE */ && (a[3] & MAP_ANONYMOUS) &&
                     (a[3] & MAP_TYPE) == MAP_PRIVATE && a[1] > 0)
-                    file_priv_vma_add((uintptr_t)rc, (size_t)a[1]);
+                    hook_zero_anon_add((uintptr_t)rc, (size_t)a[1]);
+                if (!(a[3] & MAP_ANONYMOUS) && (int)a[4] >= 0 && a[1] > 0) {
+                    if (is_unlinked_nonexec_data_file((int)a[4]))
+                        unlinked_shm_vma_add((uintptr_t)rc, (size_t)a[1]);
+                    else if ((a[3] & MAP_TYPE) == MAP_PRIVATE)
+                        file_priv_vma_add((uintptr_t)rc, (size_t)a[1]);
+                }
                 if (a[2] & PROT_WRITE)
                     offline_svc_try_activate((uintptr_t)rc, (size_t)a[1]);
             }
             return rc;
         }
-    case __NR_mprotect:
-        if (a[2] & PROT_EXEC)
-            return map_exec(number, a);
+    case __NR_mprotect: {
+        if (lazy_exec_active())
+            lazy_exec_materialize((uintptr_t)a[0], (size_t)a[1]);
+        int was_pure_zero = (a[2] != 0) ? hook_zero_anon_consume((uintptr_t)a[0], (size_t)a[1]) : 0;
+        if (a[2] & PROT_WRITE)
+            hook_rx_cache_invalidate((uintptr_t)a[0], (size_t)a[1]);
+        if (a[2] & PROT_EXEC) {
+            if (unlinked_shm_vma_contains((uintptr_t)a[0], (size_t)a[1])) {
+                long mp_rc = raw_syscall(__NR_mprotect, a[0], a[1], a[2] & ~PROT_EXEC, 0, 0, 0);
+                if (mp_rc == 0 && (a[2] & PROT_WRITE))
+                    offline_svc_try_activate((uintptr_t)a[0], (size_t)a[1]);
+                return mp_rc;
+            }
+            return map_exec(number, a, was_pure_zero);
+        }
         {
             long mp_rc = passthrough(number, a);
             if (mp_rc == 0 && (a[2] & PROT_WRITE))
                 offline_svc_try_activate((uintptr_t)a[0], (size_t)a[1]);
             return mp_rc;
         }
+    }
     case __NR_munmap: {
+        if (a[1] > 0 && lazy_exec_active())
+            lazy_exec_materialize_partial((uintptr_t)a[0], (size_t)a[1]);
         long arena_rc = 0;
         if (a[1] > 0 && hybrid_arena_munmap((uintptr_t)a[0], (size_t)a[1], &arena_rc)) {
             if (arena_rc == 0) {
                 vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
                 hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
                 file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+                unlinked_shm_vma_remove((uintptr_t)a[0], (size_t)a[1]);
                 offline_svc_drop_pending((uintptr_t)a[0], (size_t)a[1]);
+                hook_rx_cache_invalidate((uintptr_t)a[0], (size_t)a[1]);
+                hook_zero_anon_remove((uintptr_t)a[0], (size_t)a[1]);
+                lazy_exec_remove((uintptr_t)a[0], (size_t)a[1]);
             }
             return arena_rc;
         }
@@ -1228,12 +1743,22 @@ long dispatch_syscall(long number, long a[6])
             vma_track_remove((uintptr_t)a[0], (size_t)a[1]);
             hybrid_exec_remove((uintptr_t)a[0], (size_t)a[1]);
             file_priv_vma_remove((uintptr_t)a[0], (size_t)a[1]);
+            unlinked_shm_vma_remove((uintptr_t)a[0], (size_t)a[1]);
             offline_svc_drop_pending((uintptr_t)a[0], (size_t)a[1]);
+            hook_rx_cache_invalidate((uintptr_t)a[0], (size_t)a[1]);
+            hook_zero_anon_remove((uintptr_t)a[0], (size_t)a[1]);
+            lazy_exec_remove((uintptr_t)a[0], (size_t)a[1]);
         }
         return rc;
     }
 #ifdef __NR_mremap
     case __NR_mremap: {
+        hook_rx_cache_invalidate((uintptr_t)a[0], (size_t)a[1]);
+        hook_zero_anon_remove((uintptr_t)a[0], (size_t)a[1]);
+        if ((unsigned long)a[3] & 2ul /* MREMAP_FIXED */) {
+            hook_rx_cache_invalidate((uintptr_t)a[4], (size_t)a[2]);
+            hook_zero_anon_remove((uintptr_t)a[4], (size_t)a[2]);
+        }
         /* On Linux, mremap(..., MREMAP_DONTUNMAP) on a file-backed MAP_PRIVATE
          * mapping keeps the source pages intact (clean pages re-fault from the
          * backing file). Because map_exec_copy materializes executable file
@@ -1266,6 +1791,8 @@ long dispatch_syscall(long number, long a[6])
                 if (dst < 0)
                     return dst;
                 size_t copy_len = old_len < new_len ? old_len : new_len;
+                if (lazy_exec_active())
+                    lazy_exec_materialize(old_addr, copy_len);
                 memcpy((void *)dst, (const void *)old_addr, copy_len);
                 long prc = platform_mprotect_exec((unsigned long)dst, new_len,
                                                   PROT_READ | PROT_EXEC);
@@ -1338,7 +1865,6 @@ long dispatch_syscall(long number, long a[6])
      * Also keep PR_GET_SECCOMP / PR_GET_NO_NEW_PRIVS consistent with
      * /proc/self/status when svbox's own seccomp backstop is active. */
     case __NR_prctl: {
-        static int guest_nnp = 0;
         if (platform_has_cap(PLAT_CAP_HM_JIT) && a[0] == PR_HM_JIT && a[1] == 0 &&
             (a[2] == 0 || a[2] == 1))
             return a[2] == 0 ? platform_hm_jit_acquire() : platform_hm_jit_release();
@@ -1346,20 +1872,19 @@ long dispatch_syscall(long number, long a[6])
             (a[0] == 55 /* PR_SET_TAGGED_ADDR_CTRL */ ||
              a[0] == 56 /* PR_GET_TAGGED_ADDR_CTRL */))
             return -EINVAL;
-        if (a[0] == 22 /* PR_SET_SECCOMP */ && a[1] == 2 /* SECCOMP_MODE_FILTER */)
-            return install_wrapped_seccomp(number, a, (unsigned long)a[2]);
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys) {
-            if (a[0] == 21 /* PR_GET_SECCOMP */)
-                return __atomic_load_n(&g_guest_seccomp_installed, __ATOMIC_ACQUIRE) ? 2 : 0;
-            if (a[0] == 38 /* PR_SET_NO_NEW_PRIVS */ && a[1] == 1 && !a[2] && !a[3] && !a[4]) {
-                long rc = passthrough(number, a);
-                if (rc == 0)
-                    guest_nnp = 1;
-                return rc;
-            }
-            if (a[0] == 39 /* PR_GET_NO_NEW_PRIVS */)
-                return guest_nnp;
+        if (a[0] == 22 /* PR_SET_SECCOMP */) {
+            if (a[1] == 2 /* SECCOMP_MODE_FILTER */)
+                return seccomp_emu_install_filter(0, (unsigned long)a[2]);
+            if (a[1] == 1 /* SECCOMP_MODE_STRICT */)
+                return seccomp_emu_set_strict();
+            return -EINVAL;
         }
+        if (a[0] == 21 /* PR_GET_SECCOMP */)
+            return seccomp_emu_mode();
+        if (a[0] == 38 /* PR_SET_NO_NEW_PRIVS */)
+            return seccomp_emu_set_no_new_privs(a[1], a[2], a[3], a[4]);
+        if (a[0] == 39 /* PR_GET_NO_NEW_PRIVS */)
+            return seccomp_emu_no_new_privs();
         if (a[0] == 15 /* PR_SET_NAME */ && g_payload_config.proctab_fd >= 0) {
             extern void proctab_update_self_from_argv(const char *prctl_name);
             long rc = passthrough(number, a);
@@ -1372,9 +1897,41 @@ long dispatch_syscall(long number, long a[6])
 #ifdef __NR_seccomp
     case __NR_seccomp:
         if (a[0] == 1 /* SECCOMP_SET_MODE_FILTER */)
-            return install_wrapped_seccomp(number, a, (unsigned long)a[2]);
-        return passthrough(number, a);
+            return seccomp_emu_install_filter((unsigned long)a[1], (unsigned long)a[2]);
+        if (a[0] == 0 /* SECCOMP_SET_MODE_STRICT */) {
+            if (a[1] != 0 || a[2] != 0)
+                return -EINVAL;
+            return seccomp_emu_set_strict();
+        }
+        if (a[0] == 2 /* SECCOMP_GET_ACTION_AVAIL */) {
+            if (a[1] != 0)
+                return -EINVAL;
+            return seccomp_emu_get_action_avail((unsigned long)a[2]);
+        }
+        if (a[0] == 3 /* SECCOMP_GET_NOTIF_SIZES */) {
+            if (a[1] != 0)
+                return -EINVAL;
+            return seccomp_emu_get_notif_sizes((unsigned long)a[2]);
+        }
+        return -EINVAL;
 #endif
+    case __NR_clone:
+        if (a[1] == 0 && !(a[0] & (0x00000100L /* CLONE_VM */ |
+                                   0x00004000L /* CLONE_VFORK */ |
+                                   0x00010000L /* CLONE_THREAD */))) {
+            struct clone_prepare prep = clone_entry_prepare(0, 0, (unsigned long)a[0]);
+            if (prep.transaction < 0 && prep.transaction > -4096)
+                return prep.transaction;
+            long rc = raw_syscall(__NR_clone, (long)prep.flags, 0, a[2], a[3], a[4], 0);
+            unsigned long cregs[5] = { (unsigned long)rc, 0, (unsigned long)a[2],
+                                       (unsigned long)a[3], (unsigned long)a[4] };
+            clone_entry_finish((void *)prep.transaction, rc, cregs);
+            return (long)cregs[0];
+        }
+        return passthrough(number, a);
+    case __NR_rt_sigprocmask:
+    case __NR_signalfd4:
+        return passthrough(number, a);
     /* glibc falls back from both; the sandbox kills rseq with SIGSYS. */
     case __NR_rseq:
     case __NR_clone3:
@@ -1384,21 +1941,70 @@ long dispatch_syscall(long number, long a[6])
     case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_fspick:
     case __NR_open_tree: case __NR_move_mount: case __NR_mount_setattr:
         return mounts_enabled() ? -ENOSYS : passthrough(number, a);
-    /* Emulated mount table: unshare(CLONE_NEWNS) clones the mount table into
-     * a private memfd so subsequent mounts stay isolated from parent/siblings. */
+    /* Stage 4: User-space Linux Namespace ABI -> parallel svbox isolation domain. */
     case __NR_unshare:
-        if (mounts_enabled() && (a[0] & ~0x00020000L /* CLONE_NEWNS */) == 0)
-            return (a[0] & 0x00020000L) ? mounts_unshare() : 0;
-        return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : passthrough(number, a);
+        if (!a[0]) {
+            if (g_payload_config.isolate)
+                return passthrough(number, a);
+            if (g_payload_config.mode == CONFIG_MODE_COMPAT &&
+                !mounts_enabled() && !g_payload_config.ns.active_mask)
+                return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : passthrough(number, a);
+        }
+        return ns_domain_unshare((unsigned long)a[0]);
     /* App sandboxes (HarmonyOS, Android, restricted Linux) refuse
      * AF_NETLINK/NETLINK_KOBJECT_UEVENT with EACCES/EPERM; fall back to an idle
      * AF_UNIX SOCK_DGRAM uniformly so uevent listeners block cleanly. */
     case __NR_socket:
+        if (a[0] == 16 /* AF_NETLINK */ && a[2] == 0 /* NETLINK_ROUTE */ && ns_net_active())
+            return ns_net_socket_rtnl(a[1]);
         if (a[0] == 16 /* AF_NETLINK */ && a[2] == 15 /* NETLINK_KOBJECT_UEVENT */) {
             long rc = passthrough(number, a);
             return platform_netlink_uevent_fallback(a, rc);
         }
         return passthrough(number, a);
+    /* Per-thread robust futex list tracking (needed when host kernel denies
+     * get_robust_list or omits robust-list storage, e.g. Steam IPC mutexes). */
+    case __NR_set_robust_list:
+        return svbox_set_robust_list((void *)a[0], (unsigned long)a[1]);
+    case __NR_get_robust_list:
+        return svbox_get_robust_list(a[0], (void **)a[1], (unsigned long *)a[2]);
+    case __NR_futex: {
+        long rc = passthrough(number, a);
+        if (__atomic_load_n(&g_fwaitv_multi_active, __ATOMIC_ACQUIRE) > 0) {
+            int op = (int)a[1] & 0x7f;
+            if (op == 1 /* FUTEX_WAKE */ || op == 10 /* FUTEX_WAKE_BITSET */)
+                svbox_fwaitv_notify_wake((uint64_t)(uintptr_t)a[0]);
+        }
+        return rc;
+    }
+    case __NR_futex_waitv:
+        return svbox_emulate_futex_waitv(a[0], a[1], a[2], a[3], a[4]);
+    /* Userspace System V IPC (semaphores + shared memory) for host kernels
+     * where SysV IPC syscalls are blocked by seccomp/kernel policy. */
+    case __NR_semget:
+        return sysv_semget(a[0], a[1], a[2]);
+    case __NR_semctl:
+        return sysv_semctl(a[0], a[1], a[2], (unsigned long)a[3]);
+    case __NR_semtimedop:
+        return sysv_semtimedop(a[0], (const void *)a[1], (unsigned long)a[2], (const void *)a[3]);
+    case __NR_semop:
+        return sysv_semop(a[0], (const void *)a[1], (unsigned long)a[2]);
+    case __NR_shmget:
+        return sysv_shmget(a[0], (unsigned long)a[1], a[2]);
+    case __NR_shmctl:
+        return sysv_shmctl(a[0], a[1], (void *)a[2]);
+    case __NR_shmat:
+        return sysv_shmat(a[0], (const void *)a[1], a[2]);
+    case __NR_shmdt:
+        return sysv_shmdt((const void *)a[0]);
+    case __NR_flock: {
+        long rc = passthrough(number, a);
+        /* HongMeng Kernel LSM denies flock(LOCK_SH/LOCK_UN) on procfs with -EACCES. */
+        if (rc == -EACCES && ((a[1] & ~4L /* LOCK_NB */) == 1L /* LOCK_SH */ ||
+                              (a[1] & ~4L) == 8L /* LOCK_UN */))
+            return 0;
+        return rc;
+    }
     /* Host sandboxes kill these with SIGSYS: report ENOSYS when host sandbox
      * capability flag is active. */
     case __NR_close_range:
@@ -1430,9 +2036,11 @@ long dispatch_syscall(long number, long a[6])
 #endif
 #ifdef __NR_sethostname
     case __NR_sethostname:
+        return ns_domain_sethostname((const char *)a[0], a[1]);
 #endif
 #ifdef __NR_setdomainname
     case __NR_setdomainname:
+        return ns_domain_setdomainname((const char *)a[0], a[1]);
 #endif
 #ifdef __NR_acct
     case __NR_acct:
@@ -1444,6 +2052,12 @@ long dispatch_syscall(long number, long a[6])
     case __NR_syslog:
 #endif
         return platform_has_cap(PLAT_CAP_DENY_PRIV_SYSCALLS) ? -EPERM : passthrough(number, a);
+    case __NR_write: {
+        uint8_t nsk = vfs_vfd_ns_kind((int)a[0]);
+        if (nsk != VFD_NS_NONE)
+            return ns_domain_proc_write(nsk, (const char *)a[1], (size_t)a[2]);
+        return passthrough(number, a);
+    }
     case __NR_close:
         vfs_vfd_close((int)a[0]);
         return passthrough(number, a);
@@ -1473,6 +2087,105 @@ long dispatch_syscall(long number, long a[6])
          * files return -ENOTTY. */
         if (rc == -EACCES && vfs_vfd_is_procfs((int)a[0]))
             return -ENOTTY;
+        /* Standard Linux sync_file & dma_buf implicit-sync ioctls: on kernels
+         * without native sync_file/dmabuf support (or host LSM returning
+         * -EACCES on memfd-backed user-space fences & DMA-BUF tokens), provide
+         * ABI-compatible fallback so Mesa/Vulkan/Chromium work seamlessly. */
+        if ((rc == -ENOTTY || rc == -EACCES || rc == -EPERM ||
+             rc == -EINVAL || rc == -EOPNOTSUPP) && a[2] != 0) {
+            unsigned long req = (unsigned long)a[1];
+            int fd = (int)a[0];
+            if (req == 0x40086200UL /* DMA_BUF_IOCTL_SYNC */)
+                return 0;
+            struct sv_pollfd { int fd; short events; short revents; };
+            struct sv_timespec { long tv_sec; long tv_nsec; };
+            enum {
+                SV_POLLIN = 0x0001,
+                SV_CLOCK_MONOTONIC = 1,
+                SV_F_DUPFD_CLOEXEC = 1030,
+                SV_EFD_NONBLOCK = 04000,
+                SV_EFD_CLOEXEC = 02000000
+            };
+            if (req == 0xc0383e04UL /* SYNC_IOC_FILE_INFO */) {
+                struct {
+                    char name[32];
+                    int32_t status;
+                    uint32_t flags;
+                    uint32_t num_fences;
+                    uint32_t pad;
+                    uint64_t sync_fence_info;
+                } *info = (void *)a[2];
+                struct sv_pollfd pfd = { fd, SV_POLLIN, 0 };
+                struct sv_timespec zero_ts = { 0, 0 };
+                long prc = raw_syscall(__NR_ppoll, (long)&pfd, 1, (long)&zero_ts, 0, 0, 0);
+                int signaled = (prc > 0 && (pfd.revents & SV_POLLIN)) ? 1 : 0;
+                memset(info->name, 0, sizeof(info->name));
+                memcpy(info->name, "svbox_fence", 12);
+                info->status = signaled;
+                info->flags = 0;
+                if (info->num_fences > 0 && info->sync_fence_info != 0) {
+                    struct {
+                        char obj_name[32];
+                        char driver_name[32];
+                        int32_t status;
+                        uint32_t flags;
+                        uint64_t timestamp_ns;
+                    } *f = (void *)(uintptr_t)info->sync_fence_info;
+                    memset(f, 0, sizeof(*f));
+                    memcpy(f->obj_name, "svbox_vk", 9);
+                    memcpy(f->driver_name, "svbox", 6);
+                    f->status = signaled;
+                    if (signaled) {
+                        struct sv_timespec ts = { 0, 0 };
+                        raw_syscall(__NR_clock_gettime, SV_CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0);
+                        f->timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+                    }
+                }
+                info->num_fences = 1;
+                return 0;
+            }
+            if (req == 0xc0303e03UL /* SYNC_IOC_MERGE */) {
+                struct {
+                    char name[32];
+                    int32_t fd2;
+                    int32_t fence;
+                    uint32_t flags;
+                    uint32_t pad;
+                } *m = (void *)a[2];
+                int chosen = fd;
+                if (m->fd2 >= 0) {
+                    struct sv_pollfd p1 = { fd, SV_POLLIN, 0 };
+                    struct sv_pollfd p2 = { m->fd2, SV_POLLIN, 0 };
+                    struct sv_timespec zero_ts = { 0, 0 };
+                    int s1 = (raw_syscall(__NR_ppoll, (long)&p1, 1, (long)&zero_ts, 0, 0, 0) > 0 && (p1.revents & SV_POLLIN));
+                    int s2 = (raw_syscall(__NR_ppoll, (long)&p2, 1, (long)&zero_ts, 0, 0, 0) > 0 && (p2.revents & SV_POLLIN));
+                    if (!s2 || (s1 && !s2))
+                        chosen = m->fd2;
+                }
+                long dfd = raw_syscall(__NR_fcntl, chosen, SV_F_DUPFD_CLOEXEC, 0, 0, 0, 0);
+                if (dfd < 0)
+                    return dfd;
+                m->fence = (int32_t)dfd;
+                return 0;
+            }
+            if (req == 0xc0086202UL /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */) {
+                struct { uint32_t flags; int32_t sync_fd; } *exp = (void *)a[2];
+                long efd = raw_syscall(__NR_eventfd2, 1, SV_EFD_CLOEXEC | SV_EFD_NONBLOCK, 0, 0, 0, 0);
+                if (efd < 0)
+                    return efd;
+                exp->sync_fd = (int32_t)efd;
+                return 0;
+            }
+            if (req == 0x40086203UL /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */) {
+                struct { uint32_t flags; int32_t sync_fd; } *imp = (void *)a[2];
+                if (imp->sync_fd >= 0) {
+                    struct sv_pollfd pfd = { imp->sync_fd, SV_POLLIN, 0 };
+                    struct sv_timespec ts = { 3, 0 };
+                    (void)raw_syscall(__NR_ppoll, (long)&pfd, 1, (long)&ts, 0, 0, 0);
+                }
+                return 0;
+            }
+        }
         return rc;
     }
 #ifdef __NR_fgetxattr

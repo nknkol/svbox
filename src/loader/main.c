@@ -47,6 +47,80 @@ static char **environment(const payload_config_t *cfg, const struct loader_optio
 	return env;
 }
 
+static void choose_prof_path(payload_config_t *cfg, char **host_env)
+{
+	static const char key[] = "SVBOX_PROF_PATH=";
+	size_t len = sizeof(key) - 1;
+	for (char **e = host_env; *e; e++) {
+		if (!z_strncmp(*e, key, len) && (*e)[len] != '\0' &&
+		    z_strlen(*e + len) < CONFIG_MAX_PATH) {
+			copy_cstr(cfg->prof_path, CONFIG_MAX_PATH, *e + len);
+			cfg->prof_enabled = 1;
+			return;
+		}
+	}
+}
+
+static unsigned long parse_env_u32(const char *s, unsigned long fallback)
+{
+	if (!s || !*s)
+		return fallback;
+	unsigned long v = 0;
+	for (; *s; s++) {
+		if (*s < '0' || *s > '9')
+			return fallback;
+		if (v > 1000000ul)
+			return fallback;
+		v = v * 10ul + (unsigned long)(*s - '0');
+	}
+	return v;
+}
+
+static void choose_lazy_exec_env(payload_config_t *cfg, char **host_env)
+{
+	for (char **e = host_env; *e; e++) {
+		if (!z_strncmp(*e, "SVBOX_LAZY_EXEC=", 16)) {
+			const char *v = *e + 16;
+			if (v[0] == '0' && v[1] == '\0')
+				cfg->lazy_exec_disabled = 1;
+			else if (v[0] == '1' && v[1] == '\0')
+				cfg->lazy_exec_disabled = 0;
+		} else if (!z_strncmp(*e, "SVBOX_SHARED_RX=", 16)) {
+			const char *v = *e + 16;
+			if (v[0] == '0' && v[1] == '\0')
+				cfg->shared_rx_disabled = 1;
+			else if (v[0] == '1' && v[1] == '\0')
+				cfg->shared_rx_disabled = 0;
+		} else if (!z_strncmp(*e, "SVBOX_LAZY_THRESH_MB=", 21)) {
+			unsigned long mb = parse_env_u32(*e + 21, 4ul);
+			if (mb == 0)
+				cfg->lazy_thresh_bytes = 65536u; /* 64 KiB test mode */
+			else if (mb <= 1024ul)
+				cfg->lazy_thresh_bytes = (uint32_t)(mb << 20);
+		} else if (!z_strncmp(*e, "SVBOX_LAZY_CHUNK_KB=", 20)) {
+			unsigned long kb = parse_env_u32(*e + 20, 128ul);
+			if (kb == 64ul) cfg->lazy_chunk_shift = 16u;
+			else if (kb == 128ul) cfg->lazy_chunk_shift = 17u;
+			else if (kb == 256ul) cfg->lazy_chunk_shift = 18u;
+			else if (kb == 512ul) cfg->lazy_chunk_shift = 19u;
+			else if (kb == 1024ul) cfg->lazy_chunk_shift = 20u;
+		}
+	}
+}
+
+static void payload_bootstrap(unsigned long payload_entry)
+{
+	register long x0 __asm__("x0") = SVBOX_PR_BOOTSTRAP;
+	register long x1 __asm__("x1") = 0, x2 __asm__("x2") = 0;
+	register long x3 __asm__("x3") = 0, x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
+	register long x8 __asm__("x8") = __NR_prctl;
+	register unsigned long x17 __asm__("x17") = payload_entry;
+	__asm__ volatile("blr x17"
+			 : "+r"(x0), "+r"(x8), "+r"(x17)
+			 : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+			 : "x16", "x30", "memory", "cc");
+}
+
 /* PRoot's glue lives in PROOT_TMP_DIR, else TMPDIR, else /tmp; the exec
  * chain keeps the initial choice whatever the guest environment. */
 static void choose_glue_dir(payload_config_t *cfg, char **env)
@@ -241,6 +315,12 @@ static void configure_payload(unsigned long payload_entry, const payload_config_
 	dst->init_vma_count = g_loader_vma_count;
 	for (unsigned i = 0; i < g_loader_vma_count && i < CONFIG_MAX_INIT_VMAS; i++)
 		dst->init_vmas[i] = g_loader_vmas[i];
+	dst->init_lazy_seg_count = g_loader_lazy_count;
+	for (unsigned i = 0; i < g_loader_lazy_count && i < CONFIG_MAX_INIT_LAZY_SEGS; i++)
+		dst->init_lazy_segs[i] = g_loader_lazy_segs[i];
+	dst->init_brk_buf = g_loader_brk_buf;
+	dst->init_brk_count = g_loader_brk_count;
+	dst->init_brk_bytes = g_loader_brk_bytes;
 	for (int i = 0; i < CONFIG_ISOLATE_DEVICES; i++)
 		dst->device_paths[i] = (uint64_t)g_isolate_page.table.path[i];
 	dst->empty_path = (uint64_t)g_isolate_page.table.empty;
@@ -356,6 +436,32 @@ static void container_state_open(payload_config_t *cfg, const struct loader_opti
 			cfg->proctab_fd = fixed_fd((int)fd, CONFIG_PROCTAB_FD, "process table");
 		} else if (fd >= 0) {
 			z_close((int)fd);
+		}
+	}
+	if (cfg->lower_count > 0 && !cfg->isolate && cfg->vfs_cache_fd < 0) {
+		int has_plain_lower = 0;
+		for (int i = 0; i < cfg->lower_count && i < CONFIG_MAX_LOWERS; i++) {
+			if (!cfg->lower_image[i][0]) {
+				has_plain_lower = 1;
+				break;
+			}
+		}
+		if (has_plain_lower) {
+			long fd = z_syscall(__NR_memfd_create, (long)"svbox-vfs-cache", 0, 0, 0, 0, 0);
+			if (fd >= 0) {
+				if (z_syscall(__NR_ftruncate, fd, CONFIG_VFS_CACHE_BYTES, 0, 0, 0, 0) == 0) {
+					long high = z_syscall(__NR_fcntl, fd, 0 /* F_DUPFD */,
+							      CONFIG_VFS_CACHE_FD, 0, 0, 0);
+					z_close((int)fd);
+					if (high == CONFIG_VFS_CACHE_FD) {
+						cfg->vfs_cache_fd = CONFIG_VFS_CACHE_FD;
+					} else if (high >= 0) {
+						z_close((int)high);
+					}
+				} else {
+					z_close((int)fd);
+				}
+			}
 		}
 	}
 }
@@ -500,6 +606,9 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		}
 		if (!cfg.glue_dir[0])
 			choose_glue_dir(&cfg, host_env);
+		if (!cfg.prof_enabled)
+			choose_prof_path(&cfg, host_env);
+		choose_lazy_exec_env(&cfg, host_env);
 		/* --binfmt: dispatch foreign-architecture initial binaries through the
 		 * configured interpreter while keeping guest exec_exe / comm semantics. */
 		if (cfg.binfmt_count > 0) {
@@ -709,6 +818,12 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	g_loader_no_inline_patch = (cfg.seccomp_backstop &&
 				    (cfg.no_inline_patch_all || is_compat32_interp || match_no_inline));
 	g_loader_direct_exec_map = (cfg.ro_file_map[0] != '\0');
+	g_loader_ro_exec_policy = cfg.ro_exec_policy;
+	g_loader_lazy_disabled = cfg.lazy_exec_disabled;
+	g_loader_shared_rx_disabled = cfg.shared_rx_disabled;
+	g_loader_lazy_thresh = cfg.lazy_thresh_bytes ? cfg.lazy_thresh_bytes : (1u * 1024u * 1024u);
+	g_loader_lazy_chunk_shift = (cfg.lazy_chunk_shift >= 16u && cfg.lazy_chunk_shift <= 20u)
+				    ? cfg.lazy_chunk_shift : 17u;
 	hook_set_scratch(cfg.isolate ? NULL : cfg.mount_scratch);
 	/* An isolated child reads the program and interpreter from the FDs the
 	 * broker opened (and closes them); otherwise they are opened here. */
@@ -765,9 +880,9 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 	}
 	cfg.main_start_stack = (uint64_t)(uintptr_t)sp;
 	configure_payload(payload_entry, &cfg, guest_auxv);
-
 	if (cfg.log_level != LOG_LEVEL_NONE)
 		debugger_install();
+	payload_bootstrap(payload_entry);
 	if (!opt.child) {
 		if (cfg.cpu_mask) {
 			unsigned long mask[2] = { (unsigned long)cfg.cpu_mask, 0ul };

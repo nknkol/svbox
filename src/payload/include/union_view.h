@@ -39,6 +39,7 @@
 struct union_view {
     int count;                        /* layers, upper included */
     bool ro_cacheable;                /* true only for root --lower without --isolate */
+    bool ro_upper;                    /* true when root upper layer 0 is also --root-mode ro */
     const char *layer[UNION_LAYERS];  /* host directories, no trailing '/' */
     size_t length[UNION_LAYERS];
     /* Layer images (lazy_layer.h): the erofs file whose cache the layer is,

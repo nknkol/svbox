@@ -25,6 +25,9 @@ void fd_runtime_scratch_free(void *,size_t);
 /* Query selector 6: observed policy decision for mount=a[2], operation=a[3].
  * ENODATA without observation config. Does not authorize or intercept IO. */
 #include "elf_abi.h"
+struct vfs_open_origin;
 long fd_runtime_export(void);
+void fd_runtime_on_root_rebase(void);
+bool fd_runtime_fd_origin(int fd, struct vfs_open_origin *out);
 long fd_runtime_dispatch(long number,long args[6]);
 #endif

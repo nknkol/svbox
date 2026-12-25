@@ -20,6 +20,7 @@
 #include "clone_notify.h"
 #include "dispatch.h"
 #include "vfs_bridge.h"
+#include "ns_domain.h"
 #include <string.h>
 /* The records: a direct table (FD n in slot n), mapped without reserve and
  * touched up to the highest FD held; outside the runtime, which a vfork
@@ -223,11 +224,19 @@ static int thread_clone(unsigned long flags)
 {
     return (flags&THREAD_REQUIRED)==THREAD_REQUIRED && !(flags&~(unsigned long)THREAD_ALLOWED);
 }
+static int vfork_clone(unsigned long flags)
+{
+    unsigned long req = CLONE_VM | CLONE_VFORK | 17ul;
+    unsigned long opt = (g_payload_config.guard < GUARD_FILES) ? (CLONE_FS | CLONE_SETTLS) : 0ul;
+    return (flags & req) == req && !(flags & ~(req | opt));
+}
 int clone_observer_before(struct clone_event *event)
 {
     if(g_payload_config.guard == GUARD_NONE)return 0;
     unsigned long allowed=CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID;
-    int vf=event->flags==(CLONE_VM|CLONE_VFORK|17ul);
+    if(g_payload_config.guard < GUARD_FILES)
+        allowed |= 0x7e020080ul; /* Stage 4 SV_CLONE_NEW_MASK (stripped before host clone) */
+    int vf=vfork_clone(event->flags);
     int thread=thread_clone(event->flags);
     if(!vf && !thread && ((event->flags & 255)!=17 || (event->flags & ~(allowed|255ul))))return -ENOSYS;
     /* A vfork child itself cannot clone. Other threads of the parent keep
@@ -280,7 +289,7 @@ int clone_observer_before(struct clone_event *event)
 void clone_observer_finish(const struct clone_event *event,long result)
 {
     if(g_payload_config.guard == GUARD_NONE)return;
-    int vf=event->flags==(CLONE_VM|CLONE_VFORK|17ul);
+    int vf=vfork_clone(event->flags);
     if(thread_clone(event->flags)) {
         /* The new thread starts in guest code with its own TID and slots; the
          * lease belongs to the calling thread only. */
@@ -506,6 +515,37 @@ static int start(struct fd_runtime *s)
     __atomic_store_n(&s->initialized,2,__ATOMIC_RELEASE);
     return 0;
 }
+bool fd_runtime_fd_origin(int fd, struct vfs_open_origin *out)
+{
+    if(!out)return false;
+    *out=(struct vfs_open_origin){0,false};
+    if(fd<0 || g_payload_config.guard<GUARD_PATHS)return false;
+    struct fd_runtime *s=current();
+    if(__atomic_load_n(&s->initialized,__ATOMIC_ACQUIRE)!=2)return false;
+    lock(s);
+    struct fd_table *t=fd_registry_table(&s->registry,s->owner);
+    const struct fd_record *r=t?fd_table_get(t,fd):NULL;
+    bool ok=r && r->origin.access!=FD_ACCESS_UNKNOWN;
+    if(ok)*out=(struct vfs_open_origin){r->origin.mount_id,true};
+    unlock(s);
+    return ok;
+}
+void fd_runtime_on_root_rebase(void)
+{
+    if(g_payload_config.guard<GUARD_PATHS)return;
+    struct fd_runtime *s=current();
+    if(__atomic_load_n(&s->initialized,__ATOMIC_ACQUIRE)!=2)return;
+    lock(s);
+    struct fd_table *t=fd_registry_table(&s->registry,s->owner);
+    if(t) {
+        for(size_t i=0;i<t->used;i++) {
+            if(t->slots[i].fd>=0 && t->slots[i].origin.access!=FD_ACCESS_UNKNOWN)
+                t->slots[i].origin=(struct fd_origin){0,FD_ACCESS_UNKNOWN};
+        }
+    }
+    s->cwd=(struct vfs_open_origin){0,false};
+    unlock(s);
+}
 long fd_runtime_export(void)
 {
     struct fd_runtime *s=current();
@@ -609,6 +649,7 @@ static int check_fd_mutation(struct fd_table *t, struct fd_runtime *s, long n, l
     /* Local socket/eventfd/memfd output, including memfd sizing; never a
      * mount object and never inherited across exec. */
     if(r && r->local_writer)return 0;
+    if(n==__NR_write && vfs_vfd_ns_kind(fd)!=VFD_NS_NONE)return 0;
     if((n==__NR_write || n==__NR_writev) && r && r->description &&
        (r->description==s->stdio_output[0] || r->description==s->stdio_output[1]))return 0;
     /* --pass-fd: writes through the caller's FD, as its access mode allows
@@ -1078,28 +1119,63 @@ long fd_runtime_dispatch(long n,long a[6])
     unlock(s);
     /* No partial support for lifecycle or alternate FD creation in this mode. */
     switch(n) {
-    case __NR_clone: case __NR_clone3:
-    case __NR_close_range: case __NR_unshare:
+    case __NR_clone:
+        /* Fork-like generic syscall(__NR_clone, flags, NULL, ...) (e.g.
+         * bubblewrap's raw_clone with CLONE_NEW*): route through dispatch.c's
+         * clone_entry_prepare/finish so Stage 4 namespace domains and FD
+         * runtime observers both run cleanly. Thread/vfork/shared-VM clones
+         * without a dedicated clone stub remain -ENOSYS. */
+        if (a[1] == 0 && !(a[0] & (CLONE_VM | CLONE_VFORK | CLONE_THREAD)))
+            return dispatch_syscall(n, a);
+        return -ENOSYS;
+    case __NR_clone3:
+    case __NR_close_range:
 #define FD_UNSUPPORTED(n) case n:
 #include "fd_unsupported_syscalls.inc"
 #undef FD_UNSUPPORTED
         return -ENOSYS;
+    case __NR_unshare:
+        if (g_payload_config.guard >= GUARD_FILES || !a[0] || (a[0] & 0x400L /* CLONE_FILES */))
+            return -ENOSYS;
+        break;
+#ifdef __NR_seccomp
+    case __NR_seccomp:
+        /* Under GUARD_FILES (or for FD-creating NEW_LISTENER), keep seccomp
+         * denied; under GUARD_PATHS route non-FD filter install/probes and
+         * action-avail queries to user-space seccomp_emu. */
+        if (g_payload_config.guard >= GUARD_FILES)
+            return -ENOSYS;
+        if (a[0] == 1 /* SECCOMP_SET_MODE_FILTER */ &&
+            !(a[1] & 8L /* SECCOMP_FILTER_FLAG_NEW_LISTENER */))
+            break;
+        if (a[0] == 2 /* SECCOMP_GET_ACTION_AVAIL */ && !a[1] && a[2])
+            break;
+        return -ENOSYS;
+#endif
     }
     /* TIOCGPTPEER returns a new FD; do not treat it as an ordinary ioctl.
      * Native success is not available in this sandbox, so keep it unsupported. */
     if(n==__NR_ioctl && (unsigned)a[1]==TIOCGPTPEER)return -ENOSYS;
     if(n==__NR_close)return close_descriptor(s,t,(int)a[0]);
-    unsigned long openat2_flags=0,openat2_resolve=0;
+    unsigned long openat2_flags=0,openat2_mode=0,openat2_resolve=0;
     if(n==__NR_openat2) {
-        /* Snapshot before use. Only the published 24-byte ABI and this narrow
-         * flag combination are supported; never silently discard resolve. */
+        /* Snapshot before use. Never silently discard resolve flags. */
         if(a[3]!=24)return -ENOSYS;
         if(!a[2])return -EFAULT;
         uint64_t how[3];memcpy(how,(void *)a[2],sizeof(how));
-        if((how[2]!=0 && how[2]!=8) || how[1] ||
-           (how[0] & ~(uint64_t)(O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)) ||
-           (how[0] & (O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW))return -EOPNOTSUPP;
-        openat2_flags=how[0];openat2_resolve=how[2];
+        if(how[2]==(0x10u|0x02u))
+            return -ENOSYS; /* RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS: let callers (e.g. bwrap) fall back to openat */
+        int in_root_ok = (g_payload_config.guard < GUARD_FILES) && how[2]==0x10u &&
+            (g_payload_config.mode == CONFIG_MODE_CONTAINER ||
+             ((how[0] & (O_PATH|O_NOFOLLOW)) != (O_PATH|O_NOFOLLOW)));
+        int plain_ok = (g_payload_config.guard < GUARD_FILES) && how[2]==0 &&
+            !(how[0] & O_PATH);
+        int restricted_ok = (how[2]==0 || how[2]==8) && !how[1] &&
+            !(how[0] & ~(uint64_t)(O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)) &&
+            (how[0] & (O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW);
+        if(!in_root_ok && !plain_ok && !restricted_ok)
+            return -EOPNOTSUPP;
+        openat2_flags=how[0];openat2_mode=how[1];openat2_resolve=how[2];
     }
     int duplicate=n==__NR_dup || n==__NR_dup3 ||
         (n==__NR_fcntl && (a[1]==F_DUPFD || a[1]==F_DUPFD_CLOEXEC));
@@ -1208,11 +1284,13 @@ long fd_runtime_dispatch(long n,long a[6])
     if(n==__NR_openat2) {
         if(openat2_resolve==8)
             result=vfs_open_beneath((int)a[0],(const char *)a[1],openat2_flags,&anchor,&opened);
+        else if(openat2_resolve==0x10u)
+            result=vfs_open_in_root((int)a[0],(const char *)a[1],openat2_flags,openat2_mode,&anchor,&opened);
         else {
-            /* resolve=0 adds no traversal constraints. Validated O_PATH flags
-             * can use the existing guest path backend, including absolute
-             * paths and bindings; never send the guest spelling to the host. */
-            long open_args[6]={a[0],a[1],openat2_flags,0,0,0};
+            /* resolve=0 adds no traversal constraints. Route through the guest
+             * path backend, including absolute paths and bindings; never send
+             * the guest spelling directly to the host. */
+            long open_args[6]={a[0],a[1],openat2_flags,openat2_mode,0,0};
             result=vfs_openat(open_args,&anchor,&opened);
         }
     } else if(n==__NR_openat)result=vfs_openat(a,&anchor,&opened);

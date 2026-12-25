@@ -310,8 +310,10 @@ void *payload_stack_lookup_guest_ctx(uintptr_t cur_sp, const uint64_t **regs_out
                     }
                     if (agsp >= 0x10000ul)
                         return (void *)agsp;
-                    if (gsp)
-                        return gsp;
+                    /* Only switch off sigaltstack for hybrid_exec interpreter/fault
+                     * frames (lsp != NULL or agsp != 0). For normal syscall frames,
+                     * preserve POSIX SA_ONSTACK so handlers like FEX SignalDelegator
+                     * stay on their sigaltstack and never clobber their own stack. */
                 }
             }
             if (agsp >= 0x10000ul)

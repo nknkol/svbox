@@ -21,6 +21,10 @@ long vfs_execve_context(long number, long args[6], const struct vfs_path_context
 /* Restricted single-component, non-following O_PATH open beneath a dirfd. */
 long vfs_open_beneath(int dirfd, const char *path, unsigned long flags,
                        const struct vfs_open_origin *anchor, struct vfs_open_origin *origin);
+/* Emulate Linux openat2(..., RESOLVE_IN_ROOT): treat dirfd as root so
+ * leading '/' and absolute symlinks stay clamped beneath dirfd. */
+long vfs_open_in_root(int dirfd, const char *path, unsigned long flags, unsigned long mode,
+                      const struct vfs_open_origin *anchor, struct vfs_open_origin *origin);
 /* Resolution observation, not an authorization grant. Known dirfd origins
  * and established cwd select the reverse mapping; unknown/imported anchors
  * stay unknown. Exec does not authenticate or restore cwd provenance. */
@@ -67,6 +71,7 @@ void vfs_vfd_close_range(unsigned first, unsigned last);
 void vfs_vfd_dup(int oldfd, int newfd);
 void vfs_vfd_fix_fstat(int fd, void *stat_buf);
 int vfs_vfd_is_procfs(int fd);
+unsigned char vfs_vfd_ns_kind(int fd);
 /* Container /proc directory listing filter: omit non-container host PIDs. */
 long vfs_proc_filter_pids(int fd, void *buffer, long length);
 #endif

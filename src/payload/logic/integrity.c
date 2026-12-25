@@ -7,6 +7,7 @@
 #include "host_syscall.h"
 #include "hybrid_exec.h"
 #include "integrity.h"
+#include "lazy_exec.h"
 #include "payload_stack.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -65,6 +66,16 @@ int integrity_guest_sigsys_state(void)
     if (h == 0) return 0;
     if (h == 1) return 1;
     return 2;
+}
+
+int integrity_get_guest_sigsys(unsigned long *handler_out, unsigned long *flags_out)
+{
+    unsigned long h = 0, fl = 0;
+    memcpy(&h, guest_sigsys, sizeof(h));
+    memcpy(&fl, guest_sigsys + 8, sizeof(fl));
+    if (handler_out) *handler_out = h;
+    if (flags_out) *flags_out = fl;
+    return h > 1ul ? 1 : 0;
 }
 
 static long sigsys_action(const long a[6])
@@ -274,6 +285,8 @@ static size_t fl_append_u32_words(char *out, size_t cap, size_t pos,
     return pos;
 }
 
+void integrity_fixup_uc_stack(void *uctx_p);
+
 static __attribute__((noinline)) void svbox_fault_log_slow(int sig, void *info_p, void *uctx_p)
 {
     uintptr_t si_addr = 0;
@@ -291,6 +304,7 @@ static __attribute__((noinline)) void svbox_fault_log_slow(int sig, void *info_p
     if (uctx_p)
         memcpy(&pc_peek_early, (const char *)uctx_p + 440, 8);
     int should_log = g_payload_config.fault_log[0] &&
+                     !((sig == 7 || sig == 4) && guest_fn > 1ul) &&
                      (sig != 11 || si_addr >= 0x1000ul || guest_fn <= 1ul ||
                       pc_peek_early < 0x10000ull ||
                       (pc_peek_early >= 0x100000000ull && hybrid_exec_active() &&
@@ -453,10 +467,12 @@ forward_sig:
             }
         }
         if (fn > 1ul) {
-            if (fl & SA_SIGINFO_)
+            if (fl & SA_SIGINFO_) {
+                integrity_fixup_uc_stack(uctx_p);
                 ((void (*)(int, void *, void *))fn)(sig, info_p, uctx_p);
-            else
+            } else {
                 ((void (*)(int))fn)(sig);
+            }
             return;
         }
     }
@@ -465,25 +481,129 @@ forward_sig:
     raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
 }
 
-static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
+static unsigned long integrity_unblock_mask(void)
 {
-    if (sig == 11 && hybrid_exec_active()) {
-        uintptr_t alt_prev = 0;
-        int entered_alt = 0;
-        if (uctx_p) {
-            uint64_t gsp = 0;
-            memcpy(&gsp, (const char *)uctx_p + 432, 8);
-            if (gsp >= 0x10000ul) {
-                alt_prev = payload_stack_enter_alt((uintptr_t)gsp);
-                entered_alt = 1;
+    unsigned long unblock = 0;
+    if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
+        unblock |= (1ul << (SIGSYS - 1));
+    if (hybrid_exec_active() || lazy_exec_active())
+        unblock |= (1ul << (11 - 1));
+    if (brk_intercept_active())
+        unblock |= (1ul << (5 - 1));
+    return unblock;
+}
+
+static int fault_sig_must_wrap(int sig)
+{
+    if (sig == 11 && (hybrid_exec_active() || lazy_exec_active()))
+        return 1;
+    if (sig == 5 && brk_intercept_active())
+        return 1;
+    return 0;
+}
+
+/* HongMeng Kernel delivers SA_ONSTACK signals onto the configured sigaltstack
+ * but leaves ucontext->uc_stack zeroed. Populate uc_stack from sigaltstack(NULL)
+ * so Linux guests (e.g. FEX-Emu SignalDelegator) observe Linux __save_altstack
+ * semantics. */
+void integrity_fixup_uc_stack(void *uctx_p)
+{
+    if (!uctx_p)
+        return;
+    unsigned char *uc = (unsigned char *)uctx_p;
+    uint64_t sp = 0, sz = 0;
+    memcpy(&sp, uc + 16, 8);
+    memcpy(&sz, uc + 32, 8);
+    if (sp == 0 && sz == 0) {
+        struct {
+            uint64_t ss_sp;
+            int32_t ss_flags;
+            int32_t _pad;
+            uint64_t ss_size;
+        } ss;
+        memset(&ss, 0, sizeof(ss));
+        if (raw_syscall(__NR_sigaltstack, 0, (long)&ss, 0, 0, 0, 0) == 0 &&
+            ss.ss_sp != 0 && ss.ss_size != 0) {
+            memcpy(uc + 16, &ss, sizeof(ss));
+        }
+    }
+}
+
+static void forward_guest_fault_fast(int sig, void *info_p, void *uctx_p)
+{
+    if (sig >= 1 && sig <= 64) {
+        unsigned long fn = __atomic_load_n(&g_fault_sigact[sig].sa_handler, __ATOMIC_ACQUIRE);
+        unsigned long fl = __atomic_load_n(&g_fault_sigact[sig].sa_flags, __ATOMIC_RELAXED);
+        if (fl & SA_RESETHAND_) {
+            if (fault_sig_must_wrap(sig)) {
+                __atomic_store_n(&g_fault_sigact[sig].sa_handler, 0ul, __ATOMIC_RELEASE);
+            } else {
+                struct k_sigaction_rec dfl;
+                memset(&dfl, 0, sizeof(dfl));
+                __atomic_store_n(&g_fault_wrapped[sig], 0, __ATOMIC_RELEASE);
+                raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
             }
         }
-        int handled = hybrid_exec_handle_sigsegv(sig, info_p, uctx_p);
-        if (entered_alt)
-            payload_stack_leave_alt(alt_prev);
-        if (handled)
+        if (fn == 1ul /* SIG_IGN */)
             return;
-        hybrid_exec_translate_bridge_fault(uctx_p);
+        if (fn > 1ul) {
+            if (fl & SA_SIGINFO_) {
+                integrity_fixup_uc_stack(uctx_p);
+                ((void (*)(int, void *, void *))fn)(sig, info_p, uctx_p);
+            } else {
+                ((void (*)(int))fn)(sig);
+            }
+            return;
+        }
+    }
+    struct k_sigaction_rec dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    __atomic_store_n(&g_fault_wrapped[sig], 0, __ATOMIC_RELEASE);
+    raw_syscall(__NR_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
+    int si_code = 0;
+    if (info_p)
+        memcpy(&si_code, (const char *)info_p + 8, sizeof(si_code));
+    if (si_code <= 0) {
+        long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+        long tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+        raw_syscall(__NR_tgkill, pid, tid, sig, 0, 0, 0);
+    }
+}
+
+static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
+{
+    if (sig == 11) {
+        if (lazy_exec_active() && lazy_exec_handle_sigsegv(sig, info_p, uctx_p))
+            return;
+        if (hybrid_exec_active()) {
+            uintptr_t alt_prev = 0;
+            int entered_alt = 0;
+            if (uctx_p) {
+                uint64_t gsp = 0;
+                memcpy(&gsp, (const char *)uctx_p + 432, 8);
+                if (gsp >= 0x10000ul) {
+                    alt_prev = payload_stack_enter_alt((uintptr_t)gsp);
+                    entered_alt = 1;
+                }
+            }
+            int handled = hybrid_exec_handle_sigsegv(sig, info_p, uctx_p);
+            if (entered_alt)
+                payload_stack_leave_alt(alt_prev);
+            if (handled)
+                return;
+            hybrid_exec_translate_bridge_fault(uctx_p);
+        }
+        if (!g_payload_config.fault_log[0]) {
+            forward_guest_fault_fast(sig, info_p, uctx_p);
+            return;
+        }
+    } else if (sig == 5) {
+        if (brk_intercept_active() && brk_handle_sigtrap(sig, info_p, uctx_p))
+            return;
+    }
+    if (!g_payload_config.fault_log[0]) {
+        forward_guest_fault_fast(sig, info_p, uctx_p);
+        return;
     }
     svbox_fault_log_slow(sig, info_p, uctx_p);
 }
@@ -505,24 +625,20 @@ static long wrapped_fault_sigaction(const long a[6])
     if (a[1]) {
         struct k_sigaction_rec new_act;
         memcpy(&new_act, (const void *)a[1], sizeof(new_act));
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-            new_act.sa_mask &= ~(1ul << (SIGSYS - 1));
-        if (hybrid_exec_active())
-            new_act.sa_mask &= ~(1ul << (11 - 1));
-        if (new_act.sa_handler > 1ul || (sig == 11 && hybrid_exec_active())) {
+        unsigned long unblock = integrity_unblock_mask();
+        new_act.sa_mask &= ~unblock;
+        int must_wrap = fault_sig_must_wrap(sig);
+        if (new_act.sa_handler > 1ul || must_wrap) {
             memcpy(&g_fault_sigact[sig], &new_act, sizeof(new_act));
             __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
             struct k_sigaction_rec wrap = new_act;
             wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
             wrap.sa_flags |= SA_SIGINFO_;
-            if (sig == 11 && hybrid_exec_active()) {
+            if (must_wrap) {
                 wrap.sa_flags |= SA_NODEFER_;
                 wrap.sa_flags &= ~SA_RESETHAND_;
-                /* Block async signals atomically during SIGSEGV entry/exit on
-                 * sigaltstack so stop-the-world GC signals never catch the thread
-                 * inside the kernel/vdso sigaltstack frame. Keep synchronous fault
-                 * signals unblocked; the bridge lazily restores uc_sigmask once on
-                 * payload_stack and re-blocks before rt_sigreturn. */
+            }
+            if (sig == 11 && hybrid_exec_active()) {
                 unsigned long sync_mask = (1ul << (4 - 1)) | (1ul << (5 - 1)) |
                                           (1ul << (6 - 1)) | (1ul << (7 - 1)) |
                                           (1ul << (8 - 1)) | (1ul << (11 - 1)) |
@@ -548,6 +664,35 @@ static long wrapped_fault_sigaction(const long a[6])
             memcpy((void *)a[2], &host_old, sizeof(host_old));
     }
     return rc;
+}
+
+void integrity_ensure_fault_signal(int sig)
+{
+    if (sig != 5 && sig != 11)
+        return;
+    unsigned long bit = 1ul << (sig - 1);
+    raw_syscall(__NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&bit, 0, 8, 0, 0);
+    if (__atomic_load_n(&g_fault_wrapped[sig], __ATOMIC_ACQUIRE))
+        return;
+    struct k_sigaction_rec cur;
+    memset(&cur, 0, sizeof(cur));
+    if (raw_syscall(__NR_rt_sigaction, sig, 0, (long)&cur, 8, 0, 0) != 0)
+        return;
+    if (cur.sa_handler == (unsigned long)(uintptr_t)&svbox_fault_log_handler) {
+        __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (cur.sa_handler > 1ul)
+        memcpy(&g_fault_sigact[sig], &cur, sizeof(cur));
+    else
+        memset(&g_fault_sigact[sig], 0, sizeof(g_fault_sigact[sig]));
+    __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
+    struct k_sigaction_rec wrap = cur;
+    wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
+    wrap.sa_flags = (cur.sa_flags & SA_ONSTACK_) | SA_SIGINFO_ | SA_NODEFER_;
+    wrap.sa_restorer = 0;
+    wrap.sa_mask = cur.sa_mask & ~integrity_unblock_mask();
+    raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, 0, 8, 0, 0);
 }
 
 void hybrid_exec_ensure_sigsegv(void)
@@ -612,15 +757,11 @@ void integrity_sanitize_sigreturn_mask(void *uctx)
 {
     if (!uctx)
         return;
-    unsigned long unblock = 0;
-    if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-        unblock |= (1ul << (SIGSYS - 1));
-    if (hybrid_exec_active())
-        unblock |= (1ul << (11 - 1));
+    unsigned long unblock = integrity_unblock_mask();
     if (!unblock)
         return;
-    /* Keep SIGSYS / hybrid SIGSEGV unblocked across rt_sigreturn even if the guest
-     * signal handler modified ucontext->uc_sigmask directly (offset 40 on AArch64). */
+    /* Keep SIGSYS / SIGSEGV / SIGTRAP unblocked across rt_sigreturn even if the
+     * guest signal handler modified ucontext->uc_sigmask directly (offset 40). */
     unsigned long *sigmask = (unsigned long *)((char *)uctx + 40);
     *sigmask &= ~unblock;
 }
@@ -642,12 +783,11 @@ static long wrapped_sigaction(const long a[6])
     if (a[1]) {
         struct k_sigaction_rec new_act;
         memcpy(&new_act, (const void *)a[1], sizeof(new_act));
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-            new_act.sa_mask &= ~(1ul << (SIGSYS - 1));
-        if (hybrid_exec_active())
-            new_act.sa_mask &= ~(1ul << (11 - 1));
+        new_act.sa_mask &= ~integrity_unblock_mask();
         int want_wrap = (new_act.sa_handler > 1ul &&
-                         (!(new_act.sa_flags & SA_ONSTACK_) || hybrid_exec_active()));
+                         (!(new_act.sa_flags & SA_ONSTACK_) ||
+                          (new_act.sa_flags & SA_SIGINFO_) ||
+                          hybrid_exec_active()));
         if (want_wrap) {
             /* Publish handler before installing trampoline so a concurrent
              * signal immediately sees a valid target. */
@@ -692,64 +832,56 @@ int integrity_check(long number, const long a[6], long *result)
     }
     if (broker_fd_guard(number, a, result))
         return 1;
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys) &&
-        number == __NR_rt_sigaction && (int)a[0] == SIGSYS) {
-        *result = sigsys_action(a);
-        return 1;
+    if (number == __NR_rt_sigaction && (int)a[0] == SIGSYS) {
+        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys) {
+            *result = sigsys_action(a);
+            return 1;
+        }
+        /* Always mirror guest SIGSYS action for user-space seccomp_emu SECCOMP_RET_TRAP
+         * delivery even when host backstop / --trap-sigsys is disabled. */
+        if (a[3] == 8) {
+            long rc = raw_syscall(__NR_rt_sigaction, a[0], a[1], a[2], a[3], 0, 0);
+            if (rc == 0 && a[1])
+                memcpy(guest_sigsys, (const void *)a[1], sizeof(guest_sigsys));
+            *result = rc;
+            return 1;
+        }
     }
     if (number == __NR_rt_sigaction && !is_sync_fault_sig((int)a[0])) {
         *result = wrapped_sigaction(a);
         return 1;
     }
-    if ((g_payload_config.fault_log[0] || hybrid_exec_active()) && number == __NR_rt_sigaction &&
-        ((int)a[0] == 11 /* SIGSEGV */ ||
-         (g_payload_config.fault_log[0] &&
-          ((int)a[0] == 4 /* SIGILL */ || (int)a[0] == 5 /* SIGTRAP */ ||
-           (int)a[0] == 6 /* SIGABRT */ || (int)a[0] == 7 /* SIGBUS */ ||
-           (int)a[0] == 8 /* SIGFPE */)))) {
+    if (number == __NR_rt_sigaction &&
+        (fault_sig_must_wrap((int)a[0]) ||
+         (int)a[0] == 11 /* SIGSEGV */ || (int)a[0] == 4 /* SIGILL */ ||
+         (int)a[0] == 5 /* SIGTRAP */ || (int)a[0] == 6 /* SIGABRT */ ||
+         (int)a[0] == 7 /* SIGBUS */ || (int)a[0] == 8 /* SIGFPE */)) {
         *result = wrapped_fault_sigaction(a);
         return 1;
     }
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
-        number == __NR_rt_sigaction && a[1] && a[3] == 8) {
+    unsigned long unblock = integrity_unblock_mask();
+    if (unblock && number == __NR_rt_sigaction && a[1] && a[3] == 8) {
         struct k_sigaction_rec na;
         memcpy(&na, (const void *)a[1], sizeof(na));
-        unsigned long unblock = 0;
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-            unblock |= (1ul << (SIGSYS - 1));
-        if (hybrid_exec_active())
-            unblock |= (1ul << (11 - 1));
         if (na.sa_mask & unblock) {
             na.sa_mask &= ~unblock;
             *result = raw_syscall(__NR_rt_sigaction, a[0], (long)&na, a[2], a[3], 0, 0);
             return 1;
         }
     }
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
-        number == __NR_rt_sigsuspend && a[0] && a[1] == 8) {
+    if (unblock && number == __NR_rt_sigsuspend && a[0] && a[1] == 8) {
         unsigned long set = 0;
         memcpy(&set, (const void *)a[0], sizeof(set));
-        unsigned long unblock = 0;
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-            unblock |= (1ul << (SIGSYS - 1));
-        if (hybrid_exec_active())
-            unblock |= (1ul << (11 - 1));
         if (set & unblock) {
             set &= ~unblock;
             *result = raw_syscall(__NR_rt_sigsuspend, (long)&set, 8, 0, 0, 0, 0);
             return 1;
         }
     }
-    if ((g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys || hybrid_exec_active()) &&
-        number == __NR_rt_sigprocmask && a[1] && a[3] == 8 &&
+    if (unblock && number == __NR_rt_sigprocmask && a[1] && a[3] == 8 &&
         (a[0] == 0 /* SIG_BLOCK */ || a[0] == 2 /* SIG_SETMASK */)) {
         unsigned long set = 0;
         memcpy(&set, (const void *)a[1], sizeof(set));
-        unsigned long unblock = 0;
-        if (g_payload_config.seccomp_backstop || g_payload_config.trap_sigsys)
-            unblock |= (1ul << (SIGSYS - 1));
-        if (hybrid_exec_active())
-            unblock |= (1ul << (11 - 1));
         if (set & unblock) {
             set &= ~unblock;
             *result = raw_syscall(__NR_rt_sigprocmask, a[0], (long)&set, a[2], a[3], 0, 0);

@@ -4,6 +4,7 @@
  * exec names). */
 #include "lazy_layer.h"
 #include "loader.h"
+#include "container_state.h"
 
 void copy_substr(char *dst, size_t dst_sz, const char *src, size_t len)
 {
@@ -308,9 +309,78 @@ static void apply_root_overlay(const payload_config_t *cfg, char *out, size_t ou
 	join_paths(out, out_sz, cfg->root, z_strlen(cfg->root), original);
 }
 
-/* Host path of a canonical guest path: the longest bind, else the root. */
+/* Host path of a canonical guest path: dynamic mounts, then longest bind, else root. */
 static int map_guest_path(const payload_config_t *cfg, const char *guest, char *out, size_t out_sz)
 {
+	/* Consult the shared dynamic mount table (R4 / pivot_root / bwrap) first so
+	 * child-loader PT_INTERP lookup sees mounts created after pivot_root. */
+	if (cfg->mount_table_fd >= 0) {
+		void *mp = z_mmap(NULL, MOUNT_TABLE_SIZE, PROT_READ, MAP_SHARED,
+				  cfg->mount_table_fd, 0);
+		if (mp != MAP_FAILED) {
+			const struct mount_table *t = (const struct mount_table *)mp;
+			uint32_t cnt = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+			size_t mbest = 0;
+			uint32_t mbest_id = 0;
+			int mfound = -1;
+			for (uint32_t i = 0; i < cnt; i++) {
+				const struct mount_entry *e = &t->entries[i];
+				if (!e->guest[0] || !has_prefix(guest, e->guest))
+					continue;
+				int hidden = 0;
+				for (uint32_t j = 0; j < cnt; j++) {
+					if (j != i && t->entries[j].guest[0] &&
+					    t->entries[j].id > e->id &&
+					    has_prefix(e->guest, t->entries[j].guest)) {
+						hidden = 1;
+						break;
+					}
+				}
+				if (hidden)
+					continue;
+				size_t len = z_strlen(e->guest);
+				if (len > mbest || (len == mbest && e->id > mbest_id)) {
+					mbest = len;
+					mbest_id = e->id;
+					mfound = (int)i;
+				}
+			}
+			if (mfound >= 0) {
+				const struct mount_entry *e = &t->entries[mfound];
+				const char *rest = guest + (mbest == 1 ? 0 : mbest);
+				int done = 0;
+				if (e->kind == MOUNT_OVERLAY) {
+					const struct mount_overlay *ov = NULL;
+					for (int k = 0; k < MOUNT_OVERLAYS; k++) {
+						if (t->overlay[k].id == e->id) {
+							ov = &t->overlay[k];
+							break;
+						}
+					}
+					int nlow = ov ? (int)ov->count : 0;
+					if (nlow > CONFIG_MAX_LOWERS)
+						nlow = CONFIG_MAX_LOWERS;
+					for (int layer = 0; layer <= nlow; layer++) {
+						const char *base = layer ? ov->lower[layer - 1] : e->host;
+						join_paths(out, out_sz, base, z_strlen(base), rest);
+						struct stat st;
+						if (z_newfstatat(AT_FDCWD, out, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+							done = 1;
+							break;
+						}
+					}
+				}
+				if (!done)
+					join_paths(out, out_sz, e->host, z_strlen(e->host), rest);
+				if (!out[0])
+					copy_cstr(out, out_sz, "/");
+				z_munmap(mp, MOUNT_TABLE_SIZE);
+				return 0;
+			}
+			z_munmap(mp, MOUNT_TABLE_SIZE);
+		}
+	}
+
 	size_t best = 0;
 	int found = -1;
 	for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {

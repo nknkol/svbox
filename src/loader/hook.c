@@ -86,6 +86,59 @@ int island_note(uintptr_t base, size_t len)
 	return 0;
 }
 
+/* Out-of-range (+/-128 MiB) svc #0 sites replaced with BRK #0x5B00 during
+ * initial ELF loading; transferred to payload_config_t and unmapped during
+ * SVBOX_PR_BOOTSTRAP. */
+uint64_t g_loader_brk_buf;
+uint32_t g_loader_brk_count;
+uint32_t g_loader_brk_bytes;
+
+static int loader_brk_cb(uintptr_t site_va, void *ctx)
+{
+	(void)ctx;
+	uint32_t cap = g_loader_brk_bytes / (uint32_t)sizeof(uint64_t);
+	if (g_loader_brk_count >= cap) {
+		uint32_t new_bytes = g_loader_brk_bytes ? g_loader_brk_bytes * 2u : 4096u;
+		long mem = island_mmap(0, new_bytes, PROT_READ | PROT_WRITE,
+				       MAP_PRIVATE | MAP_ANONYMOUS);
+		if (mem < 0 && mem > -4096)
+			return -12;
+		if (g_loader_brk_buf) {
+			z_memcpy((void *)(uintptr_t)mem, (const void *)(uintptr_t)g_loader_brk_buf,
+				 (size_t)g_loader_brk_count * sizeof(uint64_t));
+			island_munmap((uintptr_t)g_loader_brk_buf, g_loader_brk_bytes);
+		}
+		g_loader_brk_buf = (uint64_t)(uintptr_t)mem;
+		g_loader_brk_bytes = new_bytes;
+	}
+	uint64_t *arr = (uint64_t *)(uintptr_t)g_loader_brk_buf;
+	arr[g_loader_brk_count++] = (uint64_t)site_va;
+	return 0;
+}
+
+void hook_reserve_lazy_islands(uintptr_t seg_lo, uintptr_t seg_hi, size_t seg_size,
+			       uint64_t *before_base, uint64_t *before_size,
+			       uint64_t *after_base, uint64_t *after_size)
+{
+	*before_base = 0;
+	*before_size = 0;
+	*after_base = 0;
+	*after_size = 0;
+	size_t isz = (seg_size >= (64ul << 20)) ? (1ul << 20) : (256ul << 10);
+	struct island after = {0, 0, 0}, before = {0, 0, 0};
+	island_place_prot(&after, seg_lo, seg_hi, isz, 1, PROT_NONE);
+	if (seg_size > (120ul << 20) || !after.base)
+		island_place_prot(&before, seg_lo, seg_hi, isz, -1, PROT_NONE);
+	if (after.base) {
+		*after_base = (uint64_t)after.base;
+		*after_size = (uint64_t)after.size;
+	}
+	if (before.base) {
+		*before_base = (uint64_t)before.base;
+		*before_size = (uint64_t)before.size;
+	}
+}
+
 long install_hook_file(void *target_base, size_t target_size, void *payload_entry, int prot,
 		       int fd, unsigned long file_off)
 {
@@ -105,10 +158,11 @@ long install_hook_file(void *target_base, size_t target_size, void *payload_entr
 			if (svc_cache_lookup(cache, &key, cached_sites, 1024u, &hit_cnt)) {
 				if (hit_cnt == 0)
 					return 0;
-				long hrc = island_hook_sites((uintptr_t)target_base, target_size,
-							     (uintptr_t)payload_entry,
-							     PROT_READ | PROT_WRITE, prot,
-							     cached_sites, hit_cnt);
+				long hrc = island_hook_sites_hybrid((uintptr_t)target_base, target_size,
+								    (uintptr_t)payload_entry,
+								    PROT_READ | PROT_WRITE, prot,
+								    cached_sites, hit_cnt,
+								    loader_brk_cb, NULL);
 				if (hrc < 0)
 					z_printf("[loader] cannot cover syscalls in %p (+%lu): %ld\n",
 						 target_base, (unsigned long)target_size, hrc);
@@ -128,9 +182,10 @@ long install_hook_file(void *target_base, size_t target_size, void *payload_entr
 	}
 	/* Nothing runs this code yet: patch through a read-write view. */
 	size_t found_sites = 0;
-	long rc = island_hook_code_ex((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
-				      PROT_READ | PROT_WRITE, prot, code, ranges,
-				      has_key ? cached_sites : NULL, 1024u, &found_sites);
+	long rc = island_hook_code_hybrid((uintptr_t)target_base, target_size, (uintptr_t)payload_entry,
+					  PROT_READ | PROT_WRITE, prot, code, ranges,
+					  has_key ? cached_sites : NULL, 1024u, &found_sites,
+					  loader_brk_cb, NULL);
 	if (rc >= 0 && has_key && found_sites <= 1024u)
 		svc_cache_store(cache, &key, cached_sites, found_sites);
 	if (rc < 0)

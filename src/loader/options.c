@@ -432,6 +432,9 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->hybrid_bridge, sizeof(hc->hybrid_bridge)) ||
 	    !has_nul(hc->hybrid_rpc_sock, sizeof(hc->hybrid_rpc_sock)) ||
 	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
+	    !has_nul(hc->prof_path, sizeof(hc->prof_path)) ||
+	    !has_nul(hc->ns.uts_hostname, sizeof(hc->ns.uts_hostname)) ||
+	    !has_nul(hc->ns.uts_domainname, sizeof(hc->ns.uts_domainname)) ||
 	    !has_nul(g_handoff.exec_target, sizeof(g_handoff.exec_target)) ||
 	    !has_nul(g_handoff.exec_path, sizeof(g_handoff.exec_path)) ||
 	    !has_nul(g_handoff.exec_exe, sizeof(g_handoff.exec_exe)) ||
@@ -478,6 +481,10 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	z_memcpy(cfg, hc, sizeof(*cfg));
 	cfg->guest_auxv_bytes = 0;
 	cfg->protected_count = 0;
+	cfg->init_lazy_seg_count = 0;
+	cfg->init_brk_buf = 0;
+	cfg->init_brk_count = 0;
+	cfg->init_brk_bytes = 0;
 
 	opt->child = 1;
 	opt->exec_target = g_handoff.exec_target[0] ? g_handoff.exec_target : NULL;
@@ -517,6 +524,7 @@ void options_print_help(int fd)
 		"  --mount-scratch DIR            Host directory backing emulated tmpfs mounts\n"
 		"  --glue-dir DIR                 Host directory for synthetic bind-mount glue\n"
 		"  --owner-db PATH                Virtual uid/gid/mode ownership database\n"
+		"  --owner-default-user           Default unrecorded owner-db files to --user uid/gid instead of 0:0\n"
 		"  --proctab PATH                 Shared process table file (userspace-exec mode)\n"
 		"  --vdev GUEST:SOCK[:TYPE]       Userspace virtual char device proxy (TYPE: chr|binder|tun|compat32)\n"
 		"\n"
@@ -602,6 +610,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	cfg->mount_table_fd = -1;
 	cfg->owner_db_fd = -1;
 	cfg->proctab_fd = -1;
+	cfg->vfs_cache_fd = -1;
+	cfg->ns.pidns_fd = -1;
 	cfg->nice_val = 0x7fffffff;
 	cfg->sched_policy = -1;
 
@@ -789,6 +799,8 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			copy_cstr(cfg->glue_dir, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--owner-db")) {
 			opt->owner_db = value(argc, argv, &i);
+		} else if (is(arg, "--owner-default-user")) {
+			cfg->owner_default_user = 1;
 		} else if (is(arg, "--proctab")) {
 			opt->proctab = value(argc, argv, &i);
 		} else if (is(arg, "--abstract-ns")) {

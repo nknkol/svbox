@@ -1,37 +1,83 @@
 /* SPDX-License-Identifier: MIT */
-/* Coherent per-process cache for immutable read-only --lower directories. */
+/* Stage 3: Cross-process shared immutable --lower VFS cache (crash-safe
+ * per-slot seqlock + 4-way linear probe in MAP_SHARED CONFIG_VFS_CACHE_FD)
+ * + per-process coherent upper-directory Bloom summaries. */
 #include <asm/stat.h>
 #include <asm/unistd.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#define PAYLOAD_BUILD 1
 #include "config.h"
+#include "hook_runtime.h"
 #include "host_syscall.h"
+#include "prof.h"
 #include "vfs_cache.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
-#define AT_FDCWD_           (-100)
+#define AT_FDCWD_            (-100)
 #define AT_SYMLINK_NOFOLLOW_ 0x100
-#define O_RDONLY_           0
-#define O_DIRECTORY_        040000
-#define O_NOFOLLOW_         0100000
-#define O_CLOEXEC_          02000000
-#define S_IFMT_             0170000
-#define S_IFDIR_            0040000
-#define PROT_RW_            3
-#define MAP_PRIV_ANON_      0x22
+#define O_RDONLY_            0
+#define O_DIRECTORY_         040000
+#define O_NOFOLLOW_          0100000
+#define O_CLOEXEC_           02000000
+#define S_IFMT_              0170000
+#define S_IFDIR_             0040000
+#define PROT_RW_             3
+#define MAP_SHARED_          0x01
+#define MAP_PRIV_ANON_       0x22
 
-#define RO_STAT_SLOTS       1024u
-#define RO_STAT_PATH_MAX    256u
-#define RO_LINK_SLOTS       128u
-#define RO_LINK_PATH_MAX    256u
-#define UPPER_DIR_SLOTS     64u
+#define RO_SHM_MAGIC         0x53564653u /* "SVFS" */
+#define RO_SHM_VERSION       1u
+#define RO_STAT_SLOTS        8192u
+#define RO_STAT_PATH_MAX     256u
+#define RO_LINK_SLOTS        512u
+#define RO_LINK_PATH_MAX     256u
+#define RO_PROBE_WAYS        4u
+#define RO_LAYER_ALL_ABSENT  0xFFu
+#define UPPER_DIR_SLOTS      64u
+
+struct ro_stat_entry {
+    uint32_t seq;          /* seqlock: even=stable, odd=writer active */
+    uint16_t rel_len;
+    uint8_t  layer;        /* 1..CONFIG_MAX_LOWERS, or RO_LAYER_ALL_ABSENT */
+    uint8_t  state;        /* 0=empty, 1=exists, 2=enoent */
+    uint8_t  empty_dir;    /* 0=no, 1=yes (for S_IFDIR) */
+    int8_t   opaque_state; /* -1=unknown, 0=no, 1=yes */
+    int8_t   wh_state;     /* -1=unknown, 0=no, 1=yes */
+    uint8_t  aux_mask;     /* lower_mask for RO_LAYER_ALL_ABSENT */
+    uint64_t hash;         /* FNV-1a including layer root path + layer + rel */
+    char     rel[RO_STAT_PATH_MAX];
+    struct stat st;
+};
+
+struct ro_link_entry {
+    uint32_t seq;          /* seqlock: even=stable, odd=writer active */
+    uint16_t path_len;
+    uint16_t target_len;
+    int32_t  err;          /* 0 = valid target, < 0 = cached negative errno */
+    uint32_t _pad;
+    uint64_t hash;
+    char     path[RO_LINK_PATH_MAX];
+    char     target[RO_LINK_PATH_MAX];
+};
+
+struct ro_shm_pool {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t _hdr_pad[14];
+    struct ro_stat_entry stats[RO_STAT_SLOTS];
+    struct ro_link_entry links[RO_LINK_SLOTS];
+};
+
+_Static_assert(sizeof(struct ro_shm_pool) <= CONFIG_VFS_CACHE_BYTES,
+               "ro_shm_pool exceeds CONFIG_VFS_CACHE_BYTES");
 
 struct upper_dir_entry {
-    uint8_t  state;       /* 0=empty, 1=warming (waiting for stability), 2=cached */
-    uint8_t  stable_hits; /* consecutive probes at same signature before scanning */
+    uint8_t  state;       /* 0=empty, 1=warming, 2=cached */
+    uint8_t  stable_hits;
     uint32_t mut_gen;
     uint64_t dev;
     uint64_t ino;
@@ -44,68 +90,18 @@ struct upper_dir_entry {
     struct vfs_upper_dir_info info;
 };
 
-struct ro_stat_entry {
-    uint64_t hash;
-    uint16_t rel_len;
-    uint8_t  layer;
-    uint8_t  state;        /* 0=empty, 1=exists, 2=enoent */
-    uint8_t  empty_dir;    /* 0=no, 1=yes (for S_IFDIR) */
-    int8_t   opaque_state; /* -1=unknown, 0=no, 1=yes */
-    int8_t   wh_state;     /* -1=unknown, 0=no, 1=yes */
-    uint8_t  _pad;
-    char     rel[RO_STAT_PATH_MAX];
-    struct stat st;
-};
-
-struct ro_link_entry {
-    uint64_t hash;
-    uint16_t path_len;
-    uint16_t target_len;
-    int32_t  err; /* 0 = valid target, < 0 = cached negative errno */
-    char     path[RO_LINK_PATH_MAX];
-    char     target[RO_LINK_PATH_MAX];
-};
-
-struct ro_cache_pool {
-    struct ro_stat_entry   stats[RO_STAT_SLOTS];
-    struct ro_link_entry   links[RO_LINK_SLOTS];
+struct upper_priv_pool {
     struct upper_dir_entry upper_dirs[UPPER_DIR_SLOTS];
 };
 
-static struct ro_cache_pool *g_ro_pool = NULL;
-static volatile int g_ro_lock = 0;
+static struct ro_shm_pool *g_ro_shm = NULL;
+static struct upper_priv_pool *g_upper_pool = NULL;
+static volatile int g_upper_lock = 0;
 static volatile uint32_t g_upper_mut_gen = 1u;
 
-static void ro_lock(void)
-{
-    while (__sync_lock_test_and_set(&g_ro_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
-}
-
-static void ro_unlock(void)
-{
-    __sync_lock_release(&g_ro_lock);
-}
-
-#include "hook_runtime.h"
-
-static struct ro_cache_pool *ro_pool_get(void)
-{
-    struct ro_cache_pool *p = __atomic_load_n(&g_ro_pool, __ATOMIC_ACQUIRE);
-    if (p)
-        return p;
-    size_t sz = (sizeof(struct ro_cache_pool) + 4095u) & ~(size_t)4095u;
-    long mem = svbox_internal_mmap(sz, PROT_RW_, MAP_PRIV_ANON_, -1, 0);
-    if ((unsigned long)mem >= (unsigned long)-4095)
-        return NULL;
-    struct ro_cache_pool *np = (struct ro_cache_pool *)mem;
-    struct ro_cache_pool *expected = NULL;
-    if (!__atomic_compare_exchange_n(&g_ro_pool, &expected, np, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        svbox_internal_munmap((void *)mem, sz);
-        return expected;
-    }
-    return np;
-}
+static uint64_t g_layer_hashes[CONFIG_MAX_LOWERS + 1];
+static uint64_t g_all_lowers_hash;
+static volatile int g_hashes_ready;
 
 static inline bool bytes_eq(const char *a, const char *b, size_t n)
 {
@@ -126,10 +122,196 @@ static uint64_t fnv1a_bytes(uint64_t seed, const char *s, size_t n)
     return h ? h : 1ULL;
 }
 
+static void ensure_layer_hashes(void)
+{
+    if (__atomic_load_n(&g_hashes_ready, __ATOMIC_ACQUIRE))
+        return;
+    const payload_config_t *cfg = &g_payload_config;
+    if (cfg->root[0]) {
+        const char *r = cfg->root;
+        size_t rn = strlen(r);
+        while (rn > 1 && r[rn - 1] == '/') rn--;
+        g_layer_hashes[0] = fnv1a_bytes(0xcbf29ce484222325ULL, r, rn);
+    }
+    uint64_t all = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < cfg->lower_count && i < CONFIG_MAX_LOWERS; i++) {
+        const char *l = cfg->lower[i];
+        size_t n = strlen(l);
+        while (n > 1 && l[n - 1] == '/') n--;
+        uint64_t lh = fnv1a_bytes(0xcbf29ce484222325ULL ^ ((uint64_t)(i + 1) * 0x9e3779b97f4a7c15ULL), l, n);
+        g_layer_hashes[i + 1] = lh;
+        all ^= lh;
+        all *= 0x100000001b3ULL;
+    }
+    g_all_lowers_hash = all ? all : 1ULL;
+    __atomic_store_n(&g_hashes_ready, 1, __ATOMIC_RELEASE);
+}
+
+static struct ro_shm_pool *ro_shm_get(void)
+{
+    struct ro_shm_pool *p = __atomic_load_n(&g_ro_shm, __ATOMIC_ACQUIRE);
+    if (p)
+        return p;
+    ensure_layer_hashes();
+
+    size_t sz = CONFIG_VFS_CACHE_BYTES;
+    long mem = -1;
+    int shared = 0;
+    if (g_payload_config.vfs_cache_fd >= 0 && !g_payload_config.isolate) {
+        mem = svbox_internal_mmap(sz, PROT_RW_, MAP_SHARED_, g_payload_config.vfs_cache_fd, 0);
+        if ((unsigned long)mem < (unsigned long)-4095)
+            shared = 1;
+    }
+    if (!shared) {
+        sz = (sizeof(struct ro_shm_pool) + 4095u) & ~(size_t)4095u;
+        mem = svbox_internal_mmap(sz, PROT_RW_, MAP_PRIV_ANON_, -1, 0);
+        if ((unsigned long)mem >= (unsigned long)-4095)
+            return NULL;
+    }
+    struct ro_shm_pool *np = (struct ro_shm_pool *)(uintptr_t)mem;
+    if (__atomic_load_n(&np->magic, __ATOMIC_ACQUIRE) != RO_SHM_MAGIC) {
+        __atomic_store_n(&np->version, RO_SHM_VERSION, __ATOMIC_RELAXED);
+        __atomic_store_n(&np->magic, RO_SHM_MAGIC, __ATOMIC_RELEASE);
+    }
+    struct ro_shm_pool *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_ro_shm, &expected, np, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        svbox_internal_munmap((void *)(uintptr_t)mem, sz);
+        return expected;
+    }
+    hook_note_internal((uintptr_t)mem, sz);
+    return np;
+}
+
+static void upper_lock(void)
+{
+    while (__sync_lock_test_and_set(&g_upper_lock, 1))
+        __asm__ volatile("yield" ::: "memory");
+}
+
+static void upper_unlock(void)
+{
+    __sync_lock_release(&g_upper_lock);
+}
+
+static struct upper_priv_pool *upper_pool_get(void)
+{
+    struct upper_priv_pool *p = __atomic_load_n(&g_upper_pool, __ATOMIC_ACQUIRE);
+    if (p)
+        return p;
+    size_t sz = (sizeof(struct upper_priv_pool) + 4095u) & ~(size_t)4095u;
+    long mem = svbox_internal_mmap(sz, PROT_RW_, MAP_PRIV_ANON_, -1, 0);
+    if ((unsigned long)mem >= (unsigned long)-4095)
+        return NULL;
+    struct upper_priv_pool *np = (struct upper_priv_pool *)(uintptr_t)mem;
+    struct upper_priv_pool *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_upper_pool, &expected, np, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        svbox_internal_munmap((void *)(uintptr_t)mem, sz);
+        return expected;
+    }
+    hook_note_internal((uintptr_t)mem, sz);
+    return np;
+}
+
+/* Non-blocking crash-safe seqlock acquisition for shared cache slots.
+ * If another process died mid-write (seq stuck odd), never blocks: returns 0. */
+static inline int seq_try_lock(uint32_t *seqp, uint32_t *saved_s)
+{
+    for (int tries = 0; tries < 24; tries++) {
+        uint32_t s = __atomic_load_n(seqp, __ATOMIC_ACQUIRE);
+        if (s & 1u) {
+            __asm__ volatile("yield" ::: "memory");
+            continue;
+        }
+        if (__atomic_compare_exchange_n(seqp, &s, s + 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            *saved_s = s;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void seq_unlock(uint32_t *seqp, uint32_t saved_s)
+{
+    __atomic_store_n(seqp, saved_s + 2u, __ATOMIC_RELEASE);
+}
+
+/* Lock-free seqlock snapshot read of one ro_stat_entry. */
+static bool ro_stat_read_match(const struct ro_stat_entry *e, uint64_t h, uint8_t layer,
+                               uint8_t aux_mask, const char *rel, size_t rel_len,
+                               struct ro_stat_entry *out)
+{
+    for (int tries = 0; tries < 3; tries++) {
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            __asm__ volatile("yield" ::: "memory");
+            continue;
+        }
+        uint8_t state = e->state;
+        uint64_t eh = e->hash;
+        uint8_t elayer = e->layer;
+        uint16_t erlen = e->rel_len;
+        uint8_t emask = e->aux_mask;
+        if (state == 0 || eh != h || elayer != layer || erlen != (uint16_t)rel_len ||
+            (layer == RO_LAYER_ALL_ABSENT && emask != aux_mask)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == s1)
+                return false;
+            continue;
+        }
+        char rel_copy[RO_STAT_PATH_MAX];
+        memcpy(rel_copy, e->rel, rel_len);
+        out->state = state;
+        out->empty_dir = e->empty_dir;
+        out->opaque_state = e->opaque_state;
+        out->wh_state = e->wh_state;
+        if (state == 1)
+            out->st = e->st;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2)
+            return bytes_eq(rel_copy, rel, rel_len);
+    }
+    return false;
+}
+
+static struct ro_stat_entry *ro_stat_choose_write_slot(struct ro_shm_pool *pool, uint64_t h,
+                                                       uint8_t layer, uint8_t aux_mask,
+                                                       const char *rel, size_t rel_len,
+                                                       uint32_t *saved_s)
+{
+    uint32_t base = (uint32_t)(h & (RO_STAT_SLOTS - 1u));
+    int empty_way = -1;
+    for (uint32_t w = 0; w < RO_PROBE_WAYS; w++) {
+        uint32_t idx = (base + w) & (RO_STAT_SLOTS - 1u);
+        struct ro_stat_entry *e = &pool->stats[idx];
+        uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s & 1u) continue;
+        if (e->state == 0) {
+            if (empty_way < 0) empty_way = (int)w;
+            continue;
+        }
+        if (e->hash == h && e->layer == layer && e->rel_len == (uint16_t)rel_len &&
+            (layer != RO_LAYER_ALL_ABSENT || e->aux_mask == aux_mask)) {
+            if (seq_try_lock(&e->seq, saved_s))
+                return e;
+            return NULL;
+        }
+    }
+    uint32_t pick = (empty_way >= 0) ? (uint32_t)empty_way : (uint32_t)((h >> 32) & (RO_PROBE_WAYS - 1u));
+    for (uint32_t k = 0; k < RO_PROBE_WAYS; k++) {
+        uint32_t idx = (base + ((pick + k) & (RO_PROBE_WAYS - 1u))) & (RO_STAT_SLOTS - 1u);
+        struct ro_stat_entry *e = &pool->stats[idx];
+        if (seq_try_lock(&e->seq, saved_s))
+            return e;
+    }
+    return NULL;
+}
+
 static bool probe_dir_empty(const char *host_path, const struct stat *st)
 {
-    /* A directory with nlink > 2 has subdirectories on standard filesystems;
-     * still check getdents64 when nlink <= 2 (or on FUSE/hmdfs where nlink may be 1). */
     if (st->st_nlink > 2)
         return false;
     long fd = host_syscall(__NR_openat, AT_FDCWD_, (long)host_path,
@@ -178,63 +360,74 @@ int vfs_ro_lookup(int layer, const char *host_path, const char *rel, size_t rel_
     if (is_opaque_out) *is_opaque_out = false;
     if (has_wh_out) *has_wh_out = false;
 
-    bool cacheable = (layer > 0 && layer <= CONFIG_MAX_LOWERS && rel_len < RO_STAT_PATH_MAX);
-    struct ro_cache_pool *pool = cacheable ? ro_pool_get() : NULL;
+    bool cacheable = (layer >= 0 && layer <= CONFIG_MAX_LOWERS && rel_len < RO_STAT_PATH_MAX);
+    struct ro_shm_pool *pool = cacheable ? ro_shm_get() : NULL;
     uint64_t h = 0;
-    uint32_t slot_idx = 0;
 
     if (pool) {
-        h = fnv1a_bytes(0xcbf29ce484222325ULL ^ ((uint64_t)layer * 0x9e3779b97f4a7c15ULL), rel, rel_len);
-        slot_idx = (uint32_t)(h & (RO_STAT_SLOTS - 1u));
-        ro_lock();
-        struct ro_stat_entry *e = &pool->stats[slot_idx];
-        if (e->state != 0 && e->hash == h && e->layer == (uint8_t)layer &&
-            e->rel_len == (uint16_t)rel_len && bytes_eq(e->rel, rel, rel_len)) {
-            uint8_t st_state = e->state;
-            struct stat st_copy = e->st;
-            uint8_t empty_dir = e->empty_dir;
-            int8_t opq = e->opaque_state;
-            int8_t wh = e->wh_state;
-            ro_unlock();
-
-            if (st_state == 1) {
-                if (st_out) *st_out = st_copy;
-                if (is_empty_dir_out) *is_empty_dir_out = (empty_dir != 0);
-                if (check_opaque && opaque_path && ((st_copy.st_mode & S_IFMT_) == S_IFDIR_)) {
+        h = fnv1a_bytes(g_layer_hashes[layer], rel, rel_len);
+        uint32_t base = (uint32_t)(h & (RO_STAT_SLOTS - 1u));
+        struct ro_stat_entry snap;
+        struct ro_stat_entry *hit_slot = NULL;
+        for (uint32_t w = 0; w < RO_PROBE_WAYS; w++) {
+            struct ro_stat_entry *e = &pool->stats[(base + w) & (RO_STAT_SLOTS - 1u)];
+            if (ro_stat_read_match(e, h, (uint8_t)layer, 0, rel, rel_len, &snap)) {
+                hit_slot = e;
+                break;
+            }
+        }
+        if (hit_slot) {
+            if (snap.state == 1) {
+                prof_record_vfs_ro(1, 0);
+                if (st_out) *st_out = snap.st;
+                if (is_empty_dir_out) *is_empty_dir_out = (snap.empty_dir != 0);
+                if (check_opaque && opaque_path && ((snap.st.st_mode & S_IFMT_) == S_IFDIR_)) {
+                    int8_t opq = snap.opaque_state;
                     if (opq < 0) {
                         struct stat tmp;
                         opq = (host_syscall(__NR_newfstatat, AT_FDCWD_, (long)opaque_path,
                                             (long)&tmp, AT_SYMLINK_NOFOLLOW_, 0, 0) == 0) ? 1 : 0;
-                        ro_lock();
-                        if (e->state == 1 && e->hash == h && e->layer == (uint8_t)layer &&
-                            e->rel_len == (uint16_t)rel_len && bytes_eq(e->rel, rel, rel_len))
-                            e->opaque_state = opq;
-                        ro_unlock();
+                        uint32_t sv;
+                        if (seq_try_lock(&hit_slot->seq, &sv)) {
+                            if (hit_slot->state == 1 && hit_slot->hash == h &&
+                                hit_slot->layer == (uint8_t)layer &&
+                                hit_slot->rel_len == (uint16_t)rel_len &&
+                                bytes_eq(hit_slot->rel, rel, rel_len))
+                                hit_slot->opaque_state = opq;
+                            seq_unlock(&hit_slot->seq, sv);
+                        }
                     }
                     if (is_opaque_out) *is_opaque_out = (opq > 0);
                 }
                 return 1;
             }
             /* Cached ENOENT */
+            prof_record_vfs_ro(1, 1);
             if (check_wh && wh_path) {
+                int8_t wh = snap.wh_state;
                 if (wh < 0) {
                     struct stat tmp;
                     wh = (host_syscall(__NR_newfstatat, AT_FDCWD_, (long)wh_path,
                                        (long)&tmp, AT_SYMLINK_NOFOLLOW_, 0, 0) == 0) ? 1 : 0;
-                    ro_lock();
-                    if (e->state == 2 && e->hash == h && e->layer == (uint8_t)layer &&
-                        e->rel_len == (uint16_t)rel_len && bytes_eq(e->rel, rel, rel_len))
-                        e->wh_state = wh;
-                    ro_unlock();
+                    uint32_t sv;
+                    if (seq_try_lock(&hit_slot->seq, &sv)) {
+                        if (hit_slot->state == 2 && hit_slot->hash == h &&
+                            hit_slot->layer == (uint8_t)layer &&
+                            hit_slot->rel_len == (uint16_t)rel_len &&
+                            bytes_eq(hit_slot->rel, rel, rel_len))
+                            hit_slot->wh_state = wh;
+                        seq_unlock(&hit_slot->seq, sv);
+                    }
                 }
                 if (has_wh_out) *has_wh_out = (wh > 0);
             }
             return 0;
         }
-        ro_unlock();
     }
 
     /* Cache miss: perform host lstat */
+    if (pool)
+        prof_record_vfs_ro(0, 0);
     struct stat st;
     long rc = host_syscall(__NR_newfstatat, AT_FDCWD_, (long)host_path,
                            (long)&st, AT_SYMLINK_NOFOLLOW_, 0, 0);
@@ -248,19 +441,23 @@ int vfs_ro_lookup(int layer, const char *host_path, const char *rel, size_t rel_
                                 (long)&tmp, AT_SYMLINK_NOFOLLOW_, 0, 0) == 0) ? 1 : 0;
         }
         if (pool) {
-            ro_lock();
-            struct ro_stat_entry *e = &pool->stats[slot_idx];
-            e->hash = h;
-            e->rel_len = (uint16_t)rel_len;
-            e->layer = (uint8_t)layer;
-            e->state = 1;
-            e->empty_dir = empty_dir ? 1 : 0;
-            e->opaque_state = opq;
-            e->wh_state = -1;
-            memcpy(e->rel, rel, rel_len);
-            e->rel[rel_len] = 0;
-            e->st = st;
-            ro_unlock();
+            uint32_t sv;
+            struct ro_stat_entry *e = ro_stat_choose_write_slot(pool, h, (uint8_t)layer, 0,
+                                                                rel, rel_len, &sv);
+            if (e) {
+                e->hash = h;
+                e->rel_len = (uint16_t)rel_len;
+                e->layer = (uint8_t)layer;
+                e->state = 1;
+                e->empty_dir = empty_dir ? 1 : 0;
+                e->opaque_state = opq;
+                e->wh_state = -1;
+                e->aux_mask = 0;
+                memcpy(e->rel, rel, rel_len);
+                e->rel[rel_len] = 0;
+                e->st = st;
+                seq_unlock(&e->seq, sv);
+            }
         }
         if (st_out) *st_out = st;
         if (is_empty_dir_out) *is_empty_dir_out = empty_dir;
@@ -275,21 +472,74 @@ int vfs_ro_lookup(int layer, const char *host_path, const char *rel, size_t rel_
                            (long)&tmp, AT_SYMLINK_NOFOLLOW_, 0, 0) == 0) ? 1 : 0;
     }
     if (pool && (rc == -ENOENT || rc == -ENOTDIR)) {
-        ro_lock();
-        struct ro_stat_entry *e = &pool->stats[slot_idx];
-        e->hash = h;
-        e->rel_len = (uint16_t)rel_len;
-        e->layer = (uint8_t)layer;
-        e->state = 2;
-        e->empty_dir = 0;
-        e->opaque_state = -1;
-        e->wh_state = wh;
-        memcpy(e->rel, rel, rel_len);
-        e->rel[rel_len] = 0;
-        ro_unlock();
+        uint32_t sv;
+        struct ro_stat_entry *e = ro_stat_choose_write_slot(pool, h, (uint8_t)layer, 0,
+                                                            rel, rel_len, &sv);
+        if (e) {
+            e->hash = h;
+            e->rel_len = (uint16_t)rel_len;
+            e->layer = (uint8_t)layer;
+            e->state = 2;
+            e->empty_dir = 0;
+            e->opaque_state = -1;
+            e->wh_state = wh;
+            e->aux_mask = 0;
+            memcpy(e->rel, rel, rel_len);
+            e->rel[rel_len] = 0;
+            seq_unlock(&e->seq, sv);
+        }
     }
     if (has_wh_out) *has_wh_out = (wh > 0);
     return 0;
+}
+
+bool vfs_ro_absent_in_all_lowers(uint32_t lower_mask, const char *rel, size_t rel_len)
+{
+    if (!lower_mask || lower_mask > 0xFFu || rel_len >= RO_STAT_PATH_MAX)
+        return false;
+    struct ro_shm_pool *pool = ro_shm_get();
+    if (!pool)
+        return false;
+    uint64_t seed = g_all_lowers_hash ^ ((uint64_t)lower_mask * 0xc2b2ae3d27d4eb4fULL);
+    uint64_t h = fnv1a_bytes(seed, rel, rel_len);
+    uint32_t base = (uint32_t)(h & (RO_STAT_SLOTS - 1u));
+    struct ro_stat_entry snap;
+    for (uint32_t w = 0; w < RO_PROBE_WAYS; w++) {
+        struct ro_stat_entry *e = &pool->stats[(base + w) & (RO_STAT_SLOTS - 1u)];
+        if (ro_stat_read_match(e, h, RO_LAYER_ALL_ABSENT, (uint8_t)lower_mask,
+                               rel, rel_len, &snap) && snap.state == 2) {
+            prof_record_vfs_ro(1, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+void vfs_ro_mark_absent_in_all_lowers(uint32_t lower_mask, const char *rel, size_t rel_len)
+{
+    if (!lower_mask || lower_mask > 0xFFu || rel_len >= RO_STAT_PATH_MAX)
+        return;
+    struct ro_shm_pool *pool = ro_shm_get();
+    if (!pool)
+        return;
+    uint64_t seed = g_all_lowers_hash ^ ((uint64_t)lower_mask * 0xc2b2ae3d27d4eb4fULL);
+    uint64_t h = fnv1a_bytes(seed, rel, rel_len);
+    uint32_t sv;
+    struct ro_stat_entry *e = ro_stat_choose_write_slot(pool, h, RO_LAYER_ALL_ABSENT,
+                                                        (uint8_t)lower_mask, rel, rel_len, &sv);
+    if (e) {
+        e->hash = h;
+        e->rel_len = (uint16_t)rel_len;
+        e->layer = RO_LAYER_ALL_ABSENT;
+        e->state = 2;
+        e->empty_dir = 0;
+        e->opaque_state = -1;
+        e->wh_state = 0;
+        e->aux_mask = (uint8_t)lower_mask;
+        memcpy(e->rel, rel, rel_len);
+        e->rel[rel_len] = 0;
+        seq_unlock(&e->seq, sv);
+    }
 }
 
 static bool host_in_ro_lower(const char *host_path)
@@ -297,6 +547,13 @@ static bool host_in_ro_lower(const char *host_path)
     const payload_config_t *cfg = &g_payload_config;
     if (cfg->isolate || cfg->lower_count <= 0)
         return false;
+    if (cfg->guard >= GUARD_PATHS && cfg->mount_access_observe[0] == 'r' && cfg->root[0]) {
+        const char *r = cfg->root;
+        size_t rn = strlen(r);
+        while (rn > 1 && r[rn - 1] == '/') rn--;
+        if (rn > 1 && strncmp(host_path, r, rn) == 0 && (host_path[rn] == '/' || host_path[rn] == 0))
+            return true;
+    }
     for (int i = 0; i < cfg->lower_count && i < CONFIG_MAX_LOWERS; i++) {
         if (cfg->lower_image[i][0])
             continue;
@@ -309,6 +566,81 @@ static bool host_in_ro_lower(const char *host_path)
     return false;
 }
 
+static bool ro_link_read_match(const struct ro_link_entry *e, uint64_t h,
+                               const char *host_path, size_t plen,
+                               char *out, size_t size, int *res_out)
+{
+    for (int tries = 0; tries < 3; tries++) {
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            __asm__ volatile("yield" ::: "memory");
+            continue;
+        }
+        uint64_t eh = e->hash;
+        uint16_t eplen = e->path_len;
+        if (eh != h || eplen != (uint16_t)plen) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == s1)
+                return false;
+            continue;
+        }
+        char pcopy[RO_LINK_PATH_MAX];
+        char tcopy[RO_LINK_PATH_MAX];
+        memcpy(pcopy, e->path, plen);
+        int32_t err = e->err;
+        uint16_t tlen = e->target_len;
+        if (err == 0 && tlen > 0 && tlen < RO_LINK_PATH_MAX)
+            memcpy(tcopy, e->target, tlen);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            if (!bytes_eq(pcopy, host_path, plen))
+                return false;
+            if (err < 0) {
+                *res_out = (int)err;
+                return true;
+            }
+            if (tlen >= RO_LINK_PATH_MAX)
+                return false;
+            size_t n = tlen < size ? tlen : size;
+            memcpy(out, tcopy, n);
+            *res_out = (int)n;
+            return true;
+        }
+    }
+    return false;
+}
+
+static struct ro_link_entry *ro_link_choose_write_slot(struct ro_shm_pool *pool, uint64_t h,
+                                                       size_t plen, uint32_t *saved_s)
+{
+    uint32_t base = (uint32_t)(h & (RO_LINK_SLOTS - 1u));
+    int empty_way = -1;
+    for (uint32_t w = 0; w < RO_PROBE_WAYS; w++) {
+        uint32_t idx = (base + w) & (RO_LINK_SLOTS - 1u);
+        struct ro_link_entry *e = &pool->links[idx];
+        uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s & 1u) continue;
+        if (e->hash == 0) {
+            if (empty_way < 0) empty_way = (int)w;
+            continue;
+        }
+        if (e->hash == h && e->path_len == (uint16_t)plen) {
+            if (seq_try_lock(&e->seq, saved_s))
+                return e;
+            return NULL;
+        }
+    }
+    uint32_t pick = (empty_way >= 0) ? (uint32_t)empty_way : (uint32_t)((h >> 32) & (RO_PROBE_WAYS - 1u));
+    for (uint32_t k = 0; k < RO_PROBE_WAYS; k++) {
+        uint32_t idx = (base + ((pick + k) & (RO_PROBE_WAYS - 1u))) & (RO_LINK_SLOTS - 1u);
+        struct ro_link_entry *e = &pool->links[idx];
+        if (seq_try_lock(&e->seq, saved_s))
+            return e;
+    }
+    return NULL;
+}
+
 int vfs_ro_readlink(const char *host_path, char *out, size_t size)
 {
     if (!host_path || !host_in_ro_lower(host_path))
@@ -316,57 +648,54 @@ int vfs_ro_readlink(const char *host_path, char *out, size_t size)
     size_t plen = strlen(host_path);
     if (plen >= RO_LINK_PATH_MAX)
         return -EAGAIN;
-    struct ro_cache_pool *pool = ro_pool_get();
+    struct ro_shm_pool *pool = ro_shm_get();
     if (!pool)
         return -EAGAIN;
 
     uint64_t h = fnv1a_bytes(0xcbf29ce484222325ULL, host_path, plen);
-    uint32_t idx = (uint32_t)(h & (RO_LINK_SLOTS - 1u));
-
-    ro_lock();
-    struct ro_link_entry *e = &pool->links[idx];
-    if (e->hash == h && e->path_len == (uint16_t)plen && bytes_eq(e->path, host_path, plen)) {
-        if (e->err < 0) {
-            int err = e->err;
-            ro_unlock();
-            return err;
+    uint32_t base = (uint32_t)(h & (RO_LINK_SLOTS - 1u));
+    for (uint32_t w = 0; w < RO_PROBE_WAYS; w++) {
+        const struct ro_link_entry *e = &pool->links[(base + w) & (RO_LINK_SLOTS - 1u)];
+        int res = 0;
+        if (ro_link_read_match(e, h, host_path, plen, out, size, &res)) {
+            prof_record_vfs_link(1);
+            return res;
         }
-        size_t n = e->target_len < size ? e->target_len : size;
-        memcpy(out, e->target, n);
-        ro_unlock();
-        return (int)n;
     }
-    ro_unlock();
+    prof_record_vfs_link(0);
 
     char tmp[RO_LINK_PATH_MAX];
     long r = host_syscall(__NR_readlinkat, AT_FDCWD_, (long)host_path, (long)tmp, sizeof(tmp), 0, 0);
     if (r >= 0 && (size_t)r < sizeof(tmp)) {
-        ro_lock();
-        e = &pool->links[idx];
-        e->hash = h;
-        e->path_len = (uint16_t)plen;
-        e->target_len = (uint16_t)r;
-        e->err = 0;
-        memcpy(e->path, host_path, plen + 1);
-        memcpy(e->target, tmp, (size_t)r);
-        e->target[r] = 0;
-        ro_unlock();
+        uint32_t sv;
+        struct ro_link_entry *e = ro_link_choose_write_slot(pool, h, plen, &sv);
+        if (e) {
+            e->hash = h;
+            e->path_len = (uint16_t)plen;
+            e->target_len = (uint16_t)r;
+            e->err = 0;
+            memcpy(e->path, host_path, plen + 1);
+            memcpy(e->target, tmp, (size_t)r);
+            e->target[r] = 0;
+            seq_unlock(&e->seq, sv);
+        }
         size_t n = (size_t)r < size ? (size_t)r : size;
         memcpy(out, tmp, n);
         return (int)n;
     }
     if (r < 0 && (r == -EINVAL || r == -ENOENT)) {
-        ro_lock();
-        e = &pool->links[idx];
-        e->hash = h;
-        e->path_len = (uint16_t)plen;
-        e->target_len = 0;
-        e->err = (int32_t)r;
-        memcpy(e->path, host_path, plen + 1);
-        ro_unlock();
+        uint32_t sv;
+        struct ro_link_entry *e = ro_link_choose_write_slot(pool, h, plen, &sv);
+        if (e) {
+            e->hash = h;
+            e->path_len = (uint16_t)plen;
+            e->target_len = 0;
+            e->err = (int32_t)r;
+            memcpy(e->path, host_path, plen + 1);
+            seq_unlock(&e->seq, sv);
+        }
         return (int)r;
     }
-    /* Longer than RO_LINK_PATH_MAX or transient error: fall through to raw readlinkat. */
     return -EAGAIN;
 }
 
@@ -403,7 +732,7 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
 {
     if (!host_dir || !dir_st || !out)
         return false;
-    struct ro_cache_pool *pool = ro_pool_get();
+    struct upper_priv_pool *pool = upper_pool_get();
     if (!pool)
         return false;
 
@@ -412,7 +741,7 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
                    (uint64_t)dir_st->st_dev * 0xc2b2ae3d27d4eb4fULL;
     uint32_t slot = (uint32_t)((key ^ (key >> 16)) & (UPPER_DIR_SLOTS - 1u));
 
-    ro_lock();
+    upper_lock();
     struct upper_dir_entry *e = &pool->upper_dirs[slot];
     bool sig_match = (e->state != 0 && e->mut_gen == cur_gen &&
                       e->dev == (uint64_t)dir_st->st_dev && e->ino == (uint64_t)dir_st->st_ino &&
@@ -421,13 +750,10 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
                       e->size == dir_st->st_size && e->nlink == dir_st->st_nlink);
     if (sig_match && e->state == 2) {
         *out = e->info;
-        ro_unlock();
+        upper_unlock();
         return true;
     }
     if (!sig_match) {
-        /* Stability gate: require 8 consecutive probes without mutation before
-         * scanning with getdents64, so rapid create/unlink bursts (e.g. /tmp)
-         * never pay O(N^2) directory scans. */
         e->state = 1;
         e->stable_hits = 1;
         e->mut_gen = cur_gen;
@@ -439,17 +765,16 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
         e->ctime_nsec = dir_st->st_ctime_nsec;
         e->size = dir_st->st_size;
         e->nlink = dir_st->st_nlink;
-        ro_unlock();
+        upper_unlock();
         return false;
     }
     if (e->state == 1 && e->stable_hits < 8) {
         e->stable_hits++;
-        ro_unlock();
+        upper_unlock();
         return false;
     }
-    ro_unlock();
+    upper_unlock();
 
-    /* Cache miss or directory changed: scan directory entries once and close immediately. */
     long fd = host_syscall(__NR_openat, AT_FDCWD_, (long)host_dir,
                            O_RDONLY_ | O_DIRECTORY_ | O_NOFOLLOW_ | O_CLOEXEC_, 0, 0, 0);
     if (fd < 0)
@@ -504,7 +829,7 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
 
     uint32_t gen_after = __atomic_load_n(&g_upper_mut_gen, __ATOMIC_ACQUIRE);
     if (gen_after == cur_gen) {
-        ro_lock();
+        upper_lock();
         e = &pool->upper_dirs[slot];
         e->state = 2;
         e->mut_gen = cur_gen;
@@ -517,7 +842,7 @@ bool vfs_upper_dir_probe(const char *host_dir, const struct stat *dir_st,
         e->size = dir_st->st_size;
         e->nlink = dir_st->st_nlink;
         e->info = info;
-        ro_unlock();
+        upper_unlock();
     }
     *out = info;
     return true;

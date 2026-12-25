@@ -2,14 +2,128 @@
 /* VFS syscall dispatch: path mutations, R5 ownership/mode emulation,
  * AF_UNIX/AF_INET socket address translation, and main vfs_dispatch(). */
 #include "vfs_bridge_internal.h"
+#include "ns_domain.h"
 #include "platform.h"
 #include "vdev.h"
 #include "net_stack.h"
+#include "fake_ids.h"
+
+uint64_t vfs_virt_mnt_id(size_t mid)
+{
+    if (mid == 0)
+        return 20ull;
+    if (mid <= (size_t)g_payload_config.bind_count)
+        return 20ull + (uint64_t)mid;
+    return 21ull + (uint64_t)CONFIG_MAX_BINDS +
+           (uint64_t)(mid - 1 - (size_t)g_payload_config.bind_count);
+}
+
+static void fix_statx_mnt_id(Bridge *b, int fd, const char *guest, void *stx_buf)
+{
+    uint32_t mask = 0;
+    uint64_t cur_id = 0;
+    memcpy(&mask, stx_buf, sizeof(mask));
+    memcpy(&cur_id, (char *)stx_buf + 144, sizeof(cur_id));
+    if (mounts_enabled()) {
+        const char *g = guest;
+        if (!g && fd >= 0 && vfs_host_fd(b, fd, b->guest) == 0)
+            g = b->guest;
+        size_t mid = 0;
+        if (g && binding_table_mount_id(&b->table, g, &mid) == 0) {
+            uint64_t id = vfs_virt_mnt_id(mid);
+            memcpy((char *)stx_buf + 144, &id, sizeof(id));
+            mask |= 0x1000u; /* STATX_MNT_ID */
+            memcpy(stx_buf, &mask, sizeof(mask));
+            return;
+        }
+    }
+    if ((mask & 0x1000u) && cur_id == 0) {
+        mask &= ~0x1000u;
+        memcpy(stx_buf, &mask, sizeof(mask));
+    }
+}
 
 /* On HarmonyOS, openat("/proc/<self|thread-self|pid>[/task/<tid>]/fd/<N>", ...)
  * returns -EACCES when <N> refers to a memfd (whereas Linux permits re-opening
  * a memfd via /proc/<pid>/fd/<N>, e.g. to obtain a read-only offset-0 FD after
  * applying F_ADD_SEALS). Emulate Linux semantics for /proc/<self>/fd/<memfd>. */
+/* HongMeng Kernel returns -ENOENT on stat/statx("/proc/<pid>/fd/<n>") when
+ * the fd is a socket/pipe/anon_inode, even though readlinkat returns
+ * "socket:[<ino>]" / "pipe:[<ino>]" / "anon_inode:[...]". Synthesize the
+ * standard Linux stat/statx metadata so tools like lsof/ss/psutil work. */
+static long vfs_proc_fd_stat_fallback(long number, const char *host, const long a[6])
+{
+    char target[128];
+    long rlen = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)host,
+                            (long)target, (long)(sizeof(target) - 1), 0, 0);
+    if (rlen <= 0)
+        return -ENOENT;
+    target[rlen] = '\0';
+
+    uint32_t mode = 0;
+    uint32_t dev_minor = 0;
+    uint64_t ino = 0;
+    const char *num = NULL;
+
+    if (strncmp(target, "socket:[", 8) == 0) {
+        mode = 0140000u /* S_IFSOCK */ | 0777u;
+        dev_minor = 8u;
+        num = target + 8;
+    } else if (strncmp(target, "pipe:[", 6) == 0) {
+        mode = 0010000u /* S_IFIFO */ | 0600u;
+        dev_minor = 9u;
+        num = target + 6;
+    } else if (strncmp(target, "anon_inode:[", 12) == 0) {
+        mode = S_IFREG | 0600u;
+        dev_minor = 10u;
+    } else {
+        return -ENOENT;
+    }
+
+    if (num) {
+        while (*num >= '0' && *num <= '9') {
+            ino = ino * 10ull + (uint64_t)(*num - '0');
+            num++;
+        }
+    }
+
+    uint32_t uid = fake_ids_effective(0);
+    uint32_t gid = fake_ids_effective(1);
+
+    if (number == __NR_newfstatat && a[2]) {
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_dev = dev_minor;
+        st.st_ino = ino;
+        st.st_mode = mode;
+        st.st_nlink = 1;
+        st.st_uid = uid;
+        st.st_gid = gid;
+        st.st_blksize = 4096;
+        memcpy((void *)(uintptr_t)a[2], &st, sizeof(st));
+        return 0;
+    }
+    if (number == __NR_statx && a[4]) {
+        uint8_t sx[256];
+        memset(sx, 0, sizeof(sx));
+        uint32_t mask = 0x07ffu; /* STATX_BASIC_STATS */
+        uint32_t blksize = 4096u;
+        uint32_t nlink = 1u;
+        uint16_t smode = (uint16_t)mode;
+        memcpy(sx + 0, &mask, 4);
+        memcpy(sx + 4, &blksize, 4);
+        memcpy(sx + 16, &nlink, 4);
+        memcpy(sx + 20, &uid, 4);
+        memcpy(sx + 24, &gid, 4);
+        memcpy(sx + 28, &smode, 2);
+        memcpy(sx + 32, &ino, 8);
+        memcpy(sx + 140, &dev_minor, 4);
+        memcpy((void *)(uintptr_t)a[4], sx, sizeof(sx));
+        return 0;
+    }
+    return -ENOENT;
+}
+
 static long vfs_reopen_memfd_fallback(const char *guest, long flags)
 {
     if (!guest || strncmp(guest, "/proc/", 6) != 0)
@@ -123,6 +237,10 @@ int vfs_handles_syscall(long number)
     case __NR_mount:
     case __NR_umount2:
         return mounts_enabled();
+    case __NR_chroot:
+    case __NR_pivot_root:
+        return (g_payload_config.mode == CONFIG_MODE_CONTAINER ||
+                mounts_enabled() || g_payload_config.ns.active_mask != 0);
     case __NR_setxattr: case __NR_lsetxattr:
     case __NR_getxattr: case __NR_lgetxattr:
     case __NR_listxattr: case __NR_llistxattr:
@@ -446,6 +564,277 @@ static void owners_last_name(const struct stat *st, bool known)
         owners_forget(st);
 }
 
+/* HarmonyOS normal_hap SELinux denies rename(2) on real kernel symlinks
+ * (tclass=lnk_file) with -EACCES even inside writable app storage. Emulate
+ * symlink rename by reading the link target, replacing the destination, and
+ * unlinking the old symlink while preserving POSIX semantics. */
+static long rename_symlink_fallback(Bridge *b, long number, unsigned int rflags, long orig_ret)
+{
+    if ((orig_ret != -EACCES && orig_ret != -EPERM) || (rflags & 2 /* RENAME_EXCHANGE */))
+        return orig_ret;
+    struct stat src_st, dst_st;
+    if (host_stat(b->first_host, false, &src_st) < 0)
+        return orig_ret;
+    bool dst_exists = host_stat(b->host, false, &dst_st) == 0;
+    if (dst_exists && dst_st.st_dev == src_st.st_dev && dst_st.st_ino == src_st.st_ino)
+        return 0;
+    if (dst_exists && (rflags & 1 /* RENAME_NOREPLACE */))
+        return -EEXIST;
+
+    if ((src_st.st_mode & S_IFMT) == S_IFLNK) {
+        long n = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)b->first_host,
+                             (long)b->proc_data, sizeof(b->proc_data) - 1, 0, 0);
+        if (n < 0 || n >= (long)sizeof(b->proc_data) - 1)
+            return orig_ret;
+        b->proc_data[n] = '\0';
+        if (dst_exists) {
+            if ((dst_st.st_mode & S_IFMT) == S_IFDIR)
+                return -EISDIR;
+            long urc = raw_syscall(__NR_unlinkat, AT_FDCWD, (long)b->host, 0, 0, 0, 0);
+            if (urc < 0)
+                return urc;
+        }
+        long crc = raw_syscall(__NR_symlinkat, (long)b->proc_data, AT_FDCWD, (long)b->host, 0, 0, 0);
+        if ((crc == -EACCES || crc == -EPERM) && owners_enabled()) {
+            long sfd = raw_syscall(__NR_openat, AT_FDCWD, (long)b->host,
+                                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, 0, 0);
+            if (sfd < 0)
+                return sfd;
+            long wrc = 0;
+            for (long done = 0; done < n;) {
+                long w = raw_syscall(__NR_write, sfd, (long)(b->proc_data + done),
+                                     n - done, 0, 0, 0);
+                if (w <= 0) { wrc = w ? w : -EIO; break; }
+                done += w;
+            }
+            struct stat sst;
+            if (wrc >= 0)
+                wrc = raw_syscall(__NR_fstat, sfd, (long)&sst, 0, 0, 0, 0);
+            raw_syscall(__NR_close, sfd, 0, 0, 0, 0, 0);
+            if (wrc >= 0)
+                wrc = owners_mark_symlink(&sst);
+            if (wrc < 0) {
+                raw_syscall(__NR_unlinkat, AT_FDCWD, (long)b->host, 0, 0, 0, 0);
+                return wrc;
+            }
+            crc = 0;
+        } else if (crc == 0) {
+            owners_new_name(b);
+        }
+        if (crc < 0)
+            return crc;
+        raw_syscall(__NR_unlinkat, AT_FDCWD, (long)b->first_host, 0, 0, 0, 0);
+        if (owners_enabled())
+            owners_forget(&src_st);
+        return 0;
+    }
+
+    if (dst_exists && (dst_st.st_mode & S_IFMT) == S_IFLNK) {
+        if ((src_st.st_mode & S_IFMT) == S_IFDIR)
+            return -ENOTDIR;
+        long urc = raw_syscall(__NR_unlinkat, AT_FDCWD, (long)b->host, 0, 0, 0, 0);
+        if (urc < 0)
+            return orig_ret;
+        return raw_syscall(number, AT_FDCWD, (long)b->first_host,
+                           AT_FDCWD, (long)b->host, rflags, 0);
+    }
+    return orig_ret;
+}
+
+static bool detached_host_allowed(const Bridge *b, const char *host_dir, bool mutation)
+{
+    if (g_payload_config.mount_scratch[0]) {
+        Comparison c = compare_paths(g_payload_config.mount_scratch, host_dir);
+        if (c == PATHS_ARE_EQUAL || c == PATH1_IS_PREFIX)
+            return true;
+    }
+    size_t best_len = 0;
+    int best_idx = -1;
+    for (int i = 0; i < g_payload_config.bind_count; i++) {
+        const char *bh = g_payload_config.binds[i].dst;
+        if (!bh || !bh[0]) continue;
+        Comparison c = compare_paths(bh, host_dir);
+        if (c == PATHS_ARE_EQUAL || c == PATH1_IS_PREFIX) {
+            size_t bl = strlen(bh);
+            if (bl >= best_len) {
+                best_len = bl;
+                best_idx = i;
+            }
+        }
+    }
+    if (best_idx >= 0) {
+        char acc = g_payload_config.mount_access_observe[best_idx + 1];
+        if (acc == 'd') return false;
+        return !mutation || acc != 'r';
+    }
+    if (b->union_on) {
+        for (int i = 0; i < b->view_count; i++) {
+            for (int k = 0; k < b->views[i].count; k++) {
+                const char *lp = b->views[i].layer[k];
+                if (!lp || !lp[0]) continue;
+                Comparison c = compare_paths(lp, host_dir);
+                if (c == PATHS_ARE_EQUAL || c == PATH1_IS_PREFIX)
+                    return !mutation || (k == 0 && !b->views[i].ro_upper);
+            }
+        }
+    }
+    if (g_payload_config.root[0]) {
+        Comparison c = compare_paths(g_payload_config.root, host_dir);
+        if (c == PATHS_ARE_EQUAL || c == PATH1_IS_PREFIX) {
+            char acc = g_payload_config.mount_access_observe[0];
+            if (acc == 'd') return false;
+            return !mutation || acc != 'r';
+        }
+    }
+    return false;
+}
+
+/* Linux semantics: an already-opened directory FD remains valid for relative
+ * *at(dirfd, relpath, ...) operations even after mount()/pivot_root() shadows
+ * or unmounts its path from the current mount table (used by pressure-vessel /
+ * capsule-capture-libs / bwrap). Enforce strict sandbox containment and forbid
+ * escaping above dirfd via "..". */
+static int resolve_detached_dirfd(Bridge *b, int dirfd, const char *relpath,
+                                  bool follow, bool mutation)
+{
+    if (!mounts_enabled() || dirfd < 0 || !relpath || relpath[0] == '/')
+        return -EXDEV;
+    struct stat dst;
+    if (raw_syscall(__NR_fstat, dirfd, (long)&dst, 0, 0, 0, 0) < 0 ||
+        (dst.st_mode & S_IFMT) != S_IFDIR)
+        return -EXDEV;
+    char link[48] = "/proc/self/fd/", digits[16];
+    size_t lpos = 14;
+    int dn = 0;
+    unsigned uv = (unsigned)dirfd;
+    do { digits[dn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && dn < 15);
+    while (dn > 0) link[lpos++] = digits[--dn];
+    link[lpos] = '\0';
+    int n = vfs_host_readlink(b, link, b->fd_host, PATH_MAX - 1);
+    if (n <= 0 || n >= PATH_MAX)
+        return -EXDEV;
+    b->fd_host[n] = '\0';
+    if (b->fd_host[0] != '/' || (n >= 10 && !strcmp(b->fd_host + n - 10, " (deleted)")))
+        return -EXDEV;
+    if (!detached_host_allowed(b, b->fd_host, mutation))
+        return -EXDEV;
+    size_t base_len = (size_t)n;
+    while (base_len > 1 && b->fd_host[base_len - 1] == '/')
+        base_len--;
+    b->fd_host[base_len] = '\0';
+
+    size_t rlen = strlen(relpath);
+    if (rlen >= PATH_MAX)
+        return -ENAMETOOLONG;
+    memcpy(b->proc_candidate, relpath, rlen + 1);
+
+    for (int hops = 0; hops < 40; hops++) {
+        memcpy(b->host, b->fd_host, base_len + 1);
+        size_t len = base_len;
+        const char *p = b->proc_candidate;
+        bool restarted = false;
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && *p != '/') p++;
+            size_t clen = (size_t)(p - start);
+            const char *rest = p;
+            while (*rest == '/') rest++;
+            bool is_last = (*rest == '\0');
+            if (clen == 1 && start[0] == '.')
+                continue;
+            if (clen == 2 && start[0] == '.' && start[1] == '.') {
+                if (len <= base_len)
+                    return -EXDEV;
+                while (len > base_len && b->host[len - 1] != '/')
+                    len--;
+                if (len > base_len && b->host[len - 1] == '/')
+                    len--;
+                b->host[len] = '\0';
+                continue;
+            }
+            if (len + 1 + clen >= PATH_MAX)
+                return -ENAMETOOLONG;
+            if (!(len == 1 && b->host[0] == '/'))
+                b->host[len++] = '/';
+            memcpy(b->host + len, start, clen);
+            len += clen;
+            b->host[len] = '\0';
+
+            if (!is_last || follow) {
+                struct stat lst;
+                if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)b->host, (long)&lst,
+                                AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
+                    unsigned int ft = lst.st_mode & S_IFMT;
+                    bool is_sym = (ft == S_IFLNK) || (ft == S_IFREG && owners_is_symlink(&lst));
+                    if (is_sym) {
+                        int ln = vfs_host_readlink(b, b->host, b->mapped, PATH_MAX - 1);
+                        if (ln < 0)
+                            return ln;
+                        b->mapped[ln] = '\0';
+                        if (b->mapped[0] == '/') {
+                            size_t tail_len = strlen(rest);
+                            if ((size_t)ln + (tail_len ? 1 + tail_len : 0) >= PATH_MAX)
+                                return -ENAMETOOLONG;
+                            memcpy(b->proc_guest, b->mapped, (size_t)ln);
+                            size_t gp = (size_t)ln;
+                            if (tail_len) {
+                                b->proc_guest[gp++] = '/';
+                                memcpy(b->proc_guest + gp, rest, tail_len);
+                                gp += tail_len;
+                            }
+                            b->proc_guest[gp] = '\0';
+                            return vfs_resolve(b, AT_FDCWD, b->proc_guest, follow);
+                        }
+                        /* Relative symlink inside detached dirfd: rebuild relative path */
+                        size_t parent_rel_len = 0;
+                        const char *parent_rel = "";
+                        size_t parent_end = len - clen;
+                        if (parent_end > base_len) {
+                            parent_rel = b->host + base_len + 1;
+                            parent_rel_len = parent_end - (base_len + 1);
+                            while (parent_rel_len > 0 && parent_rel[parent_rel_len - 1] == '/')
+                                parent_rel_len--;
+                        }
+                        size_t tail_len = strlen(rest);
+                        size_t need = (parent_rel_len ? parent_rel_len + 1 : 0) +
+                                      (size_t)ln + (tail_len ? 1 + tail_len : 0);
+                        if (need >= PATH_MAX)
+                            return -ENAMETOOLONG;
+                        size_t np = 0;
+                        if (parent_rel_len) {
+                            memcpy(b->proc_guest, parent_rel, parent_rel_len);
+                            np = parent_rel_len;
+                            b->proc_guest[np++] = '/';
+                        }
+                        memcpy(b->proc_guest + np, b->mapped, (size_t)ln);
+                        np += (size_t)ln;
+                        if (tail_len) {
+                            b->proc_guest[np++] = '/';
+                            memcpy(b->proc_guest + np, rest, tail_len);
+                            np += tail_len;
+                        }
+                        b->proc_guest[np] = '\0';
+                        memcpy(b->proc_candidate, b->proc_guest, np + 1);
+                        restarted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!restarted) {
+            strcpy(b->guest, "/__svbox_detached_fd__");
+            b->union_layer = -1;
+            b->uv = NULL;
+            b->final_valid = false;
+            b->dentry_hit = false;
+            return 0;
+        }
+    }
+    return -ELOOP;
+}
+
 static long mutate(Bridge *b, long number, long a[6])
 {
     long ret;
@@ -453,6 +842,8 @@ static long mutate(Bridge *b, long number, long a[6])
         if (!a[0])
             return -EFAULT;
         ret = vfs_resolve(b, (int)a[1], (const char *)a[2], false);
+        if (ret == -EXDEV)
+            ret = resolve_detached_dirfd(b, (int)a[1], (const char *)a[2], false, true);
         if (ret < 0)
             return ret;
         ret = raw_syscall(number, a[0], AT_FDCWD, (long)b->host, 0, 0, 0);
@@ -538,6 +929,8 @@ static long mutate(Bridge *b, long number, long a[6])
         if (identity_fast_path(b, upath))
             return raw_syscall(number, AT_FDCWD, a[1], a[2], 0, 0, 0);
         ret = vfs_resolve(b, (int)a[0], upath, false);
+        if (ret == -EXDEV)
+            ret = resolve_detached_dirfd(b, (int)a[0], upath, false, true);
         if (ret < 0)
             return ret;
         if (number == __NR_unlinkat && contains_mount(b, b->guest))
@@ -548,6 +941,13 @@ static long mutate(Bridge *b, long number, long a[6])
             ret = union_remove(b->uv, b->union_rel, a[2] & AT_REMOVEDIR);
             if (!ret) owners_last_name(&old, known);
             return ret;
+        }
+        if (number == __NR_unlinkat && !(a[2] & AT_REMOVEDIR) && mounts_enabled() &&
+            mounts_pin_unlinked_host(b->host) > 0) {
+            vfs_dentry_invalidate();
+            if (b->union_on) vfs_upper_note_mutation();
+            owners_last_name(&old, known);
+            return 0;
         }
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2], 0, 0, 0);
         if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
@@ -569,8 +969,14 @@ static long mutate(Bridge *b, long number, long a[6])
         if (a[1] && !((const char *)a[1])[0] && (a[4] & AT_EMPTY_PATH))
             return -EOPNOTSUPP;
     }
+    bool detached1 = false, detached2 = false;
     ret = vfs_resolve(b, (int)a[0], (const char *)a[1],
                   hardlink && (a[4] & AT_SYMLINK_FOLLOW));
+    if (ret == -EXDEV) {
+        ret = resolve_detached_dirfd(b, (int)a[0], (const char *)a[1],
+                                     hardlink && (a[4] & AT_SYMLINK_FOLLOW), !hardlink);
+        if (ret == 0) detached1 = true;
+    }
     if (ret < 0)
         return ret;
     strcpy(b->first_host, b->host);
@@ -578,20 +984,29 @@ static long mutate(Bridge *b, long number, long a[6])
     b->first_union_layer = b->union_layer;
     b->first_uv = b->uv;
     if (b->union_layer >= 0) strcpy(b->first_union_rel, b->union_rel);
-    size_t first_mount, second_mount;
-    ret = binding_table_mount_id(&b->table, b->first_guest, &first_mount);
-    if (ret < 0)
-        return ret;
+    size_t first_mount = 0, second_mount = 0;
+    if (!detached1) {
+        ret = binding_table_mount_id(&b->table, b->first_guest, &first_mount);
+        if (ret < 0)
+            return ret;
+    }
     if (hardlink && b->union_on) b->union_op = UOP_CREATE;
     ret = vfs_resolve(b, (int)a[2], (const char *)a[3], false);
+    if (ret == -EXDEV) {
+        ret = resolve_detached_dirfd(b, (int)a[2], (const char *)a[3], false, true);
+        if (ret == 0) detached2 = true;
+    }
     if (ret < 0)
         return ret;
-    ret = binding_table_mount_id(&b->table, b->guest, &second_mount);
-    if (ret < 0)
-        return ret;
-    if (!hardlink && (contains_mount(b, b->first_guest) || contains_mount(b, b->guest)))
+    if (!detached2) {
+        ret = binding_table_mount_id(&b->table, b->guest, &second_mount);
+        if (ret < 0)
+            return ret;
+    }
+    if (!hardlink && ((!detached1 && contains_mount(b, b->first_guest)) ||
+                      (!detached2 && contains_mount(b, b->guest))))
         return -EBUSY;
-    if (first_mount != second_mount)
+    if (!detached1 && !detached2 && first_mount != second_mount)
         return -EXDEV;
     if (!hardlink && b->first_union_layer >= 0 && b->union_layer >= 0 && b->first_uv != b->uv)
         return -EXDEV;
@@ -606,6 +1021,9 @@ static long mutate(Bridge *b, long number, long a[6])
         (old.st_dev != moved.st_dev || old.st_ino != moved.st_ino);
     ret = raw_syscall(number, AT_FDCWD, (long)b->first_host,
                       AT_FDCWD, (long)b->host, a[4], 0);
+    if (!hardlink && (ret == -EACCES || ret == -EPERM))
+        ret = rename_symlink_fallback(b, number,
+                                      number == __NR_renameat2 ? (unsigned)a[4] : 0, ret);
     if (hardlink && g_payload_config.link_copy && (ret == -EPERM || ret == -EACCES)) {
         ret = copy_link(b, ret);
         if (!ret) owners_new_name(b);
@@ -746,6 +1164,11 @@ static long socket_address(Bridge *b, long number, long a[6])
             return 0;
         return rc;
     }
+    if (ns_net_active() && (family == AF_INET || family == AF_INET6)) {
+        long nrc = ns_net_check_sockaddr(number, family, name, length);
+        if (nrc < 0)
+            return nrc;
+    }
     if (net_enabled() && (family == AF_INET || family == AF_INET6)) {
         unsigned char moved[128];
         unsigned moved_length;
@@ -804,7 +1227,20 @@ static long socket_address(Bridge *b, long number, long a[6])
     memcpy(path, b->address.sun_path, size);
     path[size] = 0;
     long ret = vfs_resolve(b, AT_FDCWD, path, number != __NR_bind);
-    if (ret < 0) return ret;
+    if (ret < 0) {
+        /* On HarmonyOS, host musl binaries (ld-musl, toybox, libselinux) connect
+         * to the write-only /dev/unix/socket/hilogInput log sink and spam stderr
+         * inside minimal /dev tmpfs sandboxes (e.g. bwrap --dev /dev). Route
+         * connect/send to the host log sink when absent in the guest /dev. */
+        if (ret == -ENOENT && number != __NR_bind && !g_payload_config.isolate &&
+            platform_has_cap(PLAT_CAP_HARMONYOS) &&
+            !strcmp(path, "/dev/unix/socket/hilogInput")) {
+            strcpy(b->host, path);
+            ret = 0;
+        } else {
+            return ret;
+        }
+    }
     if (g_payload_config.isolate) {
         if (sending || message) return -EPERM;
         return raw_syscall(number == __NR_bind ? BROKER_BIND_PATH : BROKER_CONNECT_PATH,
@@ -871,7 +1307,9 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         number == __NR_utimensat || number == __NR_truncate || number == __NR_setxattr ||
         number == __NR_lsetxattr || number == __NR_removexattr || number == __NR_lremovexattr;
     b->creates = number == __NR_mkdirat || number == __NR_mknodat || number == __NR_symlinkat ||
-        number == __NR_bind;
+        number == __NR_bind ||
+        (number == __NR_openat && !(a[2] & O_PATH) &&
+         (a[2] & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL));
     b->traverse = path_traversal(number, a);
     b->open_flags = number == __NR_openat ? a[2] : 0;
     b->union_op = UOP_READ;
@@ -896,11 +1334,21 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         vfs_dentry_invalidate();
         return vfs_umount_call(b, a);
     }
+    if (number == __NR_chroot)
+        return vfs_chroot_call(b, a);
+    if (number == __NR_pivot_root)
+        return vfs_pivot_root_call(b, a);
     if (number == __NR_bind || number == __NR_connect ||
         number == __NR_sendto || number == __NR_sendmsg)
         return socket_address(b, number, a);
 
-    b->secure = g_payload_config.guard >= GUARD_PATHS && !g_payload_config.isolate;
+    /* Under GUARD_PATHS, enforce O_PATH anti-symlink-race walks on all
+     * mutating syscalls (writes, creates, unlinks, renames, chmod/chown/xattr);
+     * pure read-only queries (O_RDONLY/O_PATH openat, stat, readlink, access)
+     * do not modify files and skip the O(depth) O_PATH walk. Under GUARD_FILES
+     * and GUARD_READS, keep secure_host active on all syscalls. */
+    b->secure = (g_payload_config.guard >= GUARD_PATHS && !g_payload_config.isolate) &&
+                (b->mutation || b->reads || g_payload_config.guard >= GUARD_FILES);
     long ret;
     switch (number) {
     case __NR_setxattr: case __NR_getxattr:
@@ -937,8 +1385,24 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
          * callers (e.g. libc fchmodat(..., AT_SYMLINK_NOFOLLOW)) can fall back
          * to /proc/self/fd/<fd> consistently across host kernels/LSMs. */
         long fl = raw_syscall(__NR_fcntl, a[0], F_GETFL, 0, 0, 0, 0);
-        if (fl >= 0 && (fl & O_PATH))
+        if (fl < 0)
+            return fl;
+        if (fl & O_PATH)
             return -EBADF;
+        /* Linux permits fchmod() on AF_UNIX socket FDs (used before bind() by
+         * Rust interprocess / tokio to avoid permission TOCTOU races). HongMeng
+         * Kernel rejects fchmod() on sockfs inodes with -ENOENT; emulate Linux. */
+        if (number == __NR_fchmod) {
+            struct stat sst;
+            if (raw_syscall(__NR_fstat, a[0], (long)&sst, 0, 0, 0, 0) == 0 &&
+                ((sst.st_mode & S_IFMT) == 0140000 /* S_IFSOCK */)) {
+                long r = raw_syscall(__NR_fchmod, a[0], a[1], 0, 0, 0, 0);
+                if (r == -EBADF || r == -ENOENT || r == -EROFS || r == -EINVAL ||
+                    r == -EOPNOTSUPP || r == -EACCES || r == -EPERM)
+                    return 0;
+                return r;
+            }
+        }
     }
     if (b->union_on && (number == __NR_fchmod || (number == __NR_utimensat && !a[1]))) {
         ret = vfs_union_fd(b, (int)a[0]);
@@ -1020,6 +1484,8 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
                     raw_syscall(__NR_fstat, a[0], (long)&st, 0, 0, 0, 0);
             } else {
                 ret = vfs_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
+                if (ret == -EXDEV)
+                    ret = resolve_detached_dirfd(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW), true);
                 if (ret < 0) return ret;
                 ret = host_stat(b->host, !(flags & AT_SYMLINK_NOFOLLOW), &st);
             }
@@ -1029,8 +1495,21 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             ret = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
         else {
             ret = vfs_resolve(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW));
+            if (ret == -EXDEV)
+                ret = resolve_detached_dirfd(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW), true);
             if (ret < 0) return ret;
             ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2], a[3], a[4], a[5]);
+            /* HarmonyOS normal_hap SELinux denies utimensat(AT_SYMLINK_NOFOLLOW)
+             * on symlinks with -EACCES even inside writable app storage. Since
+             * vfs_resolve() already enforced RO/RW mount policy, treat symlink
+             * timestamp setattr denial on a writable mount as a benign no-op so
+             * tar/cp/rsync archive extraction matches Linux behavior. */
+            if (number == __NR_utimensat && (ret == -EACCES || ret == -EPERM) &&
+                (flags & AT_SYMLINK_NOFOLLOW)) {
+                struct stat lst;
+                if (host_stat(b->host, false, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK)
+                    ret = 0;
+            }
         }
         return number == __NR_fchownat ? fake_chown(ret) : ret;
     }
@@ -1040,6 +1519,8 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
     if (number == __NR_fchmodat && owners_enabled()) {
         if (!a[1]) return -EFAULT;
         ret = vfs_resolve(b, (int)a[0], (const char *)a[1], true);
+        if (ret == -EXDEV)
+            ret = resolve_detached_dirfd(b, (int)a[0], (const char *)a[1], true, true);
         if (ret < 0) return ret;
         struct stat st;
         ret = host_stat(b->host, true, &st);
@@ -1066,6 +1547,14 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
     }
     if (number == __NR_fchdir) {
         ret = vfs_host_fd(b, (int)a[0], b->guest);
+        if (ret == -EXDEV && ns_domain_pivot_old_root_pending()) {
+            struct stat st;
+            if (raw_syscall(__NR_fstat, a[0], (long)&st, 0, 0, 0, 0) == 0 &&
+                (st.st_mode & S_IFMT) == S_IFDIR) {
+                if (origin) *origin = (struct vfs_open_origin){0, true};
+                return 0;
+            }
+        }
         if (ret < 0)
             return ret;
         ret = vfs_path_visibility(b, b->guest);
@@ -1120,8 +1609,11 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
                                    flags & ~AT_EMPTY_PATH, 0, 0);
             }
             if (number == __NR_statx) {
-                return raw_syscall(number, a[0], a[1], flags | AT_SYMLINK_NOFOLLOW,
-                                   a[3], a[4], a[5]);
+                long sret = raw_syscall(number, a[0], a[1], flags | AT_SYMLINK_NOFOLLOW,
+                                        a[3], a[4], a[5]);
+                if (sret == 0 && a[4])
+                    fix_statx_mnt_id(b, (int)a[0], NULL, (void *)a[4]);
+                return sret;
             }
             return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
         }
@@ -1170,6 +1662,43 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             return nrc;
         }
     }
+    char pidns_proc_buf[256];
+    if (ns_pid_active()) {
+        const char *cur = NULL;
+        if (path[0] == '/' && !strncmp(path, "/proc/", 6) && path[6] >= '1' && path[6] <= '9') {
+            cur = path + 6;
+        } else if ((int)a[0] != AT_FDCWD && path[0] >= '1' && path[0] <= '9' &&
+                   vfs_host_fd(b, (int)a[0], b->proc_guest) == 0 &&
+                   !strcmp(b->proc_guest, "/proc")) {
+            cur = path;
+        }
+        if (cur) {
+            long vpid = 0;
+            while (*cur >= '0' && *cur <= '9') {
+                vpid = vpid * 10 + (*cur++ - '0');
+                if (vpid > 4194304) break;
+            }
+            if (*cur == '\0' || *cur == '/') {
+                int32_t rp = ns_pid_vpid_to_real((int32_t)vpid);
+                if (rp <= 0)
+                    return -ENOENT;
+                if (rp != (int32_t)vpid || path[0] != '/') {
+                    char digits[16];
+                    int dc = 0;
+                    unsigned int v = (unsigned int)rp;
+                    do { digits[dc++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+                    size_t rest_len = strlen(cur);
+                    if (6u + (size_t)dc + rest_len < sizeof(pidns_proc_buf)) {
+                        memcpy(pidns_proc_buf, "/proc/", 6);
+                        for (int k = 0; k < dc; k++)
+                            pidns_proc_buf[6 + k] = digits[dc - 1 - k];
+                        memcpy(pidns_proc_buf + 6 + dc, cur, rest_len + 1);
+                        path = pidns_proc_buf;
+                    }
+                }
+            }
+        }
+    }
     if (g_payload_config.mode == CONFIG_MODE_CONTAINER &&
         path[0] == '/' && path[1] == 'p' && !strncmp(path, "/proc/", 6) &&
         path[6] >= '1' && path[6] <= '9' &&
@@ -1181,6 +1710,32 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             if (number == __NR_openat && prc >= 0)
                 vfs_vfd_record((int)prc, path);
             return prc;
+        }
+    }
+    if ((number == __NR_faccessat || number == __NR_faccessat2 ||
+         number == __NR_newfstatat || number == __NR_statx) &&
+        path[0] == '/' && !strncmp(path, "/proc/", 6)) {
+        long nsrc = ns_domain_proc_stat_access_ns(path, number, a);
+        if (nsrc != -ENOENT) {
+            b->defer_final = false;
+            return nsrc;
+        }
+    }
+    if (number == __NR_readlinkat && path[0] == '/' && !strncmp(path, "/proc/", 6)) {
+        long nsrc = ns_domain_proc_readlink_ns(path, (char *)a[2], (size_t)a[3]);
+        if (nsrc != -ENOENT) {
+            b->defer_final = false;
+            return nsrc;
+        }
+    }
+    if (number == __NR_openat && path[0] == '/' && !strncmp(path, "/proc/", 6)) {
+        uint8_t nsk = 0;
+        if (ns_domain_match_proc_file(path, &nsk)) {
+            b->defer_final = false;
+            long vfd = ns_domain_proc_open(path, (int)a[2], &nsk);
+            if (vfd >= 0)
+                vfs_vfd_record_ns((int)vfd, path, nsk);
+            return vfd;
         }
     }
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
@@ -1205,8 +1760,117 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         }
     }
 
+    if (number == __NR_newfstatat && !(a[3] & AT_SYMLINK_NOFOLLOW) &&
+        (int)a[0] >= 0 && path[0] >= '0' && path[0] <= '9') {
+        long tfd = 0;
+        int all_dig = 1;
+        for (const char *q = path; *q; q++) {
+            if (*q < '0' || *q > '9' || tfd > 1000000) { all_dig = 0; break; }
+            tfd = tfd * 10 + (*q - '0');
+        }
+        if (all_dig) {
+            char fd_link[48], fd_target[CONFIG_MAX_PATH];
+            int pfd = (int)a[0];
+            memcpy(fd_link, "/proc/self/fd/", 14);
+            char num[16];
+            int nn = 0;
+            unsigned uv = (unsigned)pfd;
+            do { num[nn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && nn < 15);
+            size_t lp = 14;
+            while (nn > 0) fd_link[lp++] = num[--nn];
+            fd_link[lp] = '\0';
+            long lr = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)fd_link,
+                                  (long)fd_target, (long)(sizeof(fd_target) - 1), 0, 0);
+            if (lr >= 9 && lr < (long)sizeof(fd_target)) {
+                fd_target[lr] = '\0';
+                if (!strncmp(fd_target, "/proc/", 6) && !strcmp(fd_target + lr - 3, "/fd")) {
+                    b->defer_final = false;
+                    long frc = raw_syscall(__NR_fstat, tfd, a[2], 0, 0, 0, 0);
+                    return (frc == -EBADF) ? -ENOENT : frc;
+                }
+            }
+        }
+    }
+
     ret = vfs_resolve(b, (int)a[0], path, follow);
     b->defer_final = false;
+    if (ret == -EXDEV && (int)a[0] >= 0 && path[0] != '/') {
+        bool is_mut = path_mutation(number, a);
+        int drc = resolve_detached_dirfd(b, (int)a[0], path, follow, is_mut);
+        if (drc == 0) {
+            ret = 0;
+            deferred = false;
+            observed_open = false;
+        }
+    }
+    if ((ret == -EXDEV || (ret == -ENOENT && number == __NR_newfstatat && !(a[3] & AT_SYMLINK_NOFOLLOW))) &&
+        (int)a[0] >= 0 && path[0] != '/' &&
+        (number == __NR_openat || number == __NR_newfstatat || number == __NR_statx ||
+         number == __NR_faccessat || number == __NR_faccessat2)) {
+        /* Linux semantics:
+         * 1. An already-opened /proc dirfd held across chroot() remains valid
+         *    for read-only relative lookups (Chromium ProcUtil::HasOpenDirectory).
+         * 2. stat(/proc/self/fd/N) resolves to fstat(N) even when N refers to an
+         *    unlinked memfd/socket/anon_inode (where vfs_resolve or HongMeng
+         *    fstatat returns -ENOENT). */
+        int ro_ok = (number != __NR_openat) || !((int)a[2] & (O_ACCMODE | O_CREAT | O_TRUNC));
+        int has_dotdot = 0;
+        for (const char *p = path; *p; p++) {
+            if (p[0] == '.' && p[1] == '.' &&
+                (p == path || p[-1] == '/') && (p[2] == '\0' || p[2] == '/')) {
+                has_dotdot = 1;
+                break;
+            }
+        }
+        if (ro_ok && !has_dotdot) {
+            char fd_link[48], fd_target[CONFIG_MAX_PATH];
+            int pfd = (int)a[0];
+            memcpy(fd_link, "/proc/self/fd/", 14);
+            char num[16];
+            int nn = 0;
+            unsigned uv = (unsigned)pfd;
+            do { num[nn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && nn < 15);
+            size_t lp = 14;
+            while (nn > 0) fd_link[lp++] = num[--nn];
+            fd_link[lp] = '\0';
+            long lr = raw_syscall(__NR_readlinkat, AT_FDCWD, (long)fd_link,
+                                  (long)fd_target, (long)(sizeof(fd_target) - 1), 0, 0);
+            if (lr > 0 && lr < (long)sizeof(fd_target)) {
+                fd_target[lr] = '\0';
+                int is_proc_fd_dir = (lr >= 3 && !strncmp(fd_target, "/proc/", 6) &&
+                                      !strcmp(fd_target + lr - 3, "/fd"));
+                if (ret == -ENOENT) {
+                    if (is_proc_fd_dir && path[0] >= '0' && path[0] <= '9') {
+                        long tfd = 0;
+                        int all_dig = 1;
+                        for (const char *q = path; *q; q++) {
+                            if (*q < '0' || *q > '9' || tfd > 1000000) { all_dig = 0; break; }
+                            tfd = tfd * 10 + (*q - '0');
+                        }
+                        if (all_dig)
+                            return raw_syscall(__NR_fstat, tfd, a[2], 0, 0, 0, 0);
+                    }
+                } else if (!strcmp(fd_target, "/proc") || !strncmp(fd_target, "/proc/", 6)) {
+                    long rc = raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+                    if (rc == -ENOENT && number == __NR_newfstatat &&
+                        !(a[3] & AT_SYMLINK_NOFOLLOW) && is_proc_fd_dir &&
+                        path[0] >= '0' && path[0] <= '9') {
+                        long tfd = 0;
+                        int all_dig = 1;
+                        for (const char *q = path; *q; q++) {
+                            if (*q < '0' || *q > '9' || tfd > 1000000) { all_dig = 0; break; }
+                            tfd = tfd * 10 + (*q - '0');
+                        }
+                        if (all_dig)
+                            rc = raw_syscall(__NR_fstat, tfd, a[2], 0, 0, 0, 0);
+                    }
+                    if (rc >= 0 && number == __NR_openat && origin)
+                        *origin = (struct vfs_open_origin){0, true};
+                    return rc;
+                }
+            }
+        }
+    }
     if (ret < 0)
         return ret;
     if (vdev_enabled()) {
@@ -1222,10 +1886,26 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         if (vfs_proc_map_files_guard(b, number, a, &mfrc))
             return mfrc;
     }
+    if (number == __NR_openat && b->guest[0] == '/' && !strncmp(b->guest, "/proc/", 6)) {
+        uint8_t nsk = 0;
+        if (ns_domain_match_proc_file(b->guest, &nsk)) {
+            long vfd = ns_domain_proc_open(b->guest, (int)a[2], &nsk);
+            if (vfd >= 0)
+                vfs_vfd_record_ns((int)vfd, b->guest, nsk);
+            return vfd;
+        }
+    }
     if (number == __NR_readlinkat) {
-        Comparison c = compare_paths("/proc", b->guest);
-        if (c == PATH1_IS_PREFIX)
+        Comparison cg = compare_paths("/proc", b->guest);
+        if (cg == PATH1_IS_PREFIX ||
+            (mounts_enabled() && compare_paths("/proc", b->host) == PATH1_IS_PREFIX)) {
+            if (cg == PATH1_IS_PREFIX) {
+                long nsrc = ns_domain_proc_readlink_ns(b->guest, (char *)a[2], (size_t)a[3]);
+                if (nsrc != -ENOENT)
+                    return nsrc;
+            }
             return vfs_proc_readlink(b, a);
+        }
     }
     size_t mount_id = 0;
     if (observed_open) {
@@ -1245,11 +1925,24 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         fresh = (a[2] & O_EXCL) || (a[2] & O_TMPFILE) == O_TMPFILE || host_stat(b->host, true, &probe) == -ENOENT;
     }
     bool is_vfd = false;
+    if (number == __NR_openat && path[0] == '/' && !strncmp(path, "/proc/", 6)) {
+        uint8_t nsk = 0;
+        if (ns_domain_match_proc_file(path, &nsk)) {
+            b->defer_final = false;
+            long vfd = ns_domain_proc_open(path, (int)a[2], &nsk);
+            if (vfd >= 0)
+                vfs_vfd_record_ns((int)vfd, path, nsk);
+            return vfd;
+        }
+    }
     if (number == __NR_openat && !(a[2] & (O_ACCMODE | O_PATH | O_CREAT)) &&
-        b->guest[0] == '/' && (b->guest[1] == 'p' || b->guest[1] == 's')) {
+        ((b->guest[0] == '/' && (b->guest[1] == 'p' || b->guest[1] == 's')) ||
+         (b->host[0] == '/' && b->host[1] == 'p' && mounts_enabled()))) {
         ret = vfs_proc_cmdline(b, (int)a[2]);
         if (ret == -ENOENT && mounts_enabled())
             ret = vfs_proc_mounts(b, (int)a[2]);
+        if (ret == -ENOENT && mounts_enabled())
+            ret = vfs_proc_fdinfo(b, (int)a[2]);
         if (ret == -ENOENT && mounts_enabled())
             ret = vfs_proc_filesystems(b, (int)a[2]);
         if (ret == -ENOENT && g_payload_config.mode == CONFIG_MODE_CONTAINER)
@@ -1295,7 +1988,22 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
     }
     if (ret == -ENOENT && deferred) {
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, a[2] | O_NOFOLLOW, a[3], 0, 0);
-        if (ret != -ELOOP) goto opened;
+        /* On Linux/HongMeng, openat(symlink, O_DIRECTORY | O_NOFOLLOW) returns
+         * -ENOTDIR instead of -ELOOP; retry full symlink resolution for both. */
+        if (ret != -ELOOP && !(ret == -ENOTDIR && (a[2] & O_DIRECTORY))) {
+            if (ret == -ENOTDIR && b->dentry_hit) {
+                vfs_dentry_invalidate();
+                ret = vfs_resolve(b, (int)a[0], path, follow);
+                if (ret < 0) return ret;
+                if (observed_open) {
+                    ret = binding_table_mount_id(&b->table, b->guest, &mount_id);
+                    if (ret < 0) return ret;
+                }
+                ret = -ENOENT;
+                goto fallback_open;
+            }
+            goto opened;
+        }
         ret = vfs_resolve(b, (int)a[0], path, follow);
         if (ret < 0) return ret;
         if (observed_open) {
@@ -1307,6 +2015,7 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             ro_mapped = true;
         ret = -ENOENT;
     }
+ fallback_open:
     if (ret == -ENOENT) {
         long arg2 = a[2];
         if ((number == __NR_faccessat || number == __NR_faccessat2) &&
@@ -1336,6 +2045,13 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         if (b->secure_nofollow)
             arg2 |= O_NOFOLLOW;
         ret = raw_syscall(number, AT_FDCWD, (long)b->host, arg2, a[3], a[4], a[5]);
+        if (ret == -ENOENT && follow &&
+            (number == __NR_newfstatat || number == __NR_statx) &&
+            strncmp(b->guest, "/proc/", 6) == 0) {
+            ret = vfs_proc_fd_stat_fallback(number, b->host, a);
+        }
+        if (number == __NR_statx && ret == 0 && a[4])
+            fix_statx_mnt_id(b, -1, b->guest, (void *)a[4]);
         if (ret < 0 && b->dentry_hit && (ret == -ENOENT || ret == -ENOTDIR || ret == -ELOOP))
             vfs_dentry_invalidate();
         if (number == __NR_readlinkat && ret == -EINVAL && owners_has_symlinks())

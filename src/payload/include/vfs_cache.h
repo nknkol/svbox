@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
-/* Coherent per-process cache for immutable read-only --lower layers.
+/* Coherent cache for immutable read-only --lower layers (shared across
+ * processes and userspace-exec via CONFIG_VFS_CACHE_FD when available) plus
+ * per-process coherent upper-directory Bloom summaries.
  *
  * Only caches plain read-only root --lower directories (never writable upper
  * layers, never lazy erofs caches, never dynamic overlay mounts, never under
- * --isolate). Allocated lazily via anonymous mmap on first use; holds zero
- * persistent file descriptors. */
+ * --isolate). */
 #ifndef VFS_CACHE_H
 #define VFS_CACHE_H
 #include <asm/stat.h>
@@ -44,6 +45,15 @@ int vfs_ro_lookup(int layer, const char *host_path, const char *rel, size_t rel_
                   bool check_wh, const char *wh_path,
                   struct stat *st_out, bool *is_empty_dir_out,
                   bool *is_opaque_out, bool *has_wh_out);
+
+/* Combined cross-layer negative cache: returns true iff rel[0..rel_len) is
+ * already known absent from ALL plain read-only lower layers in lower_mask
+ * (where bit (i-1) represents layer i). */
+bool vfs_ro_absent_in_all_lowers(uint32_t lower_mask, const char *rel, size_t rel_len);
+
+/* Record that rel[0..rel_len) is absent from all plain read-only lower layers
+ * in lower_mask. */
+void vfs_ro_mark_absent_in_all_lowers(uint32_t lower_mask, const char *rel, size_t rel_len);
 
 /* Cached readlink for a host path under a plain read-only --lower layer.
  * Returns link length (>= 0) on hit/cached fill, -EAGAIN if path is not in a

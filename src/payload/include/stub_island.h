@@ -17,7 +17,13 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include "stub.h"
+#include "elf_abi.h"
+
+typedef int (*island_brk_cb_t)(uintptr_t site, void *ctx);
 
 #define ISLAND_SVC0 0xd4000001u
 #define ISLAND_PAGE 4096ul
@@ -212,12 +218,49 @@ static inline int island_list_push(uint32_t **list_io, size_t *cap_io, size_t *s
     return 0;
 }
 
-/* Single-pass SIMD (4x128-bit = 64B/iter) svc #0 scanner over [start_w, end_w). */
+/* Single-pass NEON SIMD (4x128-bit = 64B/iter) svc #0 scanner over [start_w, end_w). */
 static inline int island_scan_word_range(const uint32_t *code, size_t start_w, size_t end_w,
                                          uint32_t **list_io, size_t *cap_io, size_t *sites_io,
                                          size_t *list_len_io)
 {
     size_t i = start_w;
+#ifdef __aarch64__
+    const uint32x4_t needle = vdupq_n_u32(ISLAND_SVC0);
+    while (i + 16u <= end_w) {
+        uint32x4_t v0 = vld1q_u32(code + i + 0);
+        uint32x4_t v1 = vld1q_u32(code + i + 4);
+        uint32x4_t v2 = vld1q_u32(code + i + 8);
+        uint32x4_t v3 = vld1q_u32(code + i + 12);
+        uint32x4_t m0 = vceqq_u32(v0, needle);
+        uint32x4_t m1 = vceqq_u32(v1, needle);
+        uint32x4_t m2 = vceqq_u32(v2, needle);
+        uint32x4_t m3 = vceqq_u32(v3, needle);
+        uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+        if (__builtin_expect(vmaxvq_u32(any) != 0, 0)) {
+            for (size_t j = 0; j < 16u; j++) {
+                if (code[i + j] == ISLAND_SVC0) {
+                    if (island_list_push(list_io, cap_io, sites_io, list_len_io,
+                                         (uint32_t)(i + j)) < 0)
+                        return -12;
+                }
+            }
+        }
+        i += 16u;
+    }
+    while (i + 4u <= end_w) {
+        uint32x4_t v0 = vld1q_u32(code + i);
+        if (__builtin_expect(vmaxvq_u32(vceqq_u32(v0, needle)) != 0, 0)) {
+            for (size_t j = 0; j < 4u; j++) {
+                if (code[i + j] == ISLAND_SVC0) {
+                    if (island_list_push(list_io, cap_io, sites_io, list_len_io,
+                                         (uint32_t)(i + j)) < 0)
+                        return -12;
+                }
+            }
+        }
+        i += 4u;
+    }
+#else
     const island_u32x4 needle = { ISLAND_SVC0, ISLAND_SVC0, ISLAND_SVC0, ISLAND_SVC0 };
     while (i + 16u <= end_w) {
         island_u32x4 v0, v1, v2, v3;
@@ -240,6 +283,7 @@ static inline int island_scan_word_range(const uint32_t *code, size_t start_w, s
         }
         i += 16u;
     }
+#endif
     while (i < end_w) {
         if (__builtin_expect(code[i] == ISLAND_SVC0, 0)) {
             if (island_list_push(list_io, cap_io, sites_io, list_len_io, (uint32_t)i) < 0)
@@ -250,10 +294,13 @@ static inline int island_scan_word_range(const uint32_t *code, size_t start_w, s
     return 0;
 }
 
-/* Patch a pre-scanned list of svc #0 word indices inside [base, base + size). */
-static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payload_entry,
-                                     int writable_prot, int final_prot,
-                                     const uint32_t *list, size_t sites)
+/* Patch a pre-scanned list of svc #0 word indices inside [base, base + size).
+ * When brk_cb is non-NULL, sites outside +/-128 MiB of both islands are
+ * replaced with SVBOX_BRK_INSN and registered via brk_cb instead of failing. */
+static inline long island_hook_sites_hybrid(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                            int writable_prot, int final_prot,
+                                            const uint32_t *list, size_t sites,
+                                            island_brk_cb_t brk_cb, void *brk_ctx)
 {
     if (!sites) return 0;
     uint32_t *code = (uint32_t *)base;
@@ -299,8 +346,15 @@ static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payl
         uintptr_t site = (uintptr_t)&code[list[k]];
         uintptr_t slot = island_take(&after, site);
         if (!slot) slot = island_take(&before, site);
-        if (!slot) { rc = -12; break; } /* -ENOMEM: no reachable stub */
-        stub_emit((void *)slot, payload_entry, site + 4);
+        if (slot) {
+            stub_emit((void *)slot, payload_entry, site + 4);
+        } else if (brk_cb) {
+            if (brk_cb(site, brk_ctx) < 0)
+                rc = -12;
+        } else {
+            rc = -12; /* -ENOMEM: no reachable stub */
+            break;
+        }
     }
     struct island *islands[2] = {&after, &before};
     int pooled[2] = {after_pooled, before_pooled};
@@ -344,28 +398,26 @@ static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payl
     }
     long hooked = 0;
     if (!rc) {
-        /* Patch: the stubs exist; each branch is one aligned 4-byte store.
-         * When caller already holds a pure RW mapping (writable_prot == final_prot
-         * without PROT_EXEC, e.g. map_exec_copy), skip both redundant mprotect calls. */
         uintptr_t page_lo = base & ~(ISLAND_PAGE - 1);
         size_t span = ((base + size + ISLAND_PAGE - 1) & ~(ISLAND_PAGE - 1)) - page_lo;
         int need_prot = !(writable_prot == final_prot && !(final_prot & ISLAND_PROT_EXEC));
         if (need_prot)
             rc = island_mprotect(page_lo, span, writable_prot);
         if (!rc) {
-            /* Same assignment order as above, so the same slots: after-island
-             * first, then before (unused tails were unmapped beyond the last). */
             after.used = before.used = 0;
             uintptr_t flushed = 0;
             for (size_t k = 0; k < sites; k++) {
                 uintptr_t site = (uintptr_t)&code[list[k]];
                 uintptr_t slot = island_take(&after, site);
                 if (!slot) slot = island_take(&before, site);
-                long offset = (long)slot - (long)site;
-                __atomic_store_n(&code[list[k]],
-                                 0x14000000u | ((uint32_t)(offset >> 2) & 0x03ffffffu),
-                                 __ATOMIC_RELEASE);
-                /* Only the patched lines need cache maintenance. */
+                uint32_t insn;
+                if (slot) {
+                    long offset = (long)slot - (long)site;
+                    insn = 0x14000000u | ((uint32_t)(offset >> 2) & 0x03ffffffu);
+                } else {
+                    insn = SVBOX_BRK_INSN;
+                }
+                __atomic_store_n(&code[list[k]], insn, __ATOMIC_RELEASE);
                 uintptr_t line = site & ~63ul;
                 if (line != flushed) {
                     __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
@@ -398,14 +450,23 @@ static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payl
     return rc < 0 ? rc : hooked;
 }
 
+static inline long island_hook_sites(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                     int writable_prot, int final_prot,
+                                     const uint32_t *list, size_t sites)
+{
+    return island_hook_sites_hybrid(base, size, payload_entry, writable_prot, final_prot,
+                                    list, sites, NULL, NULL);
+}
+
 /* Hooks every svc #0 in [base, base + size). writable_prot is the protection
  * used while patching (RW for code nothing executes yet, RWX when other
  * threads may run it); final_prot is restored afterwards. If out_buf/out_cap
  * are non-NULL and sites <= out_cap, copies discovered word indices for caching. */
-static inline long island_hook_code_ex(uintptr_t base, size_t size, uintptr_t payload_entry,
-                                       int writable_prot, int final_prot,
-                                       const struct island_code *code_ranges, int ranges,
-                                       uint32_t *out_buf, size_t out_cap, size_t *out_sites)
+static inline long island_hook_code_hybrid(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                           int writable_prot, int final_prot,
+                                           const struct island_code *code_ranges, int ranges,
+                                           uint32_t *out_buf, size_t out_cap, size_t *out_sites,
+                                           island_brk_cb_t brk_cb, void *brk_ctx)
 {
     if (out_sites) *out_sites = 0;
     const uint32_t *code = (const uint32_t *)base;
@@ -416,7 +477,6 @@ static inline long island_hook_code_ex(uintptr_t base, size_t size, uintptr_t pa
     int scan_rc = 0;
 
     if (ranges > 0 && code_ranges) {
-        /* Scan each SHF_EXECINSTR sub-range directly (skip non-code gaps). */
         for (int r = 0; r < ranges && !scan_rc; r++) {
             size_t s = (code_ranges[r].start + 3u) >> 2;
             size_t e = code_ranges[r].end >> 2;
@@ -437,10 +497,20 @@ static inline long island_hook_code_ex(uintptr_t base, size_t size, uintptr_t pa
     if (out_buf && sites > 0 && sites <= out_cap)
         __builtin_memcpy(out_buf, list, sites * sizeof(uint32_t));
 
-    long rc = sites ? island_hook_sites(base, size, payload_entry, writable_prot, final_prot, list, sites) : 0;
+    long rc = sites ? island_hook_sites_hybrid(base, size, payload_entry, writable_prot, final_prot,
+                                               list, sites, brk_cb, brk_ctx) : 0;
     if (list_len)
         island_munmap((uintptr_t)list, list_len);
     return rc;
+}
+
+static inline long island_hook_code_ex(uintptr_t base, size_t size, uintptr_t payload_entry,
+                                       int writable_prot, int final_prot,
+                                       const struct island_code *code_ranges, int ranges,
+                                       uint32_t *out_buf, size_t out_cap, size_t *out_sites)
+{
+    return island_hook_code_hybrid(base, size, payload_entry, writable_prot, final_prot,
+                                   code_ranges, ranges, out_buf, out_cap, out_sites, NULL, NULL);
 }
 
 static inline long island_hook_code(uintptr_t base, size_t size, uintptr_t payload_entry,

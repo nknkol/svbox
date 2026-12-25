@@ -5,7 +5,7 @@
 
 /* Layout of payload_config_t and the stub contract; the loader refuses a
  * payload with another version. */
-#define PAYLOAD_ABI_VERSION 34
+#define PAYLOAD_ABI_VERSION 35
 
 /* Fixed addresses: the seccomp backstop allows syscalls by address. */
 #define LOADER_FIXED_BASE        0x3f00000000ul
@@ -33,5 +33,12 @@
  * bit 1 = data!=0. */
 #define SVBOX_PR_GET_GUEST_SECCOMP_TRAPS 0x53564258
 #define SVBOX_PR_POST_FORK_ARENA         0x53564259
+/* One-shot loader->payload bootstrap right after configure_payload(). */
+#define SVBOX_PR_BOOTSTRAP               0x5356425A
+
+/* AArch64 BRK immediate and encoding for out-of-range (+/-128 MiB) svc #0
+ * hybrid zero-seccomp interception. */
+#define SVBOX_BRK_IMM                    0x5B00u
+#define SVBOX_BRK_INSN                   (0xD4200000u | ((SVBOX_BRK_IMM & 0xffffu) << 5))
 
 #endif

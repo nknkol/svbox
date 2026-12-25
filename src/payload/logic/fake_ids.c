@@ -13,6 +13,7 @@
 #include "fake_ids.h"
 #include "container_state.h"
 #include "host_syscall.h"
+#include "ns_domain.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
@@ -40,9 +41,12 @@ static int keepcaps;
 static void caps_from_ids(void)
 {
     uint64_t all_caps = (1ull << (CAP_LAST_ + 1)) - 1;
-    cap_bnd = (DOCKER_CAPS | g_payload_config.extra_caps) & all_caps;
-    cap_prm = ids[0][REAL] == 0 || ids[0][EFFECTIVE] == 0 ? cap_bnd : 0;
-    cap_eff = ids[0][EFFECTIVE] == 0 ? cap_prm : 0;
+    uint64_t ns_caps = g_payload_config.ns.user_caps_granted ? all_caps : 0ull;
+    cap_bnd = g_payload_config.ns.cap_bnd_set
+        ? (g_payload_config.ns.cap_bnd_mask & all_caps)
+        : ((DOCKER_CAPS | g_payload_config.extra_caps | ns_caps) & all_caps);
+    cap_prm = (ids[0][REAL] == 0 || ids[0][EFFECTIVE] == 0 || g_payload_config.ns.user_caps_granted) ? cap_bnd : 0;
+    cap_eff = (ids[0][EFFECTIVE] == 0 || g_payload_config.ns.user_caps_granted) ? cap_prm : 0;
     cap_inh = cap_amb = 0;
     keepcaps = 0;
 }
@@ -163,8 +167,23 @@ static int cap_words(const uint32_t *header)
 
 static int cap_self(int pid)
 {
-    return pid == 0 || pid == raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0) ||
-           pid == raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    if (pid == 0)
+        return 1;
+    long rpid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long rtid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    if (pid == rpid || pid == rtid)
+        return 1;
+    if (g_ns_pid_active) {
+        int32_t vp = ns_pid_real_to_vpid((int32_t)rpid);
+        if (vp > 0 && pid == vp)
+            return 1;
+        if (rtid != rpid) {
+            int32_t vt = ns_pid_real_to_vpid((int32_t)rtid);
+            if (vt > 0 && pid == vt)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 static long cap_get(long a[6])
@@ -216,6 +235,8 @@ static long cap_set(long a[6])
     cap_prm = prm;
     cap_inh = inh;
     cap_amb &= prm & inh;
+    if (cap_eff == 0 && cap_prm == 0)
+        g_payload_config.ns.user_caps_granted = 0;
     return 0;
 }
 
@@ -240,6 +261,8 @@ static int cap_prctl(long a[6], long *result)
         if (arg > CAP_LAST_) { *result = -EINVAL; return 1; }
         if (!capable(CAP_SETPCAP_)) { *result = -EPERM; return 1; }
         cap_bnd &= ~(1ull << arg);
+        g_payload_config.ns.cap_bnd_set = 1;
+        g_payload_config.ns.cap_bnd_mask = cap_bnd;
         *result = 0;
         return 1;
     case 47: { /* PR_CAP_AMBIENT */
@@ -432,8 +455,11 @@ int fake_ids_host_owned(uint32_t id, int group)
     return 0;
 }
 /* With an owner database (R5) the user's own files without a record are
- * the image's: root's. */
-static uint32_t own_files_owner(int group) { return owners_enabled() ? 0 : fake_ids_owner(group); }
+ * the image's: root's (unless --owner-default-user keeps --user ownership). */
+static uint32_t own_files_owner(int group)
+{
+    return (owners_enabled() && !g_payload_config.owner_default_user) ? 0 : fake_ids_owner(group);
+}
 uint32_t fake_ids_reported_owner(uint32_t id, int group)
 {
     return fake_ids_host_owned(id, group) ? own_files_owner(group) : id;
@@ -459,6 +485,30 @@ void fake_ids_stat_owner(long sys_no, const long *a)
     /* The caller's own files belong to its fake saved ids, as in PRoot. */
     if (uid_hit) owner[0] = own_files_owner(0);
     if (gid_hit) owner[1] = own_files_owner(1);
+}
+
+void fake_ids_grant_userns_caps(void)
+{
+    set_of(0);
+    uint64_t all_caps = (1ull << (CAP_LAST_ + 1)) - 1;
+    cap_bnd = all_caps;
+    cap_prm = all_caps;
+    cap_eff = all_caps;
+    cap_inh = 0;
+    cap_amb = 0;
+    g_payload_config.ns.cap_bnd_set = 0;
+    g_payload_config.ns.cap_bnd_mask = 0;
+}
+
+void fake_ids_apply_userns_map(int group, uint32_t mapped_id)
+{
+    uint32_t *set = set_of(group ? 1 : 0);
+    set[REAL] = set[EFFECTIVE] = set[SAVED] = set[FS] = mapped_id;
+    for (int i = 0; i < 4; i++)
+        g_payload_config.fake_ids[(group ? 4 : 0) + i] = mapped_id;
+    if (!group && mapped_id == 0)
+        fake_ids_grant_userns_caps();
+    publish_pid_ids();
 }
 
 void fake_ids_peercred(const long *a)
@@ -498,5 +548,11 @@ void fake_ids_peercred(const long *a)
     }
     if (fake_ids_host_owned(cred->uid, 0)) cred->uid = g_payload_config.fake_ids[1];
     if (fake_ids_host_owned(cred->gid, 1)) cred->gid = g_payload_config.fake_ids[5];
+    extern int g_ns_pid_active;
+    extern int32_t ns_pid_real_to_vpid(int32_t real_pid);
+    if (__atomic_load_n(&g_ns_pid_active, __ATOMIC_ACQUIRE) && cred->pid > 0) {
+        int32_t vp = ns_pid_real_to_vpid(cred->pid);
+        cred->pid = vp; /* 0 if peer is outside our PID namespace, matching Linux */
+    }
 }
 

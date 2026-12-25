@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Virtualized procfs/sysfs/ro-map FD guest-path tracking table. */
 #include "vfs_procfs_internal.h"
+#include "ns_domain.h"
 
 static long current_id(long number)
 {
@@ -13,6 +14,7 @@ static long current_id(long number)
 struct vfd_slot {
     int fd;
     uint8_t is_procfs;
+    uint8_t ns_kind;
     char path[VFD_PATH_MAX];
 };
 static struct vfd_slot *g_vfds;
@@ -49,7 +51,7 @@ static struct vfd_slot *vfd_ensure_table(void)
     return cand;
 }
 
-void vfs_vfd_record(int fd, const char *guest_path)
+static void vfs_vfd_record_ex(int fd, const char *guest_path, uint8_t ns_kind)
 {
     if (fd < 0 || !guest_path || !guest_path[0])
         return;
@@ -82,6 +84,7 @@ void vfs_vfd_record(int fd, const char *guest_path)
     for (unsigned i = 0; i < VFD_MAX; i++) {
         if (vfds[i].path[0] && vfds[i].fd == fd) {
             vfds[i].is_procfs = is_proc;
+            vfds[i].ns_kind = ns_kind;
             strcpy(vfds[i].path, norm);
             vfd_unlock();
             return;
@@ -92,15 +95,29 @@ void vfs_vfd_record(int fd, const char *guest_path)
     if (free_idx >= 0) {
         vfds[free_idx].fd = fd;
         vfds[free_idx].is_procfs = is_proc;
+        vfds[free_idx].ns_kind = ns_kind;
         strcpy(vfds[free_idx].path, norm);
         __atomic_fetch_add(&g_vfd_active, 1u, __ATOMIC_RELEASE);
     }
     vfd_unlock();
 }
 
+void vfs_vfd_record(int fd, const char *guest_path)
+{
+    vfs_vfd_record_ex(fd, guest_path, 0);
+}
+
+void vfs_vfd_record_ns(int fd, const char *guest_path, uint8_t ns_kind)
+{
+    vfs_vfd_record_ex(fd, guest_path, ns_kind);
+}
+
 void vfs_vfd_close(int fd)
 {
-    if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+    if (fd < 0)
+        return;
+    ns_net_on_close(fd);
+    if (!__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
     vfd_lock();
     for (unsigned i = 0; i < VFD_MAX; i++) {
@@ -138,16 +155,18 @@ void vfs_vfd_dup(int oldfd, int newfd)
         return;
     char copy[VFD_PATH_MAX];
     copy[0] = '\0';
+    uint8_t ns_k = 0;
     vfd_lock();
     for (unsigned i = 0; i < VFD_MAX; i++) {
         if (g_vfds[i].path[0] && g_vfds[i].fd == oldfd) {
             strcpy(copy, g_vfds[i].path);
+            ns_k = g_vfds[i].ns_kind;
             break;
         }
     }
     vfd_unlock();
     if (copy[0])
-        vfs_vfd_record(newfd, copy);
+        vfs_vfd_record_ex(newfd, copy, ns_k);
     else
         vfs_vfd_close(newfd);
 }
@@ -206,5 +225,21 @@ int vfs_vfd_is_procfs(int fd)
     }
     vfd_unlock();
     return is_proc;
+}
+
+uint8_t vfs_vfd_ns_kind(int fd)
+{
+    if (fd < 0 || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
+        return 0;
+    uint8_t kind = 0;
+    vfd_lock();
+    for (unsigned i = 0; i < VFD_MAX; i++) {
+        if (g_vfds[i].path[0] && g_vfds[i].fd == fd) {
+            kind = g_vfds[i].ns_kind;
+            break;
+        }
+    }
+    vfd_unlock();
+    return kind;
 }
 

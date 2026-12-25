@@ -27,5 +27,8 @@ uint32_t fake_ids_effective(int group);
 uint32_t fake_ids_fs(int group);
 /* r/e/s/fs uid then gid; returns whether any differs from root. */
 int fake_ids_current(uint32_t out[8]);
+/* Stage 4A: CLONE_NEWUSER virtual capabilities & uid_map/gid_map remap. */
+void fake_ids_grant_userns_caps(void);
+void fake_ids_apply_userns_map(int group, uint32_t mapped_id);
 
 #endif /* FAKE_IDS_H */

@@ -11,6 +11,8 @@
 #include "binfmt_match.h"
 #include "fake_ids.h"
 #include "container_state.h"
+#define PAYLOAD_BUILD 1
+#include "prof.h"
 #include "reentry_guard.h"
 #include "syscall_nums.h"
 #include "vfs_bridge.h"
@@ -472,6 +474,78 @@ static void uexec_close_cloexec_fds(int keep_elf_fd)
     uexec_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
 }
 
+static __attribute__((noinline)) void uexec_sibling_exit_handler(int sig)
+{
+    (void)sig;
+    for (;;)
+        uexec_syscall(__NR_exit, 0, 0, 0, 0, 0, 0);
+}
+
+/* Emulate Linux execve() de_thread(): terminate any sibling threads in this
+ * thread group before unmapping the old address space. Leaving sibling threads
+ * alive across userspace exec leaks threads into the new image and allows them
+ * to steal process-directed signals (e.g. SIGCHLD from bubblewrap's signalfd). */
+static void uexec_terminate_sibling_threads(void)
+{
+    long my_pid = uexec_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long my_tid = uexec_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    if (my_pid <= 0 || my_tid <= 0)
+        return;
+
+    int installed = 0;
+    struct { uint64_t handler, flags, restorer, mask; } act;
+    struct { long tv_sec, tv_nsec; } ts = { 0, 1000000L }; /* 1 ms */
+
+    for (int round = 0; round < 200; round++) {
+        long dfd = uexec_syscall(__NR_openat, AT_FDCWD, (long)"/proc/self/task",
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+        if (dfd < 0)
+            return;
+        int others = 0;
+        unsigned char dbuf[4096] __attribute__((aligned(8)));
+        for (;;) {
+            long n = uexec_syscall(__NR_getdents64, dfd, (long)dbuf, sizeof(dbuf), 0, 0, 0);
+            if (n == -EINTR) continue;
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct {
+                    uint64_t d_ino;
+                    int64_t  d_off;
+                    uint16_t d_reclen;
+                    uint8_t  d_type;
+                    char     d_name[];
+                } *d = (void *)(dbuf + pos);
+                if (d->d_reclen == 0) break;
+                if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    long tid = 0;
+                    int ok = 1;
+                    for (const char *p = d->d_name; *p; p++) {
+                        if (*p < '0' || *p > '9') { ok = 0; break; }
+                        tid = tid * 10 + (*p - '0');
+                    }
+                    if (ok && tid > 0 && tid != my_tid) {
+                        if (!installed) {
+                            memset(&act, 0, sizeof(act));
+                            act.handler = (uint64_t)(uintptr_t)&uexec_sibling_exit_handler;
+                            uexec_syscall(__NR_rt_sigaction, 64 /* SIGRTMAX */,
+                                          (long)&act, 0, 8, 0, 0);
+                            installed = 1;
+                        }
+                        if (uexec_syscall(__NR_tgkill, my_pid, tid, 64, 0, 0, 0) == 0)
+                            others++;
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        }
+        uexec_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+        if (!others)
+            return;
+        uexec_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+    }
+}
+
 static void uexec_reset_kernel_state(void)
 {
     struct { uint64_t handler, flags, restorer, mask; } old_act, dfl_act;
@@ -504,8 +578,11 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
     long mapped = uexec_syscall(__NR_mmap, (long)plan->map_base, (long)plan->map_len,
                                 3 /* PROT_READ|PROT_WRITE */,
                                 0x32 /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED */, -1, 0);
-    if ((uint64_t)mapped != plan->map_base)
+    if ((uint64_t)mapped != plan->map_base) {
+        static const char m[] = "[svbox-uexec] mmap map_base failed (126)\n";
+        uexec_syscall(__NR_write, 2, (long)m, sizeof(m) - 1, 0, 0, 0);
         uexec_syscall(__NR_exit_group, 126, 0, 0, 0, 0, 0);
+    }
 
     uint8_t seg_direct[UEXEC_MAX_SEGS];
     for (size_t i = 0; i < plan->seg_count; i++) {
@@ -529,8 +606,11 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
                                      (void *)(uintptr_t)plan->segs[i].vaddr,
                                      (size_t)plan->segs[i].filesz,
                                      plan->segs[i].file_off);
-            if (r < 0)
+            if (r < 0) {
+                static const char m[] = "[svbox-uexec] pread failed (125)\n";
+                uexec_syscall(__NR_write, 2, (long)m, sizeof(m) - 1, 0, 0, 0);
                 uexec_syscall(__NR_exit_group, 125, 0, 0, 0, 0, 0);
+            }
         }
     }
     uexec_syscall(__NR_close, (long)plan->elf_fd, 0, 0, 0, 0, 0);
@@ -568,8 +648,11 @@ uexec_finish_on_new_stack(const struct uexec_plan *plan)
                 uexec_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
             }
         }
-        if (rc != 0)
+        if (rc != 0) {
+            static const char m[] = "[svbox-uexec] mprotect failed (124)\n";
+            uexec_syscall(__NR_write, 2, (long)m, sizeof(m) - 1, 0, 0, 0);
             uexec_syscall(__NR_exit_group, 124, 0, 0, 0, 0, 0);
+        }
         if (is_exec) {
             uint64_t ctr = 0;
             __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -900,7 +983,9 @@ static long userspace_reexec_loader(const char *loader_path, char *const argv[],
     }
     plan->unmap_count = uexec_collect_unmaps(unmaps, UEXEC_MAX_UNMAPS, keeps, keep_count, vdso_addr);
 
-    /* Point of no return: close O_CLOEXEC FDs, reset exec state, pivot stack. */
+    /* Point of no return: stop sibling threads (de_thread), close O_CLOEXEC FDs,
+     * reset exec state, pivot stack. */
+    uexec_terminate_sibling_threads();
     uexec_close_cloexec_fds(elf_fd);
     uexec_reset_kernel_state();
 
@@ -1169,6 +1254,9 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
             if (!elf_magic(magic, n)) { ret = -ELIBBAD; goto done; }
         }
     }
+    /* Materialize any pending COW mount table before copying cfg into handoff. */
+    extern void ns_domain_prepare_exec(void);
+    ns_domain_prepare_exec();
     /* Populate binary child-loader handoff struct (transferred via memfd). */
     memset(&s->handoff, 0, sizeof(s->handoff));
     s->handoff.magic = SVBOX_HANDOFF_MAGIC;
@@ -1251,6 +1339,11 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
     s->handoff.cfg.init_env_size = 0;
     s->handoff.cfg.internal_arena_base = 0;
     s->handoff.cfg.internal_arena_size = 0;
+    s->handoff.cfg.prof_state_addr = 0;
+    s->handoff.cfg.init_lazy_seg_count = 0;
+    s->handoff.cfg.init_brk_buf = 0;
+    s->handoff.cfg.init_brk_count = 0;
+    s->handoff.cfg.init_brk_bytes = 0;
 
     /* Export FD runtime snapshot BEFORE creating handoff_fd so the snapshot
      * never records the internal handoff descriptor. */
@@ -1345,6 +1438,8 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
         ret = raw_syscall(__NR_fcntl, binfmt_open_fd, F_SETFD, 0, 0, 0, 0);
         if (ret < 0) goto done;
     }
+    if (prof_enabled())
+        prof_flush("exec");
     struct reentry_slot *lease = reentry_exec_release();
     /* Isolation mode: the guest filter only lets an FD run. */
     /* The empty path of the loader's constant page (--allow-device). */
@@ -1361,6 +1456,8 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
                                           handoff_fd, &s->handoff);
     }
     reentry_exec_restore(lease);
+    if (prof_enabled())
+        prof_reset_flushed();
  done:
     if (handoff_fd >= 0) raw_syscall(__NR_close, handoff_fd, 0, 0, 0, 0, 0);
     if (transport >= 0) raw_syscall(__NR_close, transport, 0, 0, 0, 0, 0);

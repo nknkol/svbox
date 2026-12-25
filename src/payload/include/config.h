@@ -65,6 +65,31 @@ struct init_vma {
     uint32_t _pad;
 };
 
+#define CONFIG_MAX_INIT_LAZY_SEGS 8
+struct init_lazy_seg {
+    uint64_t seg_start;
+    uint64_t seg_size;
+    uint64_t vaddr_off;
+    uint64_t filesz;
+    uint64_t file_off;
+    uint64_t view_addr;
+    uint64_t view_len;
+    uint64_t view_pg_rem;
+    uint64_t before_base;
+    uint64_t before_size;
+    uint64_t after_base;
+    uint64_t after_size;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t file_size;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    uint32_t final_prot;
+    uint32_t chunk_shift;
+    int32_t  shared_rx_fd;
+    int32_t  _rx_pad;
+};
+
 /* Internal child-loader exec handoff (not part of the public CLI).
  * --__handoff-fd carries a binary svbox_handoff_t in an unlinked memfd;
  * --__exec-exe remains in argv so /proc/<pid>/exe inspection of sibling
@@ -82,8 +107,8 @@ struct init_vma {
  * of the view maps (inherited at this number), and where tmpfs mounts get
  * their directories. */
 #define CONFIG_MOUNT_TABLE_FD 901
-#define CONFIG_MAX_MOUNTS 48
-#define CONFIG_MOUNT_TABLE_BYTES 53248 /* container_state.h checks it */
+#define CONFIG_MAX_MOUNTS 512
+#define CONFIG_MOUNT_TABLE_BYTES 462848 /* container_state.h checks it */
 /* Mount ids of one view: 0 the root, 1.. the binds, then the table slots. */
 #define CONFIG_MOUNT_IDS (CONFIG_MAX_BINDS + 1 + CONFIG_MAX_MOUNTS)
 /* Owner metadata (docs/OCI.md, R5): the owner database file, opened by the
@@ -94,6 +119,43 @@ struct init_vma {
 #define CONFIG_PROCTAB_FD 903
 #define CONFIG_PROCTAB_SLOTS 512
 #define CONFIG_PROCTAB_BYTES (CONFIG_PROCTAB_SLOTS * 512)
+/* Shared immutable --lower VFS cache (stat + ENOENT + readlink) inherited
+ * across fork, execve, and userspace-exec (Stage 3). */
+#define CONFIG_VFS_CACHE_FD    904
+#define CONFIG_VFS_CACHE_BYTES (4u * 1024u * 1024u)
+/* Per-PID-namespace domain shared PID table (Stage 4B). */
+#define CONFIG_PIDNS_FD        905
+#define CONFIG_PIDNS_BYTES     (8u * 1024u)
+
+/* Stage 4: User-space Linux Namespace ABI -> parallel svbox isolation domain. */
+#define NS_DOMAIN_MAX_IDMAPS 8
+struct ns_id_range {
+    uint32_t inside;
+    uint32_t outside;
+    uint32_t count;
+};
+struct svbox_ns_state {
+    uint32_t active_mask;      /* bitmask of CLONE_NEW* entered in this domain */
+    uint32_t domain_id;        /* unique domain id */
+    uint32_t user_uid_map_cnt;
+    uint32_t user_gid_map_cnt;
+    struct ns_id_range uid_map[NS_DOMAIN_MAX_IDMAPS];
+    struct ns_id_range gid_map[NS_DOMAIN_MAX_IDMAPS];
+    uint8_t  setgroups_deny;   /* 1 = "deny" written to /proc/self/setgroups */
+    uint8_t  user_caps_granted;/* 1 = domain-local virtual caps granted via CLONE_NEWUSER */
+    uint8_t  uts_active;       /* 1 = private UTS hostname/domainname */
+    uint8_t  ipc_active;       /* 1 = private IPC abstract_ns */
+    uint8_t  net_active;       /* Stage 4B: CLONE_NEWNET loopback-only isolation */
+    uint8_t  pid_active;       /* Stage 4B: CLONE_NEWPID active in this domain */
+    uint8_t  pid_pending;      /* Stage 4B: unshare(CLONE_NEWPID) awaiting child fork */
+    uint8_t  cap_bnd_set;      /* 1 = cap_bnd_mask tracks inherited PR_CAPBSET_DROP mask */
+    char     uts_hostname[65];
+    char     uts_domainname[65];
+    char     _pad2[2];
+    int32_t  pidns_fd;         /* CONFIG_PIDNS_FD (905) or -1 */
+    int32_t  _pad3;
+    uint64_t cap_bnd_mask;     /* inherited capability bounding set across execve */
+};
 
 struct svbox_proc_entry {
     uint32_t seq;      /* seqlock: odd while updating, even when stable */
@@ -324,6 +386,29 @@ typedef struct payload_config {
     uint32_t hybrid_arena_min_uid;
     /* --hybrid-arena-base HEX: optional preferred 4 GiB-aligned base VA. */
     uint64_t hybrid_arena_base;
+    /* Stage 0: runtime svc hotspot profiler (SVBOX_PROF_PATH). */
+    int32_t  prof_enabled;
+    int32_t  _prof_pad;
+    char     prof_path[CONFIG_MAX_PATH];
+    uint64_t prof_state_addr;
+    /* Stage 2: unified lazy demand-paged exec loading + BL/BRK hybrid interception. */
+    uint32_t lazy_exec_disabled;
+    uint32_t shared_rx_disabled;
+    uint32_t lazy_thresh_bytes;
+    uint32_t lazy_chunk_shift;
+    uint32_t init_lazy_seg_count;
+    struct init_lazy_seg init_lazy_segs[CONFIG_MAX_INIT_LAZY_SEGS];
+    uint64_t init_brk_buf;
+    uint32_t init_brk_count;
+    uint32_t init_brk_bytes;
+    /* Stage 3: shared RO --lower VFS cache memfd (-1 if disabled). */
+    int32_t  vfs_cache_fd;
+    /* When non-zero with --owner-db, unrecorded host-owned files default to the
+     * container's fake saved uid/gid (e.g. --user 1000:1000) instead of 0:0,
+     * enabling virtual symlinks/metadata for non-root desktop workloads. */
+    int32_t  owner_default_user;
+    /* Stage 4: parallel namespace isolation domain state (inherited via handoff). */
+    struct svbox_ns_state ns;
 } payload_config_t;
 
 extern payload_config_t g_payload_config;

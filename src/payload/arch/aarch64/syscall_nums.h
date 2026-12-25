@@ -20,6 +20,9 @@
 #ifndef __NR_setxattrat
 #define __NR_setxattrat 463
 #endif
+#ifndef __NR_futex_waitv
+#define __NR_futex_waitv 449
+#endif
 #ifndef __NR_getxattrat
 #define __NR_getxattrat 464
 #endif
@@ -37,5 +40,35 @@
 #endif
 #ifndef __NR_file_setattr
 #define __NR_file_setattr 469
+#endif
+#ifndef __NR_set_robust_list
+#define __NR_set_robust_list 99
+#endif
+#ifndef __NR_get_robust_list
+#define __NR_get_robust_list 100
+#endif
+#ifndef __NR_semget
+#define __NR_semget 190
+#endif
+#ifndef __NR_semctl
+#define __NR_semctl 191
+#endif
+#ifndef __NR_semtimedop
+#define __NR_semtimedop 192
+#endif
+#ifndef __NR_semop
+#define __NR_semop 193
+#endif
+#ifndef __NR_shmget
+#define __NR_shmget 194
+#endif
+#ifndef __NR_shmctl
+#define __NR_shmctl 195
+#endif
+#ifndef __NR_shmat
+#define __NR_shmat 196
+#endif
+#ifndef __NR_shmdt
+#define __NR_shmdt 197
 #endif
 #endif /* SYSCALL_NUMS_H */
