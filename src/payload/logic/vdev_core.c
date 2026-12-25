@@ -487,6 +487,21 @@ static void close_slot(struct vdev_open_slot *slot)
     slot->threads_cap = 0;
     struct vdev_fda_entry *ftbl = slot->fda_entries;
     __atomic_store_n(&slot->fda_entries, (struct vdev_fda_entry *)NULL, __ATOMIC_RELEASE);
+    struct vdev_drm_gem_entry *gtbl = slot->drm_gems;
+    uint32_t gcap = slot->drm_gems_cap;
+    slot->drm_gems = NULL;
+    slot->drm_gems_cap = 0;
+    slot->drm_next_handle = 0;
+    if (gtbl) {
+        for (uint32_t i = 0; i < gcap; i++) {
+            if (gtbl[i].handle != 0 && gtbl[i].fd >= 0) {
+                raw_syscall(__NR_close, gtbl[i].fd, 0, 0, 0, 0, 0);
+                gtbl[i].handle = 0;
+                gtbl[i].fd = -1;
+            }
+        }
+        svbox_internal_munmap(gtbl, (size_t)gcap * sizeof(struct vdev_drm_gem_entry));
+    }
     if (tbl) {
         for (uint32_t i = 0; i < cap; i++) {
             if (tbl[i].used && tbl[i].rpc_fd >= 0) {
@@ -945,6 +960,122 @@ static int generic_chr_ioctl(struct vdev_open_slot *slot, unsigned long cmd, uns
         return 1;
     }
 
+    /* Per-open-DRM-file GEM PRIME FD <-> handle table (local to guest process).
+     * Mirrors Linux drm_prime.c so Mesa dri_gbm / Xwayland / Chromium gbm_wrapper
+     * can import a DMA-BUF/SvboxBufToken FD to a GEM handle and re-export it via
+     * DRM_IOCTL_PRIME_HANDLE_TO_FD with zero IPC overhead. */
+    if (slot->major == 226u &&
+        (c32 == SV_DRM_IOCTL_PRIME_FD_TO_HANDLE ||
+         c32 == SV_DRM_IOCTL_PRIME_HANDLE_TO_FD ||
+         c32 == SV_DRM_IOCTL_GEM_CLOSE)) {
+        if (!arg) {
+            *out = -EFAULT;
+            return 1;
+        }
+        if (c32 == SV_DRM_IOCTL_PRIME_FD_TO_HANDLE) {
+            struct { uint32_t handle; uint32_t flags; int32_t fd; } ph;
+            memcpy(&ph, (const void *)arg, sizeof(ph));
+            if (ph.fd < 0) {
+                *out = -EBADF;
+                return 1;
+            }
+            long dfd = raw_syscall(__NR_fcntl, ph.fd, F_DUPFD_CLOEXEC, 3, 0, 0, 0);
+            if (dfd < 0) {
+                *out = dfd;
+                return 1;
+            }
+            vdev_lock();
+            if (!slot->drm_gems) {
+                size_t bytes = (size_t)VDEV_DRM_GEM_CAP * sizeof(struct vdev_drm_gem_entry);
+                long addr = svbox_internal_mmap(bytes, PROT_READ_ | PROT_WRITE_,
+                                                MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
+                if (addr < 0) {
+                    vdev_unlock();
+                    raw_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+                    *out = -ENOMEM;
+                    return 1;
+                }
+                struct vdev_drm_gem_entry *g = (struct vdev_drm_gem_entry *)(uintptr_t)addr;
+                memset(g, 0, bytes);
+                for (uint32_t i = 0; i < VDEV_DRM_GEM_CAP; i++) g[i].fd = -1;
+                slot->drm_gems = g;
+                slot->drm_gems_cap = VDEV_DRM_GEM_CAP;
+            }
+            uint32_t free_idx = slot->drm_gems_cap;
+            for (uint32_t i = 0; i < slot->drm_gems_cap; i++) {
+                if (slot->drm_gems[i].handle == 0) {
+                    free_idx = i;
+                    break;
+                }
+            }
+            if (free_idx >= slot->drm_gems_cap) {
+                vdev_unlock();
+                raw_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+                *out = -ENOMEM;
+                return 1;
+            }
+            uint32_t h = ++slot->drm_next_handle;
+            if (h == 0) h = ++slot->drm_next_handle;
+            slot->drm_gems[free_idx].handle = h;
+            slot->drm_gems[free_idx].fd = (int32_t)dfd;
+            vdev_unlock();
+            ph.handle = h;
+            memcpy((void *)arg, &ph, sizeof(ph));
+            *out = 0;
+            return 1;
+        }
+        if (c32 == SV_DRM_IOCTL_PRIME_HANDLE_TO_FD) {
+            struct { uint32_t handle; uint32_t flags; int32_t fd; } ph;
+            memcpy(&ph, (const void *)arg, sizeof(ph));
+            int32_t stored_fd = -1;
+            vdev_lock();
+            if (slot->drm_gems && ph.handle != 0) {
+                for (uint32_t i = 0; i < slot->drm_gems_cap; i++) {
+                    if (slot->drm_gems[i].handle == ph.handle) {
+                        stored_fd = slot->drm_gems[i].fd;
+                        break;
+                    }
+                }
+            }
+            vdev_unlock();
+            if (stored_fd < 0) {
+                *out = -ENOENT;
+                return 1;
+            }
+            long dup_cmd = (ph.flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
+            long nfd = raw_syscall(__NR_fcntl, stored_fd, dup_cmd, 3, 0, 0, 0);
+            if (nfd < 0) {
+                *out = nfd;
+                return 1;
+            }
+            ph.fd = (int32_t)nfd;
+            memcpy((void *)arg, &ph, sizeof(ph));
+            *out = 0;
+            return 1;
+        }
+        /* SV_DRM_IOCTL_GEM_CLOSE */
+        struct { uint32_t handle; uint32_t pad; } gc;
+        memcpy(&gc, (const void *)arg, sizeof(gc));
+        int32_t close_fd = -1;
+        vdev_lock();
+        if (slot->drm_gems && gc.handle != 0) {
+            for (uint32_t i = 0; i < slot->drm_gems_cap; i++) {
+                if (slot->drm_gems[i].handle == gc.handle) {
+                    close_fd = slot->drm_gems[i].fd;
+                    slot->drm_gems[i].handle = 0;
+                    slot->drm_gems[i].fd = -1;
+                    break;
+                }
+            }
+        }
+        vdev_unlock();
+        if (close_fd >= 0) {
+            raw_syscall(__NR_close, close_fd, 0, 0, 0, 0, 0);
+        }
+        *out = 0;
+        return 1;
+    }
+
     uint32_t dir = (uint32_t)((c32 >> 30) & 3u);
     uint32_t sz = (uint32_t)((c32 >> 16) & 0x3fffu);
     uint32_t in_len = (dir & 1u) ? sz : 0u;
@@ -1168,6 +1299,102 @@ const char *vdev_match_memfd(const char *path, size_t len)
     return NULL;
 }
 
+/* Adopt a VDEV_TYPE_CHR socket FD received via cross-process SCM_RIGHTS
+ * (e.g. X11 DRI3 xcb_dri3_open passing /dev/dri/renderD128 from Xwayland to
+ * an X11 client) by matching getpeername() against configured --vdev sockets. */
+static struct vdev_open_slot *vdev_try_adopt_fd(int fd)
+{
+    if (fd < 0 || !vdev_enabled())
+        return NULL;
+    struct vdev_sockaddr_un sa;
+    uint32_t salen = (uint32_t)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (raw_syscall(__NR_getpeername, fd, (long)&sa, (long)&salen, 0, 0, 0) < 0)
+        return NULL;
+    if (sa.sun_family != AF_UNIX_ || salen <= 2u || sa.sun_path[0] != '/')
+        return NULL;
+    size_t plen = (size_t)(salen - 2u);
+    if (plen >= sizeof(sa.sun_path))
+        plen = sizeof(sa.sun_path) - 1u;
+    sa.sun_path[plen] = '\0';
+
+    int matched = -1;
+    for (int i = 0; i < g_payload_config.vdev_count; i++) {
+        if (g_payload_config.vdevs[i].type == VDEV_TYPE_CHR &&
+            strcmp(sa.sun_path, g_payload_config.vdevs[i].sock) == 0) {
+            matched = i;
+            break;
+        }
+    }
+    if (matched < 0)
+        return NULL;
+
+    const struct vdev_entry *ve = &g_payload_config.vdevs[matched];
+    uint32_t major = 10u;
+    uint32_t minor = 220u;
+    vdev_default_devnum(ve, matched, &major, &minor);
+    int32_t cur_pid = (int32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+
+    vdev_lock();
+    for (int i = 0; i < VDEV_MAX_OPEN; i++) {
+        if (g_open_slots[i].active && g_open_slots[i].owner_pid == cur_pid &&
+            slot_has_fd_locked(&g_open_slots[i], fd)) {
+            struct vdev_open_slot *existing = &g_open_slots[i];
+            vdev_unlock();
+            return existing;
+        }
+    }
+    int idx = -1;
+    for (int i = 0; i < VDEV_MAX_OPEN; i++) {
+        if (!g_open_slots[i].active || g_open_slots[i].owner_pid != cur_pid) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        vdev_unlock();
+        return NULL;
+    }
+    struct vdev_open_slot *s = &g_open_slots[idx];
+    int was_active = s->active;
+    if (was_active && s->threads && s->threads_cap > 0) {
+        for (uint32_t i = 0; i < s->threads_cap; i++) {
+            if (s->threads[i].bwr_scratch)
+                svbox_internal_munmap(s->threads[i].bwr_scratch, VDEV_BWR_SCRATCH_CAP);
+        }
+        svbox_internal_munmap(s->threads, (size_t)s->threads_cap * sizeof(struct vdev_thread_chan));
+    }
+    if (was_active && s->fda_entries) {
+        svbox_internal_munmap(s->fda_entries, (size_t)VDEV_FDA_SLOTS * sizeof(struct vdev_fda_entry));
+    }
+    memset(s, 0, sizeof(*s));
+    s->active = 1;
+    s->vdev_idx = matched;
+    s->fd = (int32_t)fd;
+    s->memfd = -1;
+    s->proc_id = 0;
+    s->major = major;
+    s->minor = minor;
+    s->owner_pid = cur_pid;
+    if (!was_active)
+        __atomic_add_fetch(&g_vdev_open_count, 1, __ATOMIC_RELEASE);
+    vdev_unlock();
+    return s;
+}
+
+static struct vdev_open_slot *vdev_find_or_adopt_sock_fd(int fd)
+{
+    struct vdev_open_slot *slot = find_slot_by_fd(fd);
+    if (slot)
+        return slot;
+    struct stat kst;
+    if (raw_syscall(__NR_fstat, fd, (long)&kst, 0, 0, 0, 0) == 0 &&
+        (kst.st_mode & 0170000u) == 0140000u /* S_IFSOCK */) {
+        return vdev_try_adopt_fd(fd);
+    }
+    return NULL;
+}
+
 int vdev_fd_call(long number, long a[6], long *out)
 {
     if (!vdev_enabled())
@@ -1178,6 +1405,12 @@ int vdev_fd_call(long number, long a[6], long *out)
 
     if (number == __NR_ioctl) {
         struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        if (!slot) {
+            uint32_t c32 = (uint32_t)a[1];
+            uint32_t ioc_type = (c32 >> 8) & 0xffu;
+            if (c32 != SV_FIONBIO && c32 != SV_FIONREAD && c32 != SV_TCGETS && ioc_type != 0x89u)
+                slot = vdev_try_adopt_fd((int)a[0]);
+        }
         if (!slot)
             return 0;
         const struct vdev_entry *ve = &g_payload_config.vdevs[slot->vdev_idx];
@@ -1236,7 +1469,7 @@ int vdev_fd_call(long number, long a[6], long *out)
     }
 
     if (number == __NR_fstat) {
-        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        struct vdev_open_slot *slot = vdev_find_or_adopt_sock_fd((int)a[0]);
         if (!slot)
             return 0;
         struct stat st;
@@ -1251,7 +1484,7 @@ int vdev_fd_call(long number, long a[6], long *out)
     }
 
     if (number == __NR_newfstatat && (a[3] & AT_EMPTY_PATH) && a[1] && ((const char *)a[1])[0] == '\0') {
-        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        struct vdev_open_slot *slot = vdev_find_or_adopt_sock_fd((int)a[0]);
         if (!slot)
             return 0;
         struct stat st;
@@ -1266,7 +1499,7 @@ int vdev_fd_call(long number, long a[6], long *out)
     }
 
     if (number == __NR_statx && (a[2] & AT_EMPTY_PATH) && a[1] && ((const char *)a[1])[0] == '\0') {
-        struct vdev_open_slot *slot = find_slot_by_fd((int)a[0]);
+        struct vdev_open_slot *slot = vdev_find_or_adopt_sock_fd((int)a[0]);
         if (!slot)
             return 0;
         unsigned char sx[256];

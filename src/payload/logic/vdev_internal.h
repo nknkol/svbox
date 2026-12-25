@@ -57,6 +57,13 @@ struct vdev_fda_entry {
     int32_t  fds[VDEV_MAX_FDS];
 };
 
+struct vdev_drm_gem_entry {
+    uint32_t handle;
+    int32_t  fd;
+};
+
+#define VDEV_DRM_GEM_CAP 512u
+
 struct vdev_open_slot {
     int32_t active;
     int32_t vdev_idx;
@@ -72,6 +79,9 @@ struct vdev_open_slot {
     struct vdev_thread_chan *threads;
     uint32_t threads_cap;
     struct vdev_fda_entry *fda_entries;
+    struct vdev_drm_gem_entry *drm_gems;
+    uint32_t drm_gems_cap;
+    uint32_t drm_next_handle;
     int32_t dup_fds[VDEV_MAX_DUP_FDS];
     uint32_t dup_count;
 };

@@ -84,7 +84,10 @@ struct vdev_ioctl_req {
  * Reply payload for SV_DRM_IOCTL_VERSION is: struct sv_drm_version followed immediately
  * by name_len bytes of name, date_len bytes of date, and desc_len bytes of desc. */
 #define SV_DRM_IOCTL_VERSION              0xc0406400u
+#define SV_DRM_IOCTL_GEM_CLOSE            0x40086409u
 #define SV_DRM_IOCTL_GET_CAP              0xc010640cu
+#define SV_DRM_IOCTL_PRIME_HANDLE_TO_FD   0xc00c642du
+#define SV_DRM_IOCTL_PRIME_FD_TO_HANDLE   0xc00c642eu
 
 struct sv_drm_version {
     int32_t  version_major;
