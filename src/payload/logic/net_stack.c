@@ -23,6 +23,7 @@
 #include "net_view.h"
 #include "net_proto.h"
 #include "net_stack.h"
+#include "sigsafe_lock.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
@@ -113,7 +114,7 @@ struct ns_cmsghdr {
 static inline uint16_t ns_be16(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
 static inline uint32_t ns_be32(uint32_t v) { return __builtin_bswap32(v); }
 
-static volatile int g_ns_lock = 0;
+static struct svbox_sigsafe_lock g_ns_lock;
 static struct sv_net_state *g_net_state = NULL;
 static int g_net_state_rw = 0;
 
@@ -173,13 +174,17 @@ static volatile int         g_mark_active_count = 0;
 
 static void ns_lock(void)
 {
-    while (__sync_lock_test_and_set(&g_ns_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_ns_lock);
 }
 
 static void ns_unlock(void)
 {
-    __sync_lock_release(&g_ns_lock);
+    svbox_sigsafe_unlock(&g_ns_lock);
+}
+
+void net_stack_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_ns_lock);
 }
 
 /* ---- Ephemeral AF_UNIX RPC helpers (0 persistent FDs kept open) ---- */

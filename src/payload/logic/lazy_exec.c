@@ -165,6 +165,7 @@ static struct lazy_exec_seg *g_seg_pool;
 static struct lazy_snap *g_snaps;
 static uint32_t g_snap_idx;
 static uint64_t g_lazy_seq;
+static int g_lazy_in_fault;
 static struct svbox_sigsafe_lock g_lazy_lock;
 
 /* Per-thread repeat-fault detector to prevent infinite loops on genuine write
@@ -597,13 +598,14 @@ static uintptr_t lazy_carve_island(uintptr_t base, size_t size, uint32_t *used_p
     }
 }
 
-static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, size_t chunk_len,
+static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t target_va,
+                            uintptr_t write_va, size_t chunk_len,
                             size_t chunk_rel_off)
 {
-    uint32_t *code = (uint32_t *)chunk_addr;
-    uint32_t sites_buf[1024];
+    uint32_t *code = (uint32_t *)write_va;
+    uint32_t sites_buf[256];
     uint32_t *list = sites_buf;
-    size_t cap = 1024u, sites = 0, list_len = 0;
+    size_t cap = 256u, sites = 0, list_len = 0;
 
     struct svc_cache_map *cache = NULL;
     struct svc_cache_key ckey;
@@ -622,7 +624,7 @@ static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, siz
             ckey.map_len = (uint32_t)chunk_len;
             has_key = 1;
             uint32_t hit_cnt = 0;
-            if (svc_cache_lookup(cache, &ckey, sites_buf, 1024u, &hit_cnt)) {
+            if (svc_cache_lookup(cache, &ckey, sites_buf, 256u, &hit_cnt)) {
                 sites = hit_cnt;
                 cache_hit = 1;
             }
@@ -637,7 +639,7 @@ static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, siz
                 raw_syscall(__NR_munmap, (long)(uintptr_t)list, (long)list_len, 0, 0, 0, 0);
             return -1;
         }
-        if (has_key && sites <= 1024u)
+        if (has_key && sites <= 256u)
             svc_cache_store(cache, &ckey, list, sites);
     }
 
@@ -647,16 +649,16 @@ static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, siz
         return 0;
     }
 
-    uintptr_t chunk_hi = chunk_addr + chunk_len;
+    uintptr_t chunk_hi = target_va + chunk_len;
     size_t stub_bytes = (sites * STUB_SIZE + 4095u) & ~(size_t)4095u;
     uint32_t need_pg = (uint32_t)(stub_bytes >> 12);
 
     /* Try carving fresh stub pages from pre-reserved after_island, then before_island. */
     uintptr_t island_va = lazy_carve_island(seg->after_base, seg->after_size,
-                                            &seg->after_used_pg, need_pg, chunk_addr, chunk_hi);
+                                            &seg->after_used_pg, need_pg, target_va, chunk_hi);
     if (!island_va)
         island_va = lazy_carve_island(seg->before_base, seg->before_size,
-                                      &seg->before_used_pg, need_pg, chunk_addr, chunk_hi);
+                                      &seg->before_used_pg, need_pg, target_va, chunk_hi);
 
     if (island_va) {
         if (raw_syscall(__NR_mprotect, (long)island_va, (long)stub_bytes,
@@ -667,7 +669,7 @@ static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, siz
 
     if (island_va) {
         for (size_t k = 0; k < sites; k++) {
-            uintptr_t site = (uintptr_t)&code[list[k]];
+            uintptr_t site = target_va + (uintptr_t)list[k] * 4u;
             uintptr_t slot = island_va + k * STUB_SIZE;
             stub_emit((void *)slot, (uintptr_t)&_start, site + 4u);
         }
@@ -678,7 +680,7 @@ static int lazy_patch_chunk(struct lazy_exec_seg *seg, uintptr_t chunk_addr, siz
     }
 
     for (size_t k = 0; k < sites; k++) {
-        uintptr_t site = (uintptr_t)&code[list[k]];
+        uintptr_t site = target_va + (uintptr_t)list[k] * 4u;
         uint32_t insn;
         if (island_va) {
             uintptr_t slot = island_va + k * STUB_SIZE;
@@ -769,9 +771,9 @@ static int materialize_chunk_shared_rx(struct lazy_exec_seg *seg, uintptr_t chun
     const unsigned char *view_src =
         (const unsigned char *)seg->view_addr + seg->view_pg_rem + (rel - seg->vaddr_off);
 
-    uint32_t sites_buf[1024];
+    uint32_t sites_buf[256];
     uint32_t *list = sites_buf;
-    size_t cap = 1024u, sites = 0, list_len = 0;
+    size_t cap = 256u, sites = 0, list_len = 0;
 
     struct svc_cache_map *cache = NULL;
     struct svc_cache_key ckey;
@@ -790,7 +792,7 @@ static int materialize_chunk_shared_rx(struct lazy_exec_seg *seg, uintptr_t chun
             ckey.map_len = (uint32_t)chunk_len;
             has_key = 1;
             uint32_t hit_cnt = 0;
-            if (svc_cache_lookup(cache, &ckey, sites_buf, 1024u, &hit_cnt)) {
+            if (svc_cache_lookup(cache, &ckey, sites_buf, 256u, &hit_cnt)) {
                 sites = hit_cnt;
                 cache_hit = 1;
             }
@@ -805,7 +807,7 @@ static int materialize_chunk_shared_rx(struct lazy_exec_seg *seg, uintptr_t chun
                 raw_syscall(__NR_munmap, (long)(uintptr_t)list, (long)list_len, 0, 0, 0, 0);
             return -1;
         }
-        if (has_key && sites <= 1024u)
+        if (has_key && sites <= 256u)
             svc_cache_store(cache, &ckey, list, sites);
     }
 
@@ -876,15 +878,25 @@ static int materialize_chunk_shared_rx(struct lazy_exec_seg *seg, uintptr_t chun
                 ok = 0;
         } else {
             uintptr_t pg_va = chunk_addr + ((uintptr_t)p << 12);
-            long m = raw_syscall(__NR_mmap, (long)pg_va, 4096L,
-                                 SV_PROT_READ | SV_PROT_WRITE,
-                                 SV_MAP_PRIVATE | SV_MAP_ANONYMOUS | SV_MAP_FIXED, -1, 0);
-            if (m != (long)pg_va) {
-                ok = 0;
-                break;
+            /* Stage, patch, and flip RX in a private page before atomically
+             * moving it onto pg_va via mremap so concurrent threads never read
+             * zero-filled pages during copy/patch. */
+            long stg = raw_syscall(__NR_mmap, 0, 4096L,
+                                   SV_PROT_READ | SV_PROT_WRITE,
+                                   SV_MAP_PRIVATE | SV_MAP_ANONYMOUS, -1, 0);
+            int staged = (stg != 0 && (unsigned long)stg < (unsigned long)-4095);
+            uintptr_t w_va = staged ? (uintptr_t)stg : pg_va;
+            if (!staged) {
+                long m = raw_syscall(__NR_mmap, (long)pg_va, 4096L,
+                                     SV_PROT_READ | SV_PROT_WRITE,
+                                     SV_MAP_PRIVATE | SV_MAP_ANONYMOUS | SV_MAP_FIXED, -1, 0);
+                if (m != (long)pg_va) {
+                    ok = 0;
+                    break;
+                }
             }
-            lazy_copy_bytes((unsigned char *)pg_va, view_src + ((size_t)p << 12), 4096u);
-            uint32_t *pg_words = (uint32_t *)pg_va;
+            lazy_copy_bytes((unsigned char *)w_va, view_src + ((size_t)p << 12), 4096u);
+            uint32_t *pg_words = (uint32_t *)w_va;
             for (size_t k = 0; k < sites; k++) {
                 if ((list[k] >> 10) != p)
                     continue;
@@ -904,9 +916,21 @@ static int materialize_chunk_shared_rx(struct lazy_exec_seg *seg, uintptr_t chun
                 __atomic_store_n(&pg_words[list[k] & 1023u], insn, __ATOMIC_RELEASE);
             }
             if (ok) {
-                island_flush(pg_va, 4096u);
-                if (platform_mprotect_exec(pg_va, 4096u, (int)seg->final_prot) < 0)
+                island_flush(w_va, 4096u);
+                if (platform_mprotect_exec(w_va, 4096u, (int)seg->final_prot) < 0) {
                     ok = 0;
+                } else if (staged) {
+                    long mr = raw_syscall(__NR_mremap, (long)w_va, 4096L, 4096L,
+                                          3 /* MREMAP_MAYMOVE|MREMAP_FIXED */, (long)pg_va, 0);
+                    if (mr == (long)pg_va) {
+                        island_flush(pg_va, 4096u);
+                    } else {
+                        raw_syscall(__NR_munmap, (long)w_va, 4096L, 0, 0, 0, 0);
+                        ok = 0;
+                    }
+                }
+            } else if (staged) {
+                raw_syscall(__NR_munmap, (long)w_va, 4096L, 0, 0, 0, 0);
             }
             p++;
         }
@@ -941,15 +965,51 @@ static int materialize_chunk(struct lazy_exec_seg *seg, uint32_t cidx)
         return 0;
     }
 
-    if (raw_syscall(__NR_mprotect, (long)chunk_addr, (long)chunk_len,
-                    SV_PROT_READ | SV_PROT_WRITE, 0, 0, 0) < 0)
-        return -1;
-
-    /* Copy overlapping file bytes [vaddr_off, vaddr_off + filesz) from read-only view. */
+    /* Prepare the populated, patched, final-prot chunk in a private staging
+     * buffer and atomically swap it over [chunk_addr, chunk_addr + chunk_len)
+     * via mremap(MREMAP_MAYMOVE|MREMAP_FIXED). Other threads reading .rodata
+     * or executing code never observe an intermediate zero-filled RW window. */
     size_t f_lo = seg->vaddr_off;
     size_t f_hi = seg->vaddr_off + seg->filesz;
     size_t c_lo = rel;
     size_t c_hi = rel + chunk_len;
+
+    long stg = raw_syscall(__NR_mmap, 0, (long)chunk_len, SV_PROT_READ | SV_PROT_WRITE,
+                           SV_MAP_PRIVATE | SV_MAP_ANONYMOUS, -1, 0);
+    if (stg != 0 && (unsigned long)stg < (unsigned long)-4095) {
+        uintptr_t stg_va = (uintptr_t)stg;
+        if (c_hi > f_lo && c_lo < f_hi) {
+            size_t ov_lo = c_lo > f_lo ? c_lo : f_lo;
+            size_t ov_hi = c_hi < f_hi ? c_hi : f_hi;
+            size_t dst_off = ov_lo - c_lo;
+            size_t src_off = ov_lo - f_lo;
+            size_t copy_len = ov_hi - ov_lo;
+            const unsigned char *src = (const unsigned char *)seg->view_addr + seg->view_pg_rem + src_off;
+            lazy_copy_bytes((unsigned char *)stg_va + dst_off, src, copy_len);
+        }
+        if (lazy_patch_chunk(seg, chunk_addr, stg_va, chunk_len, rel) < 0) {
+            raw_syscall(__NR_munmap, (long)stg_va, (long)chunk_len, 0, 0, 0, 0);
+            return -1;
+        }
+        island_flush(stg_va, chunk_len);
+        if (platform_mprotect_exec(stg_va, chunk_len, (int)seg->final_prot) == 0) {
+            long mr = raw_syscall(__NR_mremap, (long)stg_va, (long)chunk_len, (long)chunk_len,
+                                  3 /* MREMAP_MAYMOVE|MREMAP_FIXED */, (long)chunk_addr, 0);
+            if (mr == (long)chunk_addr) {
+                island_flush(chunk_addr, chunk_len);
+                if (prof_enabled())
+                    prof_record_lazy_fault(chunk_len, prof_cntvct() - t0);
+                return 0;
+            }
+        }
+        raw_syscall(__NR_munmap, (long)stg_va, (long)chunk_len, 0, 0, 0, 0);
+    }
+
+    /* Fallback if kernel refuses mremap(MREMAP_FIXED) on RX mappings. */
+    if (raw_syscall(__NR_mprotect, (long)chunk_addr, (long)chunk_len,
+                    SV_PROT_READ | SV_PROT_WRITE, 0, 0, 0) < 0)
+        return -1;
+
     if (c_hi > f_lo && c_lo < f_hi) {
         size_t ov_lo = c_lo > f_lo ? c_lo : f_lo;
         size_t ov_hi = c_hi < f_hi ? c_hi : f_hi;
@@ -960,7 +1020,7 @@ static int materialize_chunk(struct lazy_exec_seg *seg, uint32_t cidx)
         lazy_copy_bytes((unsigned char *)chunk_addr + dst_off, src, copy_len);
     }
 
-    if (lazy_patch_chunk(seg, chunk_addr, chunk_len, rel) < 0) {
+    if (lazy_patch_chunk(seg, chunk_addr, chunk_addr, chunk_len, rel) < 0) {
         raw_syscall(__NR_mprotect, (long)chunk_addr, (long)chunk_len, SV_PROT_NONE, 0, 0, 0);
         return -1;
     }
@@ -993,10 +1053,14 @@ static int drive_chunk_ready(struct lazy_exec_seg *seg, uint32_t cidx)
     }
     unsigned spins = 0;
     while (cur == LAZY_CHUNK_LOADING) {
-        if (++spins < 1024u)
+        if (++spins < 64u) {
             __asm__ volatile("yield" ::: "memory");
-        else
+        } else if (spins < 96u) {
             raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        } else {
+            struct { long tv_sec, tv_nsec; } ts = { 0, 50000L }; /* 50 us */
+            raw_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+        }
         cur = __atomic_load_n(stp, __ATOMIC_ACQUIRE);
     }
     return cur == LAZY_CHUNK_READY ? 1 : 0;
@@ -1034,16 +1098,18 @@ static long lazy_segv_worker(long a0, long a1, long a2)
     uintptr_t addr = (uintptr_t)a0;
     const void *uctx_p = (const void *)(uintptr_t)a1;
     (void)a2;
+    __atomic_fetch_add(&g_lazy_in_fault, 1, __ATOMIC_ACQ_REL);
+    long rc = 0;
     struct lazy_exec_seg *seg = lazy_find_seg_rcu(addr);
     if (!seg)
-        return 0;
+        goto out;
     uint32_t cidx = (uint32_t)((addr - seg->seg_start) >> seg->chunk_shift);
     if (cidx >= seg->chunk_count)
-        return 0;
+        goto out;
     uint8_t cur = __atomic_load_n(&seg->chunk_states[cidx], __ATOMIC_ACQUIRE);
     if (cur == LAZY_CHUNK_READY) {
         if (!(seg->final_prot & SV_PROT_WRITE) && uctx_is_write_fault(uctx_p))
-            return 0;
+            goto out;
         /* Absorb at most one stale concurrent-race fault per (tid, pc, addr). */
         uint64_t pc = 0;
         if (uctx_p)
@@ -1054,14 +1120,18 @@ static long lazy_segv_worker(long a0, long a1, long a2)
             g_ready_faults[slot].pc == (uintptr_t)pc &&
             g_ready_faults[slot].addr == addr) {
             g_ready_faults[slot].tid = 0;
-            return 0;
+            goto out;
         }
         g_ready_faults[slot].tid = tid;
         g_ready_faults[slot].pc = (uintptr_t)pc;
         g_ready_faults[slot].addr = addr;
-        return 1;
+        rc = 1;
+        goto out;
     }
-    return drive_chunk_ready(seg, cidx);
+    rc = drive_chunk_ready(seg, cidx);
+out:
+    __atomic_fetch_sub(&g_lazy_in_fault, 1, __ATOMIC_ACQ_REL);
+    return rc;
 }
 
 int lazy_exec_handle_sigsegv(int sig, void *info_p, void *uctx_p)
@@ -1376,6 +1446,19 @@ void lazy_exec_remove(uintptr_t addr, size_t len)
         lazy_publish_snap_locked();
     svbox_sigsafe_unlock(&g_lazy_lock);
 
+    if (unmap_n > 0 || close_n > 0) {
+        /* Quiesce any concurrent lazy_segv_worker() that loaded the previous
+         * RCU snapshot before releasing chunk_states/view_addr/shared_rx_fd. */
+        for (unsigned wait = 0; wait < 2000u && __atomic_load_n(&g_lazy_in_fault, __ATOMIC_ACQUIRE) > 0; wait++) {
+            if (wait < 64u) {
+                __asm__ volatile("yield" ::: "memory");
+            } else {
+                struct { long tv_sec, tv_nsec; } ts = { 0, 100000L }; /* 100 us */
+                raw_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+
     for (unsigned i = 0; i < unmap_n; i++) {
         hook_unnote_internal(unmap_ptrs[i], unmap_lens[i]);
         if (unmap_internal[i])
@@ -1390,8 +1473,11 @@ void lazy_exec_remove(uintptr_t addr, size_t len)
 void lazy_exec_post_fork(void)
 {
     /* Reset any locks or in-flight LOADING chunks inherited from another thread. */
-    memset(&g_lazy_lock, 0, sizeof(g_lazy_lock));
-    memset(&g_brk_lock, 0, sizeof(g_brk_lock));
+    svbox_sigsafe_lock_reset(&g_lazy_lock);
+    svbox_sigsafe_lock_reset(&g_brk_lock);
+    if (__atomic_load_n(&g_brk_seq, __ATOMIC_RELAXED) & 1u)
+        __atomic_fetch_add(&g_brk_seq, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lazy_in_fault, 0, __ATOMIC_RELEASE);
     memset(g_ready_faults, 0, sizeof(g_ready_faults));
     if (!g_seg_pool || !lazy_exec_active())
         return;
@@ -1935,9 +2021,8 @@ int brk_handle_sigtrap(int sig, void *info_p, void *uctx_p)
             payload_stack_clone_finish(orig_flags, 0);
             hybrid_arena_clone_finish(orig_flags, 0);
             if (!(new_flags & 0x100ul)) {
-                lazy_exec_post_fork();
-                prof_post_fork();
-                seccomp_emu_post_fork();
+                extern void clone_reset_child_locks(void);
+                clone_reset_child_locks();
                 ns_domain_enter_child(ns_flags, 1);
             }
         }

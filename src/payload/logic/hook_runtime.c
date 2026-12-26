@@ -877,7 +877,7 @@ struct stub_code_track {
     size_t    island_len;
 };
 
-static volatile int g_pool_lock = 0;
+static struct svbox_sigsafe_lock g_pool_lock;
 static struct stub_pool_region g_pools[POOL_MAX_REGIONS];
 static unsigned g_pool_count = 0;
 static struct stub_code_track g_tracks[POOL_TRACK_MAX];
@@ -885,13 +885,12 @@ static unsigned g_track_active = 0;
 
 static void pool_lock(void)
 {
-    while (__sync_lock_test_and_set(&g_pool_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_pool_lock);
 }
 
 static void pool_unlock(void)
 {
-    __sync_lock_release(&g_pool_lock);
+    svbox_sigsafe_unlock(&g_pool_lock);
 }
 
 static int pool_range_ok(uintptr_t lo, uintptr_t hi, uintptr_t pbase, size_t plen)
@@ -1215,6 +1214,17 @@ struct zero_anon_entry {
 static struct zero_anon_entry g_zero_anon[ZERO_ANON_SLOTS];
 static uint32_t g_zero_anon_active;
 static struct svbox_sigsafe_lock g_zero_anon_lock;
+
+void hook_runtime_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_arena_lock);
+    svbox_sigsafe_lock_reset(&g_vma_lock);
+    if (__atomic_load_n(&g_vma_seq, __ATOMIC_RELAXED) & 1u)
+        __atomic_fetch_add(&g_vma_seq, 1u, __ATOMIC_RELEASE);
+    svbox_sigsafe_lock_reset(&g_pool_lock);
+    svbox_sigsafe_lock_reset(&g_rx_cache_lock);
+    svbox_sigsafe_lock_reset(&g_zero_anon_lock);
+}
 
 static void zero_anon_carve_locked(uintptr_t lo, uintptr_t hi)
 {

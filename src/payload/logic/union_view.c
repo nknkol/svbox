@@ -14,6 +14,7 @@
 #include "host_syscall.h"
 #include "broker_proto.h"
 #include "lazy_layer.h"
+#include "sigsafe_lock.h"
 #include "union_view.h"
 #include "vfs_cache.h"
 
@@ -1107,19 +1108,23 @@ struct listing {
     char rel[CONFIG_MAX_PATH];
 };
 static struct listing listings[LISTINGS];
-static uint32_t listing_lock;
+static struct svbox_sigsafe_lock listing_lock;
 static int listings_ready;
 
 static void lock_listings(void)
 {
-    while (__atomic_exchange_n(&listing_lock, 1, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    svbox_sigsafe_lock(&listing_lock);
     if (!listings_ready) {
         for (int i = 0; i < LISTINGS; i++) { listings[i].fd = -1; listings[i].extra = -1; }
         listings_ready = 1;
     }
 }
-static void unlock_listings(void) { __atomic_store_n(&listing_lock, 0, __ATOMIC_RELEASE); }
+static void unlock_listings(void) { svbox_sigsafe_unlock(&listing_lock); }
+
+void union_view_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&listing_lock);
+}
 
 static bool extra_valid(const struct listing *l)
 {

@@ -662,7 +662,7 @@ void broker_clone_finish(unsigned long flags, long result)
                 raw_syscall(__NR_close, channels[i].fd, 0, 0, 0, 0, 0);
             release_slot(&channels[i]);
         }
-        unlock();
+        svbox_sigsafe_lock_reset(&channels_lock);
     } else if (result && (flags & 0x4000 /* CLONE_VFORK */)) {
         /* The child has exec'd or exited: its slot is free, its FD was in
          * its own table. */

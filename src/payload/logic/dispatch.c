@@ -415,6 +415,11 @@ static inline void file_priv_unlock(void)
     svbox_sigsafe_unlock(&g_file_priv_lock);
 }
 
+void dispatch_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_file_priv_lock);
+}
+
 static void file_priv_vma_remove_locked(uintptr_t lo, uintptr_t hi)
 {
     uint32_t i = 0;

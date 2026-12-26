@@ -96,6 +96,12 @@ static inline void hm_jit_unlock(void)
     svbox_sigsafe_unlock(&g_hm_jit_lock);
 }
 
+void platform_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_hm_jit_lock);
+    g_hm_jit_refs = 0;
+}
+
 long platform_hm_jit_acquire(void)
 {
     long rc = 0;

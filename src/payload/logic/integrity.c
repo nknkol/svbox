@@ -608,6 +608,21 @@ static void svbox_fault_log_handler(int sig, void *info_p, void *uctx_p)
     svbox_fault_log_slow(sig, info_p, uctx_p);
 }
 
+static unsigned char g_fault_sig11_masked;
+
+static inline unsigned long sync_fault_unblock_mask(void)
+{
+    return (1ul << (4 - 1)) | (1ul << (5 - 1)) |
+           (1ul << (6 - 1)) | (1ul << (7 - 1)) |
+           (1ul << (8 - 1)) | (1ul << (11 - 1)) |
+           (1ul << (31 - 1));
+}
+
+void integrity_post_fork(void)
+{
+    __atomic_store_n(&g_fault_logging_busy, 0, __ATOMIC_RELEASE);
+}
+
 static long wrapped_fault_sigaction(const long a[6])
 {
     int sig = (int)a[0];
@@ -638,20 +653,23 @@ static long wrapped_fault_sigaction(const long a[6])
                 wrap.sa_flags |= SA_NODEFER_;
                 wrap.sa_flags &= ~SA_RESETHAND_;
             }
-            if (sig == 11 && hybrid_exec_active()) {
-                unsigned long sync_mask = (1ul << (4 - 1)) | (1ul << (5 - 1)) |
-                                          (1ul << (6 - 1)) | (1ul << (7 - 1)) |
-                                          (1ul << (8 - 1)) | (1ul << (11 - 1)) |
-                                          (1ul << (31 - 1));
-                wrap.sa_mask = ~sync_mask;
+            if (sig == 11 && (hybrid_exec_active() || lazy_exec_active())) {
+                wrap.sa_mask = ~sync_fault_unblock_mask();
             }
             rc = raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, (long)&host_old, 8, 0, 0);
             if (rc < 0)
                 __atomic_store_n(&g_fault_wrapped[sig], was_wrapped, __ATOMIC_RELEASE);
+            else if (sig == 11)
+                __atomic_store_n(&g_fault_sig11_masked,
+                                 (unsigned char)(hybrid_exec_active() || lazy_exec_active()),
+                                 __ATOMIC_RELEASE);
         } else {
             rc = raw_syscall(__NR_rt_sigaction, sig, (long)&new_act, (long)&host_old, 8, 0, 0);
-            if (rc == 0)
+            if (rc == 0) {
                 __atomic_store_n(&g_fault_wrapped[sig], 0, __ATOMIC_RELEASE);
+                if (sig == 11)
+                    __atomic_store_n(&g_fault_sig11_masked, 0, __ATOMIC_RELEASE);
+            }
         }
     } else {
         rc = raw_syscall(__NR_rt_sigaction, sig, 0, (long)&host_old, 8, 0, 0);
@@ -672,56 +690,52 @@ void integrity_ensure_fault_signal(int sig)
         return;
     unsigned long bit = 1ul << (sig - 1);
     raw_syscall(__NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&bit, 0, 8, 0, 0);
-    if (__atomic_load_n(&g_fault_wrapped[sig], __ATOMIC_ACQUIRE))
+    int need_mask = (sig == 11 && (hybrid_exec_active() || lazy_exec_active()));
+    if (__atomic_load_n(&g_fault_wrapped[sig], __ATOMIC_ACQUIRE) &&
+        (!need_mask || __atomic_load_n(&g_fault_sig11_masked, __ATOMIC_ACQUIRE)))
         return;
     struct k_sigaction_rec cur;
     memset(&cur, 0, sizeof(cur));
     if (raw_syscall(__NR_rt_sigaction, sig, 0, (long)&cur, 8, 0, 0) != 0)
         return;
-    if (cur.sa_handler == (unsigned long)(uintptr_t)&svbox_fault_log_handler) {
-        __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
-        return;
+    if (cur.sa_handler != (unsigned long)(uintptr_t)&svbox_fault_log_handler) {
+        if (cur.sa_handler > 1ul)
+            memcpy(&g_fault_sigact[sig], &cur, sizeof(cur));
+        else
+            memset(&g_fault_sigact[sig], 0, sizeof(g_fault_sigact[sig]));
     }
-    if (cur.sa_handler > 1ul)
-        memcpy(&g_fault_sigact[sig], &cur, sizeof(cur));
-    else
-        memset(&g_fault_sigact[sig], 0, sizeof(g_fault_sigact[sig]));
     __atomic_store_n(&g_fault_wrapped[sig], 1, __ATOMIC_RELEASE);
     struct k_sigaction_rec wrap = cur;
     wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
     wrap.sa_flags = (cur.sa_flags & SA_ONSTACK_) | SA_SIGINFO_ | SA_NODEFER_;
     wrap.sa_restorer = 0;
-    wrap.sa_mask = cur.sa_mask & ~integrity_unblock_mask();
-    raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, 0, 8, 0, 0);
+    wrap.sa_mask = need_mask ? ~sync_fault_unblock_mask()
+                             : (cur.sa_mask & ~integrity_unblock_mask());
+    if (raw_syscall(__NR_rt_sigaction, sig, (long)&wrap, 0, 8, 0, 0) == 0 && need_mask)
+        __atomic_store_n(&g_fault_sig11_masked, 1, __ATOMIC_RELEASE);
 }
 
 void hybrid_exec_ensure_sigsegv(void)
 {
     if (!hybrid_exec_active())
         return;
-    if (__atomic_load_n(&g_fault_wrapped[11], __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&g_fault_wrapped[11], __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_fault_sig11_masked, __ATOMIC_ACQUIRE))
         return;
     struct k_sigaction_rec cur;
     memset(&cur, 0, sizeof(cur));
     if (raw_syscall(__NR_rt_sigaction, 11, 0, (long)&cur, 8, 0, 0) != 0)
         return;
-    if (cur.sa_handler == (unsigned long)(uintptr_t)&svbox_fault_log_handler)
-        return;
-    if (cur.sa_handler > 1ul)
+    if (cur.sa_handler != (unsigned long)(uintptr_t)&svbox_fault_log_handler && cur.sa_handler > 1ul)
         memcpy(&g_fault_sigact[11], &cur, sizeof(cur));
     __atomic_store_n(&g_fault_wrapped[11], 1, __ATOMIC_RELEASE);
     struct k_sigaction_rec wrap = cur;
     wrap.sa_handler = (unsigned long)(uintptr_t)&svbox_fault_log_handler;
     wrap.sa_flags |= SA_SIGINFO_ | SA_NODEFER_;
     wrap.sa_flags &= ~SA_RESETHAND_;
-    {
-        unsigned long sync_mask = (1ul << (4 - 1)) | (1ul << (5 - 1)) |
-                                  (1ul << (6 - 1)) | (1ul << (7 - 1)) |
-                                  (1ul << (8 - 1)) | (1ul << (11 - 1)) |
-                                  (1ul << (31 - 1));
-        wrap.sa_mask = ~sync_mask;
-    }
-    raw_syscall(__NR_rt_sigaction, 11, (long)&wrap, 0, 8, 0, 0);
+    wrap.sa_mask = ~sync_fault_unblock_mask();
+    if (raw_syscall(__NR_rt_sigaction, 11, (long)&wrap, 0, 8, 0, 0) == 0)
+        __atomic_store_n(&g_fault_sig11_masked, 1, __ATOMIC_RELEASE);
 }
 
 static int is_sync_fault_sig(int sig)

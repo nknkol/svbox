@@ -54,6 +54,38 @@ __attribute__((weak)) void prof_post_fork(void)
 /* Lazy exec engine (lazy_exec.c); absent in unit tests. */
 __attribute__((weak)) void lazy_exec_post_fork(void)
 {}
+/* Process-private payload locks; weak so minimal unit tests still link cleanly. */
+__attribute__((weak)) void vfs_cache_post_fork(void) {}
+__attribute__((weak)) void hook_runtime_post_fork(void) {}
+__attribute__((weak)) void vdev_core_post_fork(void) {}
+__attribute__((weak)) void dispatch_post_fork(void) {}
+__attribute__((weak)) void platform_post_fork(void) {}
+__attribute__((weak)) void vfs_bridge_post_fork(void) {}
+__attribute__((weak)) void union_view_post_fork(void) {}
+__attribute__((weak)) void net_stack_post_fork(void) {}
+__attribute__((weak)) void sysv_ipc_post_fork(void) {}
+__attribute__((weak)) void async_io_post_fork(void) {}
+__attribute__((weak)) void ro_file_map_post_fork(void) {}
+__attribute__((weak)) void integrity_post_fork(void) {}
+
+void clone_reset_child_locks(void)
+{
+    vfs_cache_post_fork();
+    hook_runtime_post_fork();
+    vdev_core_post_fork();
+    dispatch_post_fork();
+    platform_post_fork();
+    vfs_bridge_post_fork();
+    union_view_post_fork();
+    net_stack_post_fork();
+    sysv_ipc_post_fork();
+    async_io_post_fork();
+    ro_file_map_post_fork();
+    integrity_post_fork();
+    lazy_exec_post_fork();
+    prof_post_fork();
+    seccomp_emu_post_fork();
+}
 /* Namespace domain engine (ns_domain.c); absent in unit tests. */
 __attribute__((weak)) int ns_domain_prepare_parent(unsigned long ns_flags)
 { (void)ns_flags; return 0; }
@@ -299,9 +331,7 @@ struct clone_return clone_notify_finish(void *transaction, long result)
     payload_stack_clone_finish(ev_flags, result);
     hybrid_arena_clone_finish(ev_flags, result);
     if (result == 0 && !(ev_flags & CLONE_VM)) {
-        lazy_exec_post_fork();
-        prof_post_fork();
-        seccomp_emu_post_fork();
+        clone_reset_child_locks();
         ns_domain_enter_child(ev_flags & SV_CLONE_NEW_MASK_, 1 | (cow_prepped ? 2 : 0));
     }
     clone_observer_finish(&t->event, result);

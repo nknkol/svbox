@@ -3,6 +3,7 @@
  * Manages AF_UNIX RPC transport, open-slot lifecycle, generic chr/TUN ioctls,
  * and dispatches specialized sub-drivers (vdev_binder.c, vdev_compat32.c). */
 #include "vdev_internal.h"
+#include "sigsafe_lock.h"
 
 struct vdev_sockaddr_un {
     uint16_t sun_family;
@@ -38,20 +39,23 @@ struct vdev_cmsghdr {
 
 
 static struct vdev_open_slot g_open_slots[VDEV_MAX_OPEN];
-static volatile int g_vdev_lock = 0;
+static struct svbox_sigsafe_lock g_vdev_lock;
 static volatile int g_vdev_open_count = 0;
 
 
 void vdev_lock(void)
 {
-    while (__sync_lock_test_and_set(&g_vdev_lock, 1)) {
-        __asm__ volatile("yield" ::: "memory");
-    }
+    svbox_sigsafe_lock(&g_vdev_lock);
 }
 
 void vdev_unlock(void)
 {
-    __sync_lock_release(&g_vdev_lock);
+    svbox_sigsafe_unlock(&g_vdev_lock);
+}
+
+void vdev_core_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_vdev_lock);
 }
 
 static long connect_unix_sock(const char *path, int cloexec)

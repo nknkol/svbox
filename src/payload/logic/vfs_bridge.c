@@ -340,6 +340,11 @@ static int dir_names_next;
 static void dir_names_take(void) { svbox_sigsafe_lock(&dir_names_lock); }
 static void dir_names_drop(void) { svbox_sigsafe_unlock(&dir_names_lock); }
 
+void vfs_bridge_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&dir_names_lock);
+}
+
 static int cached_dir_name(int fd, char *guest, struct stat *st, bool store)
 {
     long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);

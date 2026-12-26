@@ -89,4 +89,13 @@ static inline void svbox_sigsafe_unlock(struct svbox_sigsafe_lock *lk)
     }
 }
 
+/* Reset a process-private lock in a newly forked (non-CLONE_VM) child.
+ * Must only be called before the child creates additional threads. */
+static inline void svbox_sigsafe_lock_reset(struct svbox_sigsafe_lock *lk)
+{
+    lk->state = 0;
+    lk->need_restore = 0;
+    lk->saved_mask = 0;
+}
+
 #endif

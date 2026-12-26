@@ -5,6 +5,7 @@
 #include "vfs_bridge.h"
 #include "hook_runtime.h"
 #include "fake_ids.h"
+#include "sigsafe_lock.h"
 #include <string.h>
 
 #include <stdint.h>
@@ -175,8 +176,8 @@ struct sysv_attach_entry {
 
 static struct sysv_table *g_table = NULL;
 static char g_ipc_dir[512];
-static volatile int g_init_lock = 0;
-static volatile int g_attach_lock = 0;
+static struct svbox_sigsafe_lock g_init_lock;
+static struct svbox_sigsafe_lock g_attach_lock;
 static struct sysv_attach_entry g_attaches[SYSV_MAX_ATTACH];
 
 static void spin_lock_u32(volatile uint32_t *lk)
@@ -240,12 +241,11 @@ static struct sysv_table *ensure_table(void)
     struct sysv_table *t = __atomic_load_n(&g_table, __ATOMIC_ACQUIRE);
     if (t) return t;
 
-    while (__sync_lock_test_and_set(&g_init_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_init_lock);
 
     t = __atomic_load_n(&g_table, __ATOMIC_ACQUIRE);
     if (t) {
-        __sync_lock_release(&g_init_lock);
+        svbox_sigsafe_unlock(&g_init_lock);
         return t;
     }
 
@@ -256,7 +256,7 @@ static struct sysv_table *ensure_table(void)
 
     long fd = raw_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CREAT | O_CLOEXEC, 0600, 0, 0);
     if (fd < 0) {
-        __sync_lock_release(&g_init_lock);
+        svbox_sigsafe_unlock(&g_init_lock);
         return NULL;
     }
 
@@ -265,7 +265,7 @@ static struct sysv_table *ensure_table(void)
     long addr = svbox_internal_mmap(map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
     if (addr < 0 || addr == 0) {
-        __sync_lock_release(&g_init_lock);
+        svbox_sigsafe_unlock(&g_init_lock);
         return NULL;
     }
     hook_note_internal((uintptr_t)addr, map_sz);
@@ -284,7 +284,7 @@ static struct sysv_table *ensure_table(void)
         spin_unlock_u32(&t->global_lock);
     }
     __atomic_store_n(&g_table, t, __ATOMIC_RELEASE);
-    __sync_lock_release(&g_init_lock);
+    svbox_sigsafe_unlock(&g_init_lock);
     return t;
 }
 
@@ -680,8 +680,7 @@ long sysv_shmat(long shmid, const void *shmaddr, long shmflg)
     s->lpid = (int32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
     spin_unlock_u32(&t->global_lock);
 
-    while (__sync_lock_test_and_set(&g_attach_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_attach_lock);
     for (int i = 0; i < SYSV_MAX_ATTACH; i++) {
         if (!g_attaches[i].in_use) {
             g_attaches[i].in_use = 1;
@@ -691,7 +690,7 @@ long sysv_shmat(long shmid, const void *shmaddr, long shmflg)
             break;
         }
     }
-    __sync_lock_release(&g_attach_lock);
+    svbox_sigsafe_unlock(&g_attach_lock);
     return mapped;
 }
 
@@ -702,8 +701,7 @@ long sysv_shmdt(const void *shmaddr)
     uint32_t shmid = 0;
     int found = 0;
 
-    while (__sync_lock_test_and_set(&g_attach_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_attach_lock);
     for (int i = 0; i < SYSV_MAX_ATTACH; i++) {
         if (g_attaches[i].in_use && g_attaches[i].addr == addr) {
             sz = g_attaches[i].size;
@@ -713,7 +711,7 @@ long sysv_shmdt(const void *shmaddr)
             break;
         }
     }
-    __sync_lock_release(&g_attach_lock);
+    svbox_sigsafe_unlock(&g_attach_lock);
     if (!found) return -EINVAL;
 
     raw_syscall(__NR_munmap, (long)addr, (long)sz, 0, 0, 0, 0);
@@ -794,9 +792,16 @@ struct robust_slot {
     unsigned long len;
 };
 
-static volatile int g_robust_lock = 0;
+static struct svbox_sigsafe_lock g_robust_lock;
 static struct robust_slot g_robust_slots[ROBUST_MAX_THREADS];
 static uint32_t g_robust_evict = 0;
+
+void sysv_ipc_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_init_lock);
+    svbox_sigsafe_lock_reset(&g_attach_lock);
+    svbox_sigsafe_lock_reset(&g_robust_lock);
+}
 
 long svbox_set_robust_list(void *head, unsigned long len)
 {
@@ -804,8 +809,7 @@ long svbox_set_robust_list(void *head, unsigned long len)
         return -EINVAL;
     int32_t tid = (int32_t)raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
 
-    while (__sync_lock_test_and_set(&g_robust_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_robust_lock);
 
     int idx = -1;
     int empty = -1;
@@ -829,7 +833,7 @@ long svbox_set_robust_list(void *head, unsigned long len)
         g_robust_slots[idx].head = head;
         g_robust_slots[idx].len = len;
     }
-    __sync_lock_release(&g_robust_lock);
+    svbox_sigsafe_unlock(&g_robust_lock);
 
     /* Forward best-effort to kernel so kernel-level robust futex cleanup still runs if supported. */
     (void)raw_syscall(__NR_set_robust_list, (long)head, (long)len, 0, 0, 0, 0);
@@ -844,8 +848,7 @@ long svbox_get_robust_list(long pid, void **head_ptr, unsigned long *len_ptr)
         ? (int32_t)raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0)
         : (int32_t)pid;
 
-    while (__sync_lock_test_and_set(&g_robust_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_robust_lock);
 
     void *found_head = NULL;
     unsigned long found_len = 0;
@@ -858,7 +861,7 @@ long svbox_get_robust_list(long pid, void **head_ptr, unsigned long *len_ptr)
             break;
         }
     }
-    __sync_lock_release(&g_robust_lock);
+    svbox_sigsafe_unlock(&g_robust_lock);
 
     if (found) {
         *head_ptr = found_head;

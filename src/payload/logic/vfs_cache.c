@@ -13,6 +13,7 @@
 #include "hook_runtime.h"
 #include "host_syscall.h"
 #include "prof.h"
+#include "sigsafe_lock.h"
 #include "vfs_cache.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -96,7 +97,7 @@ struct upper_priv_pool {
 
 static struct ro_shm_pool *g_ro_shm = NULL;
 static struct upper_priv_pool *g_upper_pool = NULL;
-static volatile int g_upper_lock = 0;
+static struct svbox_sigsafe_lock g_upper_lock;
 static volatile uint32_t g_upper_mut_gen = 1u;
 
 static uint64_t g_layer_hashes[CONFIG_MAX_LOWERS + 1];
@@ -185,13 +186,17 @@ static struct ro_shm_pool *ro_shm_get(void)
 
 static void upper_lock(void)
 {
-    while (__sync_lock_test_and_set(&g_upper_lock, 1))
-        __asm__ volatile("yield" ::: "memory");
+    svbox_sigsafe_lock(&g_upper_lock);
 }
 
 static void upper_unlock(void)
 {
-    __sync_lock_release(&g_upper_lock);
+    svbox_sigsafe_unlock(&g_upper_lock);
+}
+
+void vfs_cache_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_upper_lock);
 }
 
 static struct upper_priv_pool *upper_pool_get(void)

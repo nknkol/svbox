@@ -70,6 +70,12 @@ static inline void ro_map_unlock(void)
     svbox_sigsafe_unlock(&g_ro_map_lock);
 }
 
+void ro_file_map_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&g_ro_map_lock);
+    svbox_sigsafe_lock_reset(&g_sha_cache_lock);
+}
+
 static inline int bytes_eq(const char *a, const char *b, size_t n)
 {
     return sv_bytes_eq(a, b, n);

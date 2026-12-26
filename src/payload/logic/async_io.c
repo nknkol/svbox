@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include "async_io.h"
+#include "sigsafe_lock.h"
 
 extern long raw_syscall(long, long, long, long, long, long, long);
 
@@ -30,18 +31,23 @@ static struct async_fd {
     struct { int type, pid; } owner;
     int sig;
 } slots[SLOTS];
-static int initialized, lock_word;
+static int initialized;
+static struct svbox_sigsafe_lock async_io_lock;
 
 static void lock(void)
 {
-    while (__atomic_exchange_n(&lock_word, 1, __ATOMIC_ACQUIRE))
-        raw_syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    svbox_sigsafe_lock(&async_io_lock);
     if (!initialized) {
         for (int i = 0; i < SLOTS; i++) slots[i].fd = -1;
         initialized = 1;
     }
 }
-static void unlock(void) { __atomic_store_n(&lock_word, 0, __ATOMIC_RELEASE); }
+static void unlock(void) { svbox_sigsafe_unlock(&async_io_lock); }
+
+void async_io_post_fork(void)
+{
+    svbox_sigsafe_lock_reset(&async_io_lock);
+}
 
 static void identity(int fd, uint64_t *dev, uint64_t *ino)
 {
