@@ -21,7 +21,7 @@
 
 #define CONFIG_MAX_PATH     256
 #define CONFIG_AUXV_PAIRS   64
-#define CONFIG_MAX_BINDS    64
+#define CONFIG_MAX_BINDS    128
 #define CONFIG_MAX_VDEVS    32
 #define CONFIG_MAX_BINFMTS  8
 #define BINFMT_MAX_MAGIC    32
