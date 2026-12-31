@@ -2,6 +2,8 @@
 /* ELF images: the guest program and its interpreter (copied, hooked, then
  * made executable), and the payload (embedded, or --payload). */
 #include <asm/unistd.h>
+#include <errno.h>
+#include <fcntl.h>
 #include "loader.h"
 #include "elf_abi.h"
 #include "arch.h"
@@ -34,6 +36,128 @@ int platform_is_harmonyos(void)
 			 z_strncmp(u[0], "HongMeng", 8) == 0);
 	}
 	return cached;
+}
+
+static int loader_parse_hex_u64(const char **pp, uint64_t *out)
+{
+	const char *p = *pp;
+	uint64_t v = 0;
+	int any = 0;
+	while (*p) {
+		unsigned d;
+		if (*p >= '0' && *p <= '9') d = (unsigned)(*p - '0');
+		else if (*p >= 'a' && *p <= 'f') d = (unsigned)(*p - 'a' + 10);
+		else if (*p >= 'A' && *p <= 'F') d = (unsigned)(*p - 'A' + 10);
+		else break;
+		v = (v << 4) | d;
+		any = 1;
+		p++;
+	}
+	if (!any) return 0;
+	*pp = p;
+	*out = v;
+	return 1;
+}
+
+/* Returns: 1 if [want_lo, want_hi) overlaps any VMA in /proc/self/maps,
+ *          0 if confirmed free,
+ *         -1 if /proc/self/maps could not be opened. */
+static int loader_va_overlaps(uintptr_t want_lo, uintptr_t want_hi)
+{
+	int fd = z_open("/proc/self/maps", O_RDONLY);
+	if (fd < 0)
+		return -1;
+	char buf[4096];
+	char line[256];
+	size_t lpos = 0;
+	int overlap = 0;
+	for (;;) {
+		ssize_t n = z_read(fd, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		for (ssize_t i = 0; i < n; i++) {
+			char c = buf[i];
+			if (c == '\n') {
+				line[lpos] = '\0';
+				const char *p = line;
+				uint64_t lo = 0, hi = 0;
+				if (loader_parse_hex_u64(&p, &lo) && *p == '-') {
+					p++;
+					if (loader_parse_hex_u64(&p, &hi) &&
+					    hi > (uint64_t)want_lo && lo < (uint64_t)want_hi) {
+						overlap = 1;
+						break;
+					}
+				}
+				lpos = 0;
+			} else if (lpos + 1 < sizeof(line)) {
+				line[lpos++] = c;
+			}
+		}
+		if (overlap)
+			break;
+	}
+	if (!overlap && lpos > 0) {
+		line[lpos] = '\0';
+		const char *p = line;
+		uint64_t lo = 0, hi = 0;
+		if (loader_parse_hex_u64(&p, &lo) && *p == '-') {
+			p++;
+			if (loader_parse_hex_u64(&p, &hi) &&
+			    hi > (uint64_t)want_lo && lo < (uint64_t)want_hi)
+				overlap = 1;
+		}
+	}
+	z_close(fd);
+	return overlap;
+}
+
+/* MAP_FIXED_NOREPLACE with safe fallback for kernels (e.g. HarmonyOS 6.1.0 / API 23)
+ * that reject flag 0x100000 with -ENOSYS / -EINVAL / -EOPNOTSUPP. */
+void *loader_mmap_fixed_noreplace(void *addr, size_t len, int prot, int extra_flags, int fd, off_t off)
+{
+	void *r = z_mmap(addr, len, prot, extra_flags | MAP_FIXED_NOREPLACE_, fd, off);
+	if (r != (void *)-1) {
+		if (r == addr)
+			return r;
+		z_munmap(r, len);
+		z_errno = EEXIST;
+		return (void *)-1;
+	}
+	if (z_errno != ENOSYS && z_errno != EINVAL && z_errno != EOPNOTSUPP)
+		return (void *)-1;
+
+	uintptr_t lo = (uintptr_t)addr;
+	uintptr_t hi = lo + len;
+	if (hi < lo) {
+		z_errno = EINVAL;
+		return (void *)-1;
+	}
+	int ov = loader_va_overlaps(lo, hi);
+	if (ov > 0) {
+		z_errno = EEXIST;
+		return (void *)-1;
+	}
+	r = z_mmap(addr, len, prot, extra_flags, fd, off);
+	if (r == addr)
+		return r;
+	if (r != (void *)-1)
+		z_munmap(r, len);
+	if (ov < 0) {
+		z_errno = EEXIST;
+		return (void *)-1;
+	}
+	if (loader_va_overlaps(lo, hi) != 0) {
+		z_errno = EEXIST;
+		return (void *)-1;
+	}
+	r = z_mmap(addr, len, prot, extra_flags | MAP_FIXED, fd, off);
+	if (r != (void *)-1 && r != addr) {
+		z_munmap(r, len);
+		z_errno = EEXIST;
+		return (void *)-1;
+	}
+	return r;
 }
 
 /* Try direct mprotect first: with HarmonyOS ALLOW_WRITABLE_CODE_MEMORY granted,
@@ -213,8 +337,10 @@ unsigned long elf_load_image(int fd, const Elf_Ehdr *ehdr, const Elf_Phdr *phdr,
 	 * the payload, their islands, the stack): it lands where asked on free
 	 * space, or loading fails. */
 	void *hint = dyn ? NULL : (void *)minva;
-	unsigned char *base = z_mmap(hint, maxva - minva, PROT_NONE,
-				     (dyn ? 0 : MAP_FIXED_NOREPLACE_) | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	unsigned char *base = dyn
+		? z_mmap(hint, maxva - minva, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+		: loader_mmap_fixed_noreplace(hint, maxva - minva, PROT_NONE,
+					      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (dyn && base != (void *)-1 && (unsigned long)base < 0x100000000UL) {
 		unsigned char *hi = z_mmap((void *)0x4000000000UL, maxva - minva, PROT_NONE,
 					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -480,12 +606,14 @@ static void *map_payload(const unsigned char *blob, size_t blob_size, unsigned l
 			maxva = phdr[i].p_vaddr + phdr[i].p_memsz;
 	}
 	size_t total = ROUND_PG(maxva);
-	unsigned char *base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
-				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	unsigned char *base = loader_mmap_fixed_noreplace((void *)PAYLOAD_FIXED_BASE, total,
+							  PROT_READ | PROT_WRITE,
+							  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (base == (void *)-1 && g_loader_replace_payload) {
 		z_munmap((void *)PAYLOAD_FIXED_BASE, total);
-		base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_READ | PROT_WRITE,
-			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+		base = loader_mmap_fixed_noreplace((void *)PAYLOAD_FIXED_BASE, total,
+						   PROT_READ | PROT_WRITE,
+						   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	}
 	if (base == (void *)-1)
 		return NULL;
@@ -565,12 +693,14 @@ static void *map_payload_fd(int fd, size_t file_sz, unsigned long *entry)
 	if (maxva == 0)
 		return NULL;
 	size_t total = ROUND_PG(maxva);
-	unsigned char *base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_NONE,
-				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+	unsigned char *base = loader_mmap_fixed_noreplace((void *)PAYLOAD_FIXED_BASE, total,
+							  PROT_NONE,
+							  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (base == (void *)-1 && g_loader_replace_payload) {
 		z_munmap((void *)PAYLOAD_FIXED_BASE, total);
-		base = z_mmap((void *)PAYLOAD_FIXED_BASE, total, PROT_NONE,
-			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE_, -1, 0);
+		base = loader_mmap_fixed_noreplace((void *)PAYLOAD_FIXED_BASE, total,
+						   PROT_NONE,
+						   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	}
 	if (base == (void *)-1)
 		return NULL;

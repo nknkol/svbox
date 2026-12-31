@@ -779,10 +779,10 @@ void z_entry(unsigned long *sp, void (*fini)(void))
 		};
 		const size_t arena_sz = 256UL * 1024UL * 1024UL;
 		for (unsigned hi = 0; hi < 3; hi++) {
-			void *a = z_mmap((void *)(uintptr_t)arena_hints[hi], arena_sz,
-					 PROT_NONE,
-					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE_,
-					 -1, 0);
+			void *a = loader_mmap_fixed_noreplace((void *)(uintptr_t)arena_hints[hi],
+							      arena_sz, PROT_NONE,
+							      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+							      -1, 0);
 			if (a == (void *)(uintptr_t)arena_hints[hi]) {
 				cfg.internal_arena_base = arena_hints[hi];
 				cfg.internal_arena_size = arena_sz;

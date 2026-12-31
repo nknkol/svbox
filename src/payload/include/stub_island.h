@@ -117,12 +117,16 @@ static inline int island_slot_ok(uintptr_t site, uintptr_t slot)
            island_branch_ok(slot + 31 * 4, site + 4);
 }
 
-/* An island of len bytes at exactly `want`, or 0. Kernels that treat
- * MAP_FIXED_NOREPLACE as a hint return another address: refused too. */
+/* An island of len bytes at exactly `want`, or 0. Kernels that reject
+ * MAP_FIXED_NOREPLACE (-ENOSYS/-EINVAL/-EOPNOTSUPP, e.g. HarmonyOS 6.1 API 23)
+ * fall back to a non-fixed hint mmap and still require exact address match;
+ * kernels that return another address are refused without clobbering VMAs. */
 static inline uintptr_t island_map_at_prot(uintptr_t want, size_t len, int prot)
 {
     long r = island_mmap(want, len, prot,
                          ISLAND_MAP_PRIVATE | ISLAND_MAP_ANONYMOUS | ISLAND_MAP_FIXED_NOREPLACE);
+    if (r == -38 /* -ENOSYS */ || r == -22 /* -EINVAL */ || r == -95 /* -EOPNOTSUPP */)
+        r = island_mmap(want, len, prot, ISLAND_MAP_PRIVATE | ISLAND_MAP_ANONYMOUS);
     if (r < 0 && r > -4096) return 0;
     if ((uintptr_t)r != want) { island_munmap((uintptr_t)r, len); return 0; }
     return want;

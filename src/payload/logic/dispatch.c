@@ -1670,6 +1670,17 @@ long dispatch_syscall(long number, long a[6])
                 return arena_rc;
             }
             long rc = passthrough(number, a);
+            /* On HarmonyOS 6.1.0 (API 23) kernels that reject MAP_FIXED_NOREPLACE
+             * (0x100000) with -ENOSYS / -EOPNOTSUPP, emulate Linux semantics safely:
+             * retry with a non-fixed hint and return -EEXIST if relocated. */
+            if ((rc == -ENOSYS || rc == -EOPNOTSUPP) && (a[3] & MAP_FIXED_NOREPLACE)) {
+                long retry_a[6] = { a[0], a[1], a[2], a[3] & ~MAP_FIXED_NOREPLACE, a[4], a[5] };
+                rc = passthrough(number, retry_a);
+                if (rc >= 0 && (uintptr_t)rc != (uintptr_t)a[0]) {
+                    raw_syscall(__NR_munmap, rc, a[1], 0, 0, 0, 0);
+                    rc = -EEXIST;
+                }
+            }
             /* On HarmonyOS AArch64, OpenHarmony ld-musl sets proprietary flag
              * 0x40 on file-backed PROT_READ header mmaps to enforce kernel
              * code-signature verification, returning -EACCES for unsigned

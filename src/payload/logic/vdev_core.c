@@ -1446,6 +1446,14 @@ int vdev_fd_call(long number, long a[6], long *out)
         long mflags = MAP_SHARED_ | (a[3] & (0x10L /* MAP_FIXED */ | 0x100000L /* MAP_FIXED_NOREPLACE */));
         long addr = raw_syscall(__NR_mmap, a[0], (long)len, a[2] & (PROT_READ_ | PROT_WRITE_),
                                 mflags, slot->memfd, a[5]);
+        if ((addr == -ENOSYS || addr == -EOPNOTSUPP) && (mflags & 0x100000L)) {
+            addr = raw_syscall(__NR_mmap, a[0], (long)len, a[2] & (PROT_READ_ | PROT_WRITE_),
+                               mflags & ~0x100000L, slot->memfd, a[5]);
+            if (addr >= 0 && (uint64_t)addr != (uint64_t)a[0]) {
+                raw_syscall(__NR_munmap, addr, (long)len, 0, 0, 0, 0);
+                addr = -EEXIST;
+            }
+        }
         if (addr < 0) {
             *out = addr;
             return 1;

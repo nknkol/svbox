@@ -98,6 +98,7 @@ int is_elf_file_at(int dirfd, const char *path);
 extern unsigned long g_payload_lo, g_payload_hi;
 extern struct init_vma g_loader_vmas[CONFIG_MAX_INIT_VMAS];
 extern unsigned g_loader_vma_count;
+void *loader_mmap_fixed_noreplace(void *addr, size_t len, int prot, int extra_flags, int fd, off_t off);
 extern unsigned g_loader_vma_is_interp;
 extern int g_loader_no_inline_patch;
 extern int g_loader_seccomp_backstop;
