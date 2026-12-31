@@ -12,6 +12,7 @@
 #include "dispatch.h"
 #include "elf_abi.h"
 #include "fake_ids.h"
+#include "ksu.h"
 #include "async_io.h"
 #include "bpf_emu.h"
 #include "hook_runtime.h"
@@ -1470,6 +1471,56 @@ static int is_wine_proc(void)
 
 static uint32_t g_wine_mmap_sh_cnt;
 
+int g_dac_signal_guard = 0;
+
+static long dac_check_signal_perm(long pid, int need_ptrace)
+{
+    if (!g_payload_config.enforce_dac)
+        return 0;
+    uint32_t my_ids[8];
+    fake_ids_current(my_ids);
+    uint32_t ruid = my_ids[0], euid = my_ids[1];
+    if (euid == 0 || euid < g_payload_config.dac_min_uid)
+        return 0;
+    if (fake_ids_capable(need_ptrace ? 19 /* CAP_SYS_PTRACE */ : 5 /* CAP_KILL */))
+        return 0;
+    long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid == 0 || pid == self_pid)
+        return 0;
+    if (pid == -1)
+        return -EPERM;
+    long target_pid = pid < -1 ? -pid : pid;
+    uint32_t tids[8];
+    fake_ids_read_pid_ids(target_pid, tids);
+    if (need_ptrace) {
+        if (euid == tids[0] && euid == tids[1] && euid == tids[2])
+            return 0;
+        return -EPERM;
+    }
+    if (ruid == tids[0] || ruid == tids[2] || euid == tids[0] || euid == tids[2])
+        return 0;
+    return -EPERM;
+}
+
+static long dac_tid_is_self_tg(long tid)
+{
+    if (tid <= 0)
+        return 0;
+    long self_tid = raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    if (tid == self_tid)
+        return 1;
+    char path[48] = "/proc/self/task/";
+    size_t pos = 16;
+    char digs[20];
+    int d = 0;
+    unsigned long v = (unsigned long)tid;
+    do { digs[d++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+    while (d > 0) path[pos++] = digs[--d];
+    path[pos] = '\0';
+    struct stat st;
+    return raw_syscall(__NR_newfstatat, -100 /* AT_FDCWD */, (long)path, (long)&st, 0, 0, 0) == 0;
+}
+
 long dispatch_syscall(long number, long a[6])
 {
     extern volatile int g_proctab_sync_ticks;
@@ -1493,6 +1544,8 @@ long dispatch_syscall(long number, long a[6])
         mem_fp_init();
         lazy_exec_init_from_config();
         ns_domain_init();
+        ksu_init_inherited_fd();
+        __atomic_store_n(&g_dac_signal_guard, g_payload_config.enforce_dac ? 1 : 0, __ATOMIC_RELEASE);
         int need_clone_hook = (g_payload_config.isolate ||
                                g_payload_config.guard != GUARD_NONE ||
                                g_payload_config.hybrid_arena_gb > 0);
@@ -1512,8 +1565,22 @@ long dispatch_syscall(long number, long a[6])
     if (broker_route(number, a, &routed))
         return routed;
     long faked;
-    if (fake_ids_syscall(number, a, &faked))
+    uint32_t ksu_pre_uid = 0xffffffffu;
+    if (__builtin_expect(g_payload_config.ksu_shm_path[0] != '\0', 0) &&
+        (number == __NR_setresuid || number == __NR_setuid || number == __NR_setreuid)) {
+        uint32_t cur_ids[8];
+        fake_ids_current(cur_ids);
+        ksu_pre_uid = cur_ids[0];
+    }
+    if (fake_ids_syscall(number, a, &faked)) {
+        if (ksu_pre_uid == 0 && faked == 0) {
+            uint32_t post_ids[8];
+            fake_ids_current(post_ids);
+            if (post_ids[0] != 0)
+                ksu_on_setresuid(ksu_pre_uid, post_ids[0]);
+        }
         return faked;
+    }
     if (async_io_syscall(number, a, &faked)) {
         if (number == __NR_fcntl && a[1] == 3 /* F_GETFL */ && faked >= 0 &&
             vfs_vfd_is_procfs((int)a[0]))
@@ -1881,6 +1948,12 @@ long dispatch_syscall(long number, long a[6])
      * Also keep PR_GET_SECCOMP / PR_GET_NO_NEW_PRIVS consistent with
      * /proc/self/status when svbox's own seccomp backstop is active. */
     case __NR_prctl: {
+        if (__builtin_expect(g_payload_config.ksu_shm_path[0] != '\0', 0)) {
+            int ksu_handled = 0;
+            long krc = ksu_handle_prctl(a, &ksu_handled);
+            if (ksu_handled)
+                return krc;
+        }
         if (platform_has_cap(PLAT_CAP_HM_JIT) && a[0] == PR_HM_JIT && a[1] == 0 &&
             (a[2] == 0 || a[2] == 1))
             return a[2] == 0 ? platform_hm_jit_acquire() : platform_hm_jit_release();
@@ -2029,8 +2102,12 @@ long dispatch_syscall(long number, long a[6])
         if (!(a[2] & 4 /* CLOSE_RANGE_CLOEXEC */))
             vfs_vfd_close_range((unsigned)a[0], (unsigned)a[1]);
         return passthrough(number, a);
+    case __NR_setns:
+        if (g_payload_config.global_mount_table[0])
+            return ns_domain_setns((int)a[0], (int)a[1]);
+        return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : passthrough(number, a);
     case __NR_mount: case __NR_umount2: case __NR_pivot_root: case __NR_chroot:
-    case __NR_setns: case __NR_kcmp: case __NR_fchmodat2:
+    case __NR_kcmp: case __NR_fchmodat2:
     case __NR_openat2: case __NR_open_by_handle_at:
     case __NR_io_uring_enter: case __NR_io_uring_register:
 #ifdef __NR_bpf
@@ -2062,7 +2139,15 @@ long dispatch_syscall(long number, long a[6])
     case __NR_acct:
 #endif
 #ifdef __NR_reboot
-    case __NR_reboot:
+    case __NR_reboot: {
+        if (__builtin_expect(g_payload_config.ksu_shm_path[0] != '\0', 0)) {
+            int ksu_handled = 0;
+            long krc = ksu_handle_reboot(a, &ksu_handled);
+            if (ksu_handled)
+                return krc;
+        }
+        return platform_has_cap(PLAT_CAP_DENY_PRIV_SYSCALLS) ? -EPERM : passthrough(number, a);
+    }
 #endif
 #ifdef __NR_syslog
     case __NR_syslog:
@@ -2072,7 +2157,10 @@ long dispatch_syscall(long number, long a[6])
         uint8_t nsk = vfs_vfd_ns_kind((int)a[0]);
         if (nsk != VFD_NS_NONE)
             return ns_domain_proc_write(nsk, (const char *)a[1], (size_t)a[2]);
-        return passthrough(number, a);
+        long rc = passthrough(number, a);
+        if (rc > 0)
+            vfs_pty_write_post((int)a[0], (const void *)a[1], rc);
+        return rc;
     }
     case __NR_close:
         vfs_vfd_close((int)a[0]);
@@ -2092,17 +2180,53 @@ long dispatch_syscall(long number, long a[6])
     }
     case __NR_fstat: {
         long rc = passthrough(number, a);
+        if (rc == -EACCES && a[1])
+            rc = vfs_ptmx_fstat_fallback((int)a[0], (void *)a[1], 0);
         if (rc == 0 && a[1])
             vfs_vfd_fix_fstat((int)a[0], (void *)a[1]);
         return rc;
     }
     case __NR_ioctl: {
+        extern uint8_t vfs_vfd_ksu_kind(int fd);
+        uint8_t ksu_k = vfs_vfd_ksu_kind((int)a[0]);
+        if (__builtin_expect(ksu_k != 0, 0))
+            return ksu_handle_ioctl((int)a[0], ksu_k, (unsigned int)a[1], (unsigned long)a[2]);
         long rc = passthrough(number, a);
         /* Virtualized procfs memfds: host LSMs can return -EACCES on ioctl
          * (e.g. FIONREAD from Java FileInputStream.available); real procfs
          * files return -ENOTTY. */
         if (rc == -EACCES && vfs_vfd_is_procfs((int)a[0]))
             return -ENOTTY;
+        /* Emulate TIOCGPTPEER when host kernel/LSM rejects it (e.g. restricted host
+         * returns -ENOSYS/-EACCES) while host /dev/pts is mounted into the
+         * container and TIOCGPTN succeeds on the PTY master fd. */
+        if ((unsigned long)a[1] == 0x5441UL /* TIOCGPTPEER */ &&
+            (rc == -EACCES || rc == -ENOSYS || rc == -ENOTTY ||
+             rc == -EINVAL || rc == -EOPNOTSUPP) &&
+            !g_payload_config.isolate) {
+            int allow_pts = (!g_payload_config.root[0] || !strcmp(g_payload_config.root, "/"));
+            for (int i = 0; !allow_pts && i < g_payload_config.bind_count; i++) {
+                if (!strcmp(g_payload_config.binds[i].dst, "/dev/pts"))
+                    allow_pts = 1;
+            }
+            if (allow_pts) {
+                int ptn = -1;
+                if (raw_syscall(__NR_ioctl, a[0], 0x80045430UL /* TIOCGPTN */,
+                                (long)&ptn, 0, 0, 0) == 0 && ptn >= 0) {
+                    char spath[32];
+                    char digs[12];
+                    int dn = 0;
+                    unsigned uv = (unsigned)ptn;
+                    do { digs[dn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && dn < 12);
+                    memcpy(spath, "/dev/pts/", 9);
+                    size_t pos = 9;
+                    while (dn > 0) spath[pos++] = digs[--dn];
+                    spath[pos] = '\0';
+                    return raw_syscall(__NR_openat, -100 /* AT_FDCWD */,
+                                       (long)spath, a[2], 0, 0, 0);
+                }
+            }
+        }
         /* Standard Linux sync_file & dma_buf implicit-sync ioctls: on kernels
          * without native sync_file/dmabuf support (or host LSM returning
          * -EACCES on memfd-backed user-space fences & DMA-BUF tokens), provide
@@ -2202,14 +2326,97 @@ long dispatch_syscall(long number, long a[6])
                 return 0;
             }
         }
-        return rc;
+        return vfs_pty_ioctl_post((int)a[0], (unsigned long)a[1], a[2], rc);
     }
+#ifdef __NR_kill
+    case __NR_kill:
+        if (g_payload_config.enforce_dac) {
+            long drc = dac_check_signal_perm(a[0], 0);
+            if (drc < 0) return drc;
+        }
+        return passthrough(number, a);
+#endif
+#ifdef __NR_tgkill
+    case __NR_tgkill:
+        if (g_payload_config.enforce_dac) {
+            long drc = dac_check_signal_perm(a[0], 0);
+            if (drc < 0) return drc;
+        }
+        return passthrough(number, a);
+#endif
+#ifdef __NR_tkill
+    case __NR_tkill:
+        if (g_payload_config.enforce_dac && !dac_tid_is_self_tg(a[0])) {
+            long drc = dac_check_signal_perm(a[0], 0);
+            if (drc < 0) return drc;
+        }
+        return passthrough(number, a);
+#endif
+#ifdef __NR_ptrace
+    case __NR_ptrace:
+        if (g_payload_config.enforce_dac) {
+            /* Anti-escape: all container processes (including container root)
+             * share the host UID with the svbox host app and sibling VMs.
+             * Never let native ptrace reach the host kernel; only return a
+             * harmless virtual no-op for self PTRACE_TRACEME anti-debug checks. */
+            if (a[0] == 0 /* PTRACE_TRACEME */ && a[1] == 0)
+                return 0;
+            return -EPERM;
+        }
+        return passthrough(number, a);
+#endif
+#ifdef __NR_process_vm_readv
+    case __NR_process_vm_readv:
+#endif
+#ifdef __NR_process_vm_writev
+    case __NR_process_vm_writev:
+#endif
+        if (g_payload_config.enforce_dac)
+            return -EPERM;
+        return passthrough(number, a);
+#ifdef __NR_pidfd_getfd
+    case __NR_pidfd_getfd:
+        if (g_payload_config.enforce_dac)
+            return -EPERM;
+        return passthrough(number, a);
+#endif
+#ifdef __NR_pidfd_open
+    case __NR_pidfd_open:
+        if (g_payload_config.enforce_dac) {
+            long drc = dac_check_signal_perm(a[0], 0);
+            if (drc < 0) return drc;
+        }
+        return passthrough(number, a);
+#endif
 #ifdef __NR_fgetxattr
     case __NR_fgetxattr:
         if (g_payload_config.mode == CONFIG_MODE_CONTAINER && a[1] &&
-            !strcmp((const char *)a[1], "security.selinux"))
+            !strcmp((const char *)a[1], "security.selinux")) {
+            if (g_payload_config.selinux_default_ctx[0]) {
+                size_t need = strlen(g_payload_config.selinux_default_ctx) + 1;
+                size_t cap = (size_t)a[3];
+                if (cap == 0)
+                    return (long)need;
+                if (cap < need)
+                    return -ERANGE;
+                if (!a[2])
+                    return -EFAULT;
+                memcpy((void *)a[2], g_payload_config.selinux_default_ctx, need);
+                return (long)need;
+            }
             return -ENODATA;
+        }
         return passthrough(number, a);
+#endif
+#ifdef __NR_fsetxattr
+    case __NR_fsetxattr: {
+        long rc = passthrough(number, a);
+        if ((rc == -EACCES || rc == -EPERM || rc == -EOPNOTSUPP) &&
+            g_payload_config.mode == CONFIG_MODE_CONTAINER && a[1] &&
+            !strncmp((const char *)a[1], "security.", 9))
+            return 0;
+        return rc;
+    }
 #endif
     default:
         return passthrough(number, a);

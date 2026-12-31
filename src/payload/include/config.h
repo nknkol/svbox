@@ -183,6 +183,7 @@ struct passed_fd {
 };
 
 #define BIND_FLAG_NOMNT 1u
+#define BIND_FLAG_NODAC 2u
 
 struct bind_entry {
     char src[CONFIG_MAX_PATH];
@@ -407,8 +408,29 @@ typedef struct payload_config {
      * container's fake saved uid/gid (e.g. --user 1000:1000) instead of 0:0,
      * enabling virtual symlinks/metadata for non-root desktop workloads. */
     int32_t  owner_default_user;
+    /* --enforce-dac / --enforce-dac-min-uid N: enforce virtual POSIX DAC
+     * (owner.db + fake_ids) on filesystem access, cross-UID signals/ptrace,
+     * and /proc/<pid> hidepid=2 visibility for unprivileged callers with
+     * uid >= dac_min_uid. */
+    int32_t  enforce_dac;
+    uint32_t dac_min_uid;
+    /* --selinux-default-context CTX: optional default security.selinux xattr
+     * returned by getxattr/lgetxattr/fgetxattr in container mode (empty = -ENODATA). */
+    char     selinux_default_ctx[96];
     /* Stage 4: parallel namespace isolation domain state (inherited via handoff). */
     struct svbox_ns_state ns;
+    /* Global mount-table backing file (--mount-table PATH) so setns(/proc/1/ns/mnt)
+     * and KernelSU KSU_NS_GLOBAL can re-attach to the init/global mount namespace. */
+    char     global_mount_table[CONFIG_MAX_PATH];
+    /* KernelSU-compatible root subsystem (--ksu SHM_PATH [--ksu-persist PATH]
+     * [--ksu-su-bin GUEST_PATH] [--ksu-allow-shell]). */
+    char     ksu_shm_path[CONFIG_MAX_PATH];
+    char     ksu_persist_path[CONFIG_MAX_PATH];
+    char     ksu_su_bin[CONFIG_MAX_PATH];
+    int32_t  ksu_allow_shell;
+    int32_t  ksu_su_fd;
+    uint8_t  ksu_no_escape;
+    uint8_t  _ksu_pad[7];
 } payload_config_t;
 
 extern payload_config_t g_payload_config;

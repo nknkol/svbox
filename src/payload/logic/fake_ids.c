@@ -16,6 +16,7 @@
 #include "ns_domain.h"
 
 extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
+__attribute__((weak)) void vfs_dentry_invalidate(void);
 
 #define KEEP 0xffffffffu
 enum { REAL, EFFECTIVE, SAVED, FS };
@@ -329,7 +330,10 @@ int fake_ids_syscall(long number, long a[6], long *result)
         *result = number == __NR_setuid ? set_one(0, x) : number == __NR_setreuid ? set_re(0, x, y) :
                   number == __NR_setresuid ? set_res(0, x, y, z) : set_fs(0, x);
         caps_after_uids(old);
-        if (*result == 0) publish_pid_ids();
+        if (*result == 0) {
+            publish_pid_ids();
+            if (vfs_dentry_invalidate) vfs_dentry_invalidate();
+        }
         return 1;
     }
     }
@@ -340,10 +344,10 @@ int fake_ids_syscall(long number, long a[6], long *result)
     case __NR_getegid: *result = set_of(1)[EFFECTIVE]; break;
     case __NR_getresuid: *result = get_res(0, a); break;
     case __NR_getresgid: *result = get_res(1, a); break;
-    case __NR_setgid: *result = set_one(1, x); if (*result == 0) publish_pid_ids(); break;
-    case __NR_setregid: *result = set_re(1, x, y); if (*result == 0) publish_pid_ids(); break;
-    case __NR_setresgid: *result = set_res(1, x, y, z); if (*result == 0) publish_pid_ids(); break;
-    case __NR_setfsgid: *result = set_fs(1, x); if (*result == 0) publish_pid_ids(); break;
+    case __NR_setgid: *result = set_one(1, x); if (*result == 0) { publish_pid_ids(); if (vfs_dentry_invalidate) vfs_dentry_invalidate(); } break;
+    case __NR_setregid: *result = set_re(1, x, y); if (*result == 0) { publish_pid_ids(); if (vfs_dentry_invalidate) vfs_dentry_invalidate(); } break;
+    case __NR_setresgid: *result = set_res(1, x, y, z); if (*result == 0) { publish_pid_ids(); if (vfs_dentry_invalidate) vfs_dentry_invalidate(); } break;
+    case __NR_setfsgid: *result = set_fs(1, x); if (*result == 0) { publish_pid_ids(); if (vfs_dentry_invalidate) vfs_dentry_invalidate(); } break;
     case __NR_setgroups: {
         size_t size = (size_t)(int)a[0];
         if (!privileged_for(1)) { *result = -EPERM; break; }
@@ -352,6 +356,7 @@ int fake_ids_syscall(long number, long a[6], long *result)
         for (size_t i = 0; i < size; i++) groups[i] = ((const uint32_t *)a[1])[i];
         group_count = (int)size;
         *result = 0;
+        if (vfs_dentry_invalidate) vfs_dentry_invalidate();
         break;
     }
     case __NR_getgroups: {
@@ -376,6 +381,12 @@ int fake_ids_syscall(long number, long a[6], long *result)
  * the SIMD registers are not saved yet. */
 int fake_ids_entry(long number, long *regs)
 {
+    /* When KernelSU is enabled, route uid-0 set*uid transitions through the
+     * slow path (dispatch.c) so ksu_on_setresuid() runs with full stack/SIMD. */
+    if (g_payload_config.ksu_shm_path[0] &&
+        (number == __NR_setresuid || number == __NR_setuid || number == __NR_setreuid) &&
+        set_of(0)[REAL] == 0)
+        return 0;
     long a[6] = {regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]};
     long result;
     if (!fake_ids_syscall(number, a, &result)) return 0;
@@ -404,6 +415,54 @@ int fake_ids_current(uint32_t out[8])
         changed |= out[i] != 0;
     }
     return changed;
+}
+
+int fake_ids_in_group(uint32_t gid)
+{
+    set_of(0);
+    if (gid == ids[1][EFFECTIVE] || gid == ids[1][FS])
+        return 1;
+    for (int i = 0; i < group_count; i++)
+        if (groups[i] == gid)
+            return 1;
+    return 0;
+}
+
+int fake_ids_read_pid_ids(long pid, uint32_t out[8])
+{
+    if (pid > 0 && g_payload_config.mount_scratch[0]) {
+        const char *base = g_payload_config.mount_scratch;
+        char path[CONFIG_MAX_PATH + 32];
+        size_t n = 0;
+        while (base[n] && n < CONFIG_MAX_PATH - 1) { path[n] = base[n]; n++; }
+        const char *sub = "/.pid_ids/";
+        for (size_t i = 0; sub[i]; i++) path[n++] = sub[i];
+        char digits[24];
+        int d = 0;
+        unsigned long v = (unsigned long)pid;
+        do { digits[d++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+        while (d > 0) path[n++] = digits[--d];
+        path[n] = '\0';
+        long fd = raw_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+        if (fd >= 0) {
+            long r = raw_syscall(__NR_read, fd, (long)out, sizeof(uint32_t) * 8, 0, 0, 0);
+            raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+            if (r == (long)(sizeof(uint32_t) * 8))
+                return 1;
+        }
+    }
+    for (int i = 0; i < 8; i++)
+        out[i] = g_payload_config.fake_ids[i];
+    return 0;
+}
+
+void fake_ids_post_fork(void)
+{
+    if (__atomic_load_n(&loaded, __ATOMIC_ACQUIRE) &&
+        (ids[0][REAL] != 0 || ids[0][EFFECTIVE] != 0 ||
+         ids[1][REAL] != 0 || ids[1][EFFECTIVE] != 0)) {
+        publish_pid_ids();
+    }
 }
 
 /* getuid and friends report root (PRoot -0). Keep stat consistent with
@@ -554,5 +613,38 @@ void fake_ids_peercred(const long *a)
         int32_t vp = ns_pid_real_to_vpid(cred->pid);
         cred->pid = vp; /* 0 if peer is outside our PID namespace, matching Linux */
     }
+}
+
+void fake_ids_ksu_escalate(uint32_t uid, uint32_t gid,
+                           const uint32_t *gids, int ngids,
+                           uint64_t cap_eff_in, uint64_t cap_prm_in,
+                           uint64_t cap_inh_in)
+{
+    set_of(0);
+    ids[0][REAL] = ids[0][EFFECTIVE] = ids[0][SAVED] = ids[0][FS] = uid;
+    ids[1][REAL] = ids[1][EFFECTIVE] = ids[1][SAVED] = ids[1][FS] = gid;
+    if (ngids > 32) ngids = 32;
+    if (ngids <= 0) {
+        group_count = 1;
+        groups[0] = gid;
+    } else {
+        group_count = ngids;
+        for (int i = 0; i < ngids; i++)
+            groups[i] = gids[i];
+    }
+    uint64_t all_caps = (1ull << (CAP_LAST_ + 1)) - 1;
+    uint64_t eff = (cap_eff_in ? cap_eff_in : all_caps) & all_caps;
+    uint64_t prm = (cap_prm_in ? cap_prm_in : eff) & all_caps;
+    cap_eff = eff;
+    cap_prm = prm;
+    cap_bnd = prm;
+    cap_inh = cap_inh_in & all_caps;
+    cap_amb = (uid != 0) ? (eff & cap_inh) : 0;
+    keepcaps = 0;
+    g_payload_config.ns.cap_bnd_set = 1;
+    g_payload_config.ns.cap_bnd_mask = cap_bnd;
+    publish_pid_ids();
+    if (vfs_dentry_invalidate)
+        vfs_dentry_invalidate();
 }
 

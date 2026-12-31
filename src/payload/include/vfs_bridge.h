@@ -8,6 +8,9 @@ struct vfs_open_origin;
 int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
                             char *guest, char *host, size_t capacity,
                             const struct vfs_path_context *context);
+int vfs_resolve_exec_path_nodac(int dirfd, const char *path, bool follow,
+                                  char *guest, char *host, size_t capacity,
+                                  const struct vfs_path_context *context);
 /* Isolation mode: the same resolution, then the file opened read-only
  * through the broker (one round trip when no symlink is on the way). */
 long vfs_open_exec_path(int dirfd, const char *path, bool follow,
@@ -74,4 +77,13 @@ int vfs_vfd_is_procfs(int fd);
 unsigned char vfs_vfd_ns_kind(int fd);
 /* Container /proc directory listing filter: omit non-container host PIDs. */
 long vfs_proc_filter_pids(int fd, void *buffer, long length);
+/* Restricted host PTY compatibility: synthesize /dev/ptmx fstat/statx when
+ * host SELinux denies getattr on a live ptmx master fd (verified via TIOCGPTN),
+ * track shared PTY session/pgrp/winsize state, emulate normal_hap-blocked TTY
+ * ioctls, and forward Ctrl-C/Quit/Z signals when host kworker is SELinux-blocked. */
+long vfs_ptmx_fstat_fallback(int fd, void *buf, int is_statx);
+void vfs_pty_on_ptmx_open(int fd, int ptn);
+void vfs_pty_on_pts_open(int fd, int flags);
+long vfs_pty_ioctl_post(int fd, unsigned long req, long arg, long rc);
+void vfs_pty_write_post(int fd, const void *buf, long written);
 #endif

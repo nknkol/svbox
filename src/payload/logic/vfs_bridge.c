@@ -101,12 +101,17 @@ static long bridge_create(Bridge **out)
     b->view_count = 0;
     b->union_on = false;
     size_t count = (size_t)cfg->bind_count;
+    uint32_t unmounted[4] = {0, 0, 0, 0};
     b->mount_count = m_on ? mounts_snapshot(b->mounts, CONFIG_MAX_MOUNTS) : 0;
+    if (m_on)
+        mounts_unmounted_binds(unmounted);
     /* Re-read mount version after snapshot so a concurrent write is never cached. */
     uint64_t mver_after = m_on ? mounts_version() : 0;
-    for (int i = 0; i < cfg->bind_count; i++)
-        b->bindings[i] = b->mount_count && mounts_bind_hidden(b->mounts, b->mount_count, cfg->binds[i].src) ?
+    for (int i = 0; i < cfg->bind_count; i++) {
+        int detached = (unmounted[i >> 5] & (1u << (i & 31))) != 0;
+        b->bindings[i] = (detached || (b->mount_count && mounts_bind_hidden(b->mounts, b->mount_count, cfg->binds[i].src))) ?
             (PathBinding){UNMOUNTED, UNMOUNTED} : (PathBinding){cfg->binds[i].src, cfg->binds[i].dst};
+    }
     for (int i = 0; i < b->mount_count; i++)
         b->bindings[count++] = mounts_hidden(b->mounts, b->mount_count, i) ?
             (PathBinding){UNMOUNTED, UNMOUNTED} : (PathBinding){b->mounts[i].guest, b->mounts[i].host};
@@ -562,9 +567,10 @@ long vfs_context_syscall(long number, long args[6], const struct vfs_path_contex
     return bridge_run(number, args, NULL, NULL, context);
 }
 
-int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
-                            char *guest, char *host, size_t capacity,
-                            const struct vfs_path_context *context)
+static int resolve_exec_path_impl(int dirfd, const char *path, bool follow,
+                                  char *guest, char *host, size_t capacity,
+                                  const struct vfs_path_context *context,
+                                  bool bypass_dac)
 {
     if (!guest || !host || !capacity)
         return -EINVAL;
@@ -573,6 +579,7 @@ int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
     if (ret < 0)
         return (int)ret;
     b->context = context;
+    b->bypass_dac = bypass_dac;
     ret = vfs_resolve(b, dirfd, path, follow);
     if (!ret) {
         if (strlen(b->guest) >= capacity || strlen(b->host) >= capacity)
@@ -585,6 +592,20 @@ int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
     }
     bridge_release(b);
     return (int)ret;
+}
+
+int vfs_resolve_exec_path(int dirfd, const char *path, bool follow,
+                            char *guest, char *host, size_t capacity,
+                            const struct vfs_path_context *context)
+{
+    return resolve_exec_path_impl(dirfd, path, follow, guest, host, capacity, context, false);
+}
+
+int vfs_resolve_exec_path_nodac(int dirfd, const char *path, bool follow,
+                                  char *guest, char *host, size_t capacity,
+                                  const struct vfs_path_context *context)
+{
+    return resolve_exec_path_impl(dirfd, path, follow, guest, host, capacity, context, true);
 }
 
 long vfs_open_exec_path(int dirfd, const char *path, bool follow,

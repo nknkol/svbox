@@ -30,6 +30,7 @@
 #define VFD_NS_UID_MAP      1u
 #define VFD_NS_GID_MAP      2u
 #define VFD_NS_SETGROUPS    3u
+#define VFD_NS_GLOBAL_MNT   5u
 
 /* Global flag read by entry.S (Stage 4B) and clone_notify. */
 extern int g_ns_pid_active;
@@ -37,8 +38,9 @@ extern int g_ns_pid_active;
 /* Initialize namespace runtime state on process start (SVBOX_PR_BOOTSTRAP). */
 void ns_domain_init(void);
 
-/* unshare(2) emulation for CLONE_NEW* and safe non-namespace flags. */
+/* unshare(2) and setns(2) emulation for CLONE_NEW* and safe non-namespace flags. */
 long ns_domain_unshare(unsigned long flags);
+long ns_domain_setns(int fd, int nstype);
 
 /* Called in the child process right after clone(CLONE_NEW*) or fork() with
  * pending unshare(CLONE_NEWPID). */

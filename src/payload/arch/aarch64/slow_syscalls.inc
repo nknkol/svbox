@@ -489,6 +489,9 @@ SLOW_SYSCALL(__NR_mremap)
 #ifdef __NR_madvise
 SLOW_SYSCALL(__NR_madvise)
 #endif
+#ifdef __NR_ptrace
+SLOW_SYSCALL(__NR_ptrace)
+#endif
 #ifdef __NR_process_vm_readv
 SLOW_SYSCALL(__NR_process_vm_readv)
 #endif

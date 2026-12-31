@@ -56,6 +56,108 @@ static uint32_t cap_access(uint32_t access, unsigned long flags)
     return (flags & MS_RDONLY_) && access == 'w' ? 'r' : access;
 }
 
+/* Reap orphaned private-namespace tmpfs-ns-<pid>-* scratch dirs and
+ * .pid_ids/<pid> files whose owner process (and process group, for tmpfs)
+ * has exited. Never touches shared-table tmpfs-<pid>-* dirs. Rate-limited. */
+static void reap_dead_scratch(const char *base, long self_pid)
+{
+    if (g_payload_config.isolate)
+        return;
+    long dfd = raw_syscall(__NR_openat, AT_FDCWD, (long)base,
+                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+    if (dfd >= 0) {
+        char buf[2048];
+        size_t blen = strlen(base);
+        int reaped = 0;
+        for (;;) {
+            long n = raw_syscall(__NR_getdents64, dfd, (long)buf, sizeof(buf), 0, 0, 0);
+            if (n <= 0)
+                break;
+            for (long off = 0; off < n && reaped < 32;) {
+                uint16_t reclen;
+                memcpy(&reclen, buf + off + 16, 2);
+                if (reclen < 19 || off + reclen > n)
+                    break;
+                const char *name = buf + off + 19;
+                off += reclen;
+                if (strncmp(name, "tmpfs-ns-", 9) != 0)
+                    continue;
+                const char *p = name + 9;
+                if (*p < '1' || *p > '9')
+                    continue;
+                long opid = 0;
+                while (*p >= '0' && *p <= '9') {
+                    opid = opid * 10 + (*p++ - '0');
+                    if (opid > 4194304) break;
+                }
+                if (*p != '-' || opid <= 1 || opid == self_pid)
+                    continue;
+                if (raw_syscall(__NR_kill, opid, 0, 0, 0, 0, 0) != -ESRCH)
+                    continue;
+                if (raw_syscall(__NR_kill, -opid, 0, 0, 0, 0, 0) != -ESRCH)
+                    continue;
+                size_t nlen = strlen(name);
+                if (blen + 1 + nlen >= CONFIG_MAX_PATH)
+                    continue;
+                char full[CONFIG_MAX_PATH];
+                memcpy(full, base, blen);
+                full[blen] = '/';
+                memcpy(full + blen + 1, name, nlen + 1);
+                if (mounts_host_is_mounted(full))
+                    continue;
+                mounts_rm_rf_scratch(full);
+                reaped++;
+            }
+            if (reaped >= 32)
+                break;
+        }
+        raw_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+    }
+    /* Also prune dead .pid_ids/<pid> files so the scratch directory stays lean. */
+    size_t blen = strlen(base);
+    if (blen + 12 < CONFIG_MAX_PATH) {
+        char pdir[CONFIG_MAX_PATH];
+        memcpy(pdir, base, blen);
+        memcpy(pdir + blen, "/.pid_ids", 10);
+        long pfd = raw_syscall(__NR_openat, AT_FDCWD, (long)pdir,
+                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+        if (pfd >= 0) {
+            char buf[2048];
+            int pruned = 0;
+            for (;;) {
+                long n = raw_syscall(__NR_getdents64, pfd, (long)buf, sizeof(buf), 0, 0, 0);
+                if (n <= 0)
+                    break;
+                for (long off = 0; off < n && pruned < 64;) {
+                    uint16_t reclen;
+                    memcpy(&reclen, buf + off + 16, 2);
+                    if (reclen < 19 || off + reclen > n)
+                        break;
+                    const char *name = buf + off + 19;
+                    off += reclen;
+                    if (name[0] < '1' || name[0] > '9')
+                        continue;
+                    const char *p = name;
+                    long opid = 0;
+                    while (*p >= '0' && *p <= '9') {
+                        opid = opid * 10 + (*p++ - '0');
+                        if (opid > 4194304) break;
+                    }
+                    if (*p != '\0' || opid <= 1 || opid == self_pid)
+                        continue;
+                    if (raw_syscall(__NR_kill, opid, 0, 0, 0, 0, 0) != -ESRCH)
+                        continue;
+                    raw_syscall(__NR_unlinkat, pfd, (long)name, 0, 0, 0, 0);
+                    pruned++;
+                }
+                if (pruned >= 64)
+                    break;
+            }
+            raw_syscall(__NR_close, pfd, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
 /* A directory of its own under the mount scratch (never reused, so a
  * remount cannot show an old tmpfs). */
 static long scratch_dir(Bridge *b, char *host, unsigned mode)
@@ -65,9 +167,13 @@ static long scratch_dir(Bridge *b, char *host, unsigned mode)
         return -EPERM;
     static unsigned long serial;
     long pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    if ((__atomic_load_n(&serial, __ATOMIC_RELAXED) & 31ul) == 0ul)
+        reap_dead_scratch(base, pid);
+    int priv_ns = (g_payload_config.ns.active_mask & SV_CLONE_NEWNS) != 0;
     for (int attempt = 0; attempt < 64; attempt++) {
         unsigned long n = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
-        char name[48] = "/tmpfs-";
+        char name[48];
+        strcpy(name, priv_ns ? "/tmpfs-ns-" : "/tmpfs-");
         size_t at = strlen(name);
         char digits[24];
         int count = 0;
@@ -512,7 +618,32 @@ static long overlay_mount(Bridge *b, const char *guest, const char *source, cons
             if (ret < 0) return ret;
             if ((st.st_mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
             if (strlen(b->host) >= CONFIG_MAX_PATH) return -ENAMETOOLONG;
-            strcpy(up ? upper : lowers[count++], b->host);
+            if (!up && b->union_on && b->root_union && b->view_count > 0 &&
+                b->final_view == &b->views[0] && b->guest[0] == '/') {
+                const char *sub = !strcmp(b->guest, "/") ? "" : b->guest;
+                size_t sublen = strlen(sub);
+                int added = 0;
+                for (int k = 0; k < b->views[0].count && count <= CONFIG_MAX_LOWERS; k++) {
+                    const char *lh = b->views[0].layer[k];
+                    size_t ll = strlen(lh);
+                    while (ll > 1 && lh[ll - 1] == '/') ll--;
+                    if (ll + sublen < CONFIG_MAX_PATH) {
+                        char cand[CONFIG_MAX_PATH];
+                        memcpy(cand, lh, ll);
+                        memcpy(cand + ll, sub, sublen + 1);
+                        struct stat dst;
+                        if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)cand, (long)&dst, 0, 0, 0) == 0 &&
+                            (dst.st_mode & S_IFMT) == S_IFDIR) {
+                            strcpy(lowers[count++], cand);
+                            added++;
+                        }
+                    }
+                }
+                if (!added)
+                    strcpy(lowers[count++], b->host);
+            } else {
+                strcpy(up ? upper : lowers[count++], b->host);
+            }
             *end = saved;
             value = *end ? end + 1 : end;
             if (up) break;
@@ -736,9 +867,18 @@ long vfs_mount_call(Bridge *b, long a[6])
         e->access = cap_access(mount_access_of(b, b->guest), flags);
         /* Shown as the source's filesystem, like the kernel does. */
         int from = -1;
+        uint32_t src_nodac = 0;
         size_t id;
-        if (binding_table_mount_id(&b->table, b->guest, &id) >= 0 && id > (size_t)g_payload_config.bind_count)
-            from = (int)(id - 1 - (size_t)g_payload_config.bind_count);
+        if (binding_table_mount_id(&b->table, b->guest, &id) >= 0) {
+            if (id > (size_t)g_payload_config.bind_count) {
+                from = (int)(id - 1 - (size_t)g_payload_config.bind_count);
+                if (from >= 0 && from < b->mount_count && (b->mounts[from].flags & MOUNT_FLAG_NODAC))
+                    src_nodac = MOUNT_FLAG_NODAC;
+            } else if (id >= 1 && (g_payload_config.binds[id - 1].flags & BIND_FLAG_NODAC)) {
+                src_nodac = MOUNT_FLAG_NODAC;
+            }
+        }
+        e->flags |= src_nodac;
         if (from >= 0 && from < b->mount_count) {
             memcpy(e->source, b->mounts[from].source, sizeof(e->source));
             memcpy(e->fstype, b->mounts[from].fstype, sizeof(e->fstype));
@@ -791,7 +931,8 @@ long vfs_mount_call(Bridge *b, long a[6])
             strcat(sub->guest, rest);
             strcpy(sub->host, p->host);
             sub->kind = MOUNT_BIND;
-            sub->flags = (uint32_t)per_mount;
+            sub->flags = (uint32_t)per_mount |
+                ((g_payload_config.binds[best_b].flags & BIND_FLAG_NODAC) ? MOUNT_FLAG_NODAC : 0u);
             sub->access = cap_access(mount_access_of(b, p->guest), flags);
             const char *name = mounts_fs_name(p->host);
             strncpy(sub->fstype, name, sizeof(sub->fstype) - 1);
@@ -905,12 +1046,32 @@ long vfs_umount_call(Bridge *b, long a[6])
     b->optimistic_allowed = false;
     b->resolve_proc_fd = true;
     long ret = vfs_resolve(b, AT_FDCWD, target, !(flags & 8));
-    if (ret < 0)
+    if (ret < 0) {
+        /* Detaching a configured CLI bind that was already shadowed by an
+         * overmount (e.g. UnmountTree("/storage") after tmpfs over /storage):
+         * match canonical absolute target directly against configured binds. */
+        if ((ret == -ENOENT || ret == -ENOTDIR) && (flags & 2) && target[0] == '/') {
+            long brc = mounts_unmount_bind(target, 1);
+            if (brc == 0) {
+                vfs_dentry_invalidate();
+                return 0;
+            }
+        }
         return ret;
+    }
     if (mounts_find(b->mounts, b->mount_count, b->guest) < 0) {
         if (ns_domain_consume_pivot_old_root(b->guest, (flags & 2) != 0)) {
             vfs_dentry_invalidate();
             return 0;
+        }
+        if ((flags & 2) || (g_payload_config.ns.active_mask & SV_CLONE_NEWNS)) {
+            long brc = mounts_unmount_bind(b->guest, (flags & 2) != 0);
+            if (brc == 0) {
+                vfs_dentry_invalidate();
+                return 0;
+            }
+            if (brc == -EBUSY)
+                return -EBUSY;
         }
         size_t id;
         if (binding_table_mount_id(&b->table, b->guest, &id) < 0) return -EINVAL;

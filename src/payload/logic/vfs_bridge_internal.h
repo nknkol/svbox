@@ -145,6 +145,7 @@ typedef struct {
     bool root_union; /* views[0] is the root's */
     char overlay_lowers[MOUNT_OVERLAYS * CONFIG_MAX_LOWERS][CONFIG_MAX_PATH];
     bool union_on;
+    bool bypass_dac;
     int union_op;
     long open_flags;
     bool union_opaque;
@@ -165,6 +166,7 @@ int vfs_glue_host(Bridge *b);
 bool vfs_glue_guest(const char *host, char *guest);
 
 /* vfs_walk.c */
+bool vfs_guest_in_nodac(Bridge *b, const char *guest);
 int vfs_bridge_alias(Bridge *b, const char *host, char *out);
 int vfs_host_map(void *opaque, const char *guest, char *host);
 int vfs_path_visibility(Bridge *b, const char *guest);

@@ -1805,11 +1805,17 @@ long lazy_exec_map_shared_eager(const long a[6])
 static int brk_is_slow_syscall(long nr)
 {
     extern int g_ns_pid_active;
+    extern int g_dac_signal_guard;
     if (__atomic_load_n(&g_ns_pid_active, __ATOMIC_RELAXED)) {
         if (nr == __NR_getpid || nr == __NR_getppid || nr == __NR_gettid ||
             nr == __NR_wait4 || nr == __NR_waitid || nr == __NR_kill ||
             nr == __NR_tgkill || nr == __NR_tkill || nr == __NR_getpgid ||
             nr == __NR_setpgid || nr == __NR_getsid)
+            return 1;
+    }
+    if (__atomic_load_n(&g_dac_signal_guard, __ATOMIC_RELAXED)) {
+        if (nr == __NR_kill || nr == __NR_tgkill || nr == __NR_tkill ||
+            nr == __NR_ptrace)
             return 1;
     }
     if (g_payload_config.guard != GUARD_NONE) {

@@ -129,6 +129,9 @@ g_offline_svc_fast_io:
 .global g_ns_pid_active
 g_ns_pid_active:
     .word 0
+.global g_dac_signal_guard
+g_dac_signal_guard:
+    .word 0
 .global g_fwaitv_multi_active
 g_fwaitv_multi_active:
     .word 0

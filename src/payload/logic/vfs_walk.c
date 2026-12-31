@@ -5,6 +5,20 @@
 #include "ns_domain.h"
 #include "payload_util.h"
 
+bool vfs_guest_in_nodac(Bridge *b, const char *guest)
+{
+    if (!b || !guest || !guest[0])
+        return false;
+    size_t mid = 0;
+    if (binding_table_mount_id(&b->table, guest, &mid) < 0 || mid == 0)
+        return false;
+    size_t bc = (size_t)g_payload_config.bind_count;
+    if (mid <= bc)
+        return (g_payload_config.binds[mid - 1].flags & BIND_FLAG_NODAC) != 0;
+    size_t slot = mid - 1 - bc;
+    return slot < (size_t)b->mount_count && (b->mounts[slot].flags & MOUNT_FLAG_NODAC) != 0;
+}
+
 /* The view holding a host path (union_find), NULL if none. */
 static const struct union_view *bridge_view(Bridge *b, const char *host, int *layer, const char **rel)
 {
@@ -192,8 +206,19 @@ static int host_lookup(void *opaque, Finality finality, unsigned int depth,
     if (!strcmp(guest, "/"))
         return 0;
     for (size_t i = 0; i < b->table.count; i++)
-        if (!strcmp(guest, b->table.entries[i].guest))
+        if (!strcmp(guest, b->table.entries[i].guest)) {
+            if (!IS_FINAL(finality) && !b->bypass_dac && owners_dac_active() &&
+                !vfs_guest_in_nodac(b, guest) &&
+                strncmp(guest, "/proc", 5) != 0) {
+                struct stat mst;
+                if (raw_syscall(__NR_newfstatat, AT_FDCWD, (long)host, (long)&mst,
+                                AT_SYMLINK_NOFOLLOW, 0, 0) == 0 &&
+                    (mst.st_mode & S_IFMT) == S_IFDIR &&
+                    owners_check_dac(&mst, 1u /* X_OK */) < 0)
+                    return -EACCES;
+            }
             return 0;
+        }
 
     struct stat st;
     if (b->union_on && b->map_view) {
@@ -231,6 +256,11 @@ have_stat:;
     unsigned int type = st.st_mode & S_IFMT;
     if (!IS_FINAL(finality) && type != S_IFDIR && type != S_IFLNK)
         return -ENOTDIR;
+    if (!IS_FINAL(finality) && type == S_IFDIR && !b->bypass_dac && owners_dac_active() &&
+        !vfs_guest_in_nodac(b, guest) && strncmp(guest, "/proc", 5) != 0) {
+        if (owners_check_dac(&st, 1u /* X_OK */) < 0)
+            return -EACCES;
+    }
     if (IS_FINAL(finality) && type != S_IFLNK && strlen(host) < PATH_MAX) {
         b->final_stat = st;
         strcpy(b->final_host, host);

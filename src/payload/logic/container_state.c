@@ -20,6 +20,12 @@
 #define PROT_WRITE_ SV_PROT_WRITE
 #define MAP_SHARED_ SV_MAP_SHARED
 #define AT_FDCWD_ (-100)
+#define AT_SYMLINK_NOFOLLOW_ 0x100
+#define AT_REMOVEDIR_ 0x200
+#define O_RDONLY_ 0
+#define O_DIRECTORY_ 040000
+#define O_NOFOLLOW_ 0100000
+#define O_CLOEXEC_ 02000000
 #define S_IFMT_ 0170000
 #define S_IFDIR_ 0040000
 #define MS_RDONLY_ 1u
@@ -172,7 +178,7 @@ int mounts_unshare(void)
         } while (read_retry(&old_t->version, v));
         new_t->lock = 0;
         new_t->version = 0;
-        new_t->reserved[0] = 0; /* new private table has 0 COW watchers */
+        new_t->cow_watchers = 0; /* new private table has 0 COW watchers */
     }
     if (old_fd >= 0) {
         if (raw_syscall(__NR_dup3, mfd, old_fd, 0, 0, 0, 0) < 0) {
@@ -198,14 +204,66 @@ int mounts_unshare(void)
     if (prev) {
         if (was_cow) {
             struct mount_table *pt = (struct mount_table *)prev;
-            uint32_t cw = __atomic_load_n(&pt->reserved[0], __ATOMIC_ACQUIRE);
-            while (cw > 0 && !__atomic_compare_exchange_n(&pt->reserved[0], &cw, cw - 1u, 0,
+            uint32_t cw = __atomic_load_n(&pt->cow_watchers, __ATOMIC_ACQUIRE);
+            while (cw > 0 && !__atomic_compare_exchange_n(&pt->cow_watchers, &cw, cw - 1u, 0,
                                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 ;
         }
         hook_unnote_internal((uintptr_t)prev, MOUNT_TABLE_SIZE);
         svbox_internal_munmap(prev, MOUNT_TABLE_SIZE);
     }
+    return 0;
+}
+
+int mounts_enter_global(void)
+{
+    if (!g_payload_config.global_mount_table[0])
+        return 0;
+    long fd = raw_syscall(__NR_openat, -100 /* AT_FDCWD */, (long)g_payload_config.global_mount_table,
+                          2 /* O_RDWR */, 0, 0, 0);
+    if (fd < 0)
+        return (int)fd;
+    long mapped = svbox_internal_mmap(MOUNT_TABLE_SIZE,
+                                      PROT_READ_ | PROT_WRITE_, MAP_SHARED_, (int)fd, 0);
+    if (mapped < 0 && mapped > -4096) {
+        raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+        return (int)mapped;
+    }
+    int old_fd = g_payload_config.mount_table_fd;
+    if (old_fd >= 0) {
+        if (raw_syscall(__NR_dup3, fd, old_fd, 0, 0, 0, 0) < 0) {
+            svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
+            raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+            return -EIO;
+        }
+        raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+    } else {
+        long pinned = raw_syscall(__NR_fcntl, fd, 0 /* F_DUPFD */, CONFIG_MOUNT_TABLE_FD, 0, 0, 0);
+        raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+        if (pinned < 0) {
+            svbox_internal_munmap((void *)mapped, MOUNT_TABLE_SIZE);
+            return (int)pinned;
+        }
+        g_payload_config.mount_table_fd = (int32_t)pinned;
+    }
+    struct mount_table *new_t = (struct mount_table *)mapped;
+    hook_note_internal((uintptr_t)new_t, MOUNT_TABLE_SIZE);
+    void *prev = __atomic_exchange_n(&table_slot, new_t, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&table_state, 2, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_mounts_unshare_gen, 1u, __ATOMIC_RELEASE);
+    int was_cow = __atomic_exchange_n(&g_mount_cow_pending, 0, __ATOMIC_ACQ_REL);
+    if (prev) {
+        if (was_cow) {
+            struct mount_table *pt = (struct mount_table *)prev;
+            uint32_t cw = __atomic_load_n(&pt->cow_watchers, __ATOMIC_ACQUIRE);
+            while (cw > 0 && !__atomic_compare_exchange_n(&pt->cow_watchers, &cw, cw - 1u, 0,
+                                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ;
+        }
+        hook_unnote_internal((uintptr_t)prev, MOUNT_TABLE_SIZE);
+        svbox_internal_munmap(prev, MOUNT_TABLE_SIZE);
+    }
+    g_payload_config.ns.active_mask &= ~(uint32_t)0x00020000u /* CLONE_NEWNS */;
     return 0;
 }
 
@@ -217,7 +275,7 @@ int mounts_cow_unshare(void)
     if (!t)
         return mounts_unshare();
     if (!__atomic_load_n(&g_mount_cow_pending, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_add(&t->reserved[0], 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&t->cow_watchers, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&g_mount_cow_pending, 1, __ATOMIC_RELEASE);
     }
     return 0;
@@ -230,7 +288,7 @@ int mounts_cow_prepare_parent(void)
     struct mount_table *t = table();
     if (!t)
         return 0;
-    __atomic_fetch_add(&t->reserved[0], 1u, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&t->cow_watchers, 1u, __ATOMIC_ACQ_REL);
     return 1;
 }
 
@@ -239,8 +297,8 @@ void mounts_cow_abort_parent(void)
     struct mount_table *t = table();
     if (!t)
         return;
-    uint32_t cw = __atomic_load_n(&t->reserved[0], __ATOMIC_ACQUIRE);
-    while (cw > 0 && !__atomic_compare_exchange_n(&t->reserved[0], &cw, cw - 1u, 0,
+    uint32_t cw = __atomic_load_n(&t->cow_watchers, __ATOMIC_ACQUIRE);
+    while (cw > 0 && !__atomic_compare_exchange_n(&t->cow_watchers, &cw, cw - 1u, 0,
                                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         ;
 }
@@ -263,7 +321,7 @@ int mounts_ensure_writable(void)
     if (__atomic_load_n(&g_mount_cow_pending, __ATOMIC_ACQUIRE))
         return mounts_unshare();
     struct mount_table *t = table();
-    if (t && __atomic_load_n(&t->reserved[0], __ATOMIC_ACQUIRE) > 0)
+    if (t && __atomic_load_n(&t->cow_watchers, __ATOMIC_ACQUIRE) > 0)
         return mounts_unshare();
     return 0;
 }
@@ -505,6 +563,196 @@ int mounts_snapshot(struct mount_entry *out, int max)
         }
         return n;
     }
+}
+
+void mounts_unmounted_binds(uint32_t out[4])
+{
+    out[0] = out[1] = out[2] = out[3] = 0;
+    struct mount_table *t = table();
+    if (!t)
+        return;
+    for (;;) {
+        uint32_t v = read_begin(&t->lock, &t->version);
+        for (int i = 0; i < 4; i++)
+            out[i] = t->unmounted_binds[i];
+        if (!read_retry(&t->version, v))
+            return;
+    }
+}
+
+static int is_scratch_tmpfs_dir(const char *path)
+{
+    const char *base = g_payload_config.mount_scratch;
+    if (!base[0] || !path || !path[0])
+        return 0;
+    size_t blen = strlen(base);
+    while (blen > 1 && base[blen - 1] == '/') blen--;
+    if (strncmp(path, base, blen) != 0 || path[blen] != '/')
+        return 0;
+    const char *sub = path + blen + 1;
+    if (strncmp(sub, "tmpfs-", 6) != 0)
+        return 0;
+    for (const char *p = sub; *p; p++) {
+        if (*p == '/' || (*p == '.' && p[1] == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+static void rm_rf_dir_rec(const char *dir, int depth)
+{
+    if (depth > 6)
+        return;
+    long fd = raw_syscall(__NR_openat, AT_FDCWD_, (long)dir,
+                          O_RDONLY_ | O_DIRECTORY_ | O_NOFOLLOW_ | O_CLOEXEC_, 0, 0, 0);
+    if (fd < 0)
+        return;
+    char buf[2048];
+    size_t dlen = strlen(dir);
+    for (;;) {
+        long n = raw_syscall(__NR_getdents64, fd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (n <= 0)
+            break;
+        for (long off = 0; off < n;) {
+            uint16_t reclen;
+            memcpy(&reclen, buf + off + 16, 2);
+            if (reclen < 19 || off + reclen > n)
+                break;
+            unsigned char dtype = (unsigned char)buf[off + 18];
+            const char *name = buf + off + 19;
+            off += reclen;
+            if (!name[0] || (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))))
+                continue;
+            size_t nlen = strlen(name);
+            if (dlen + 1 + nlen >= CONFIG_MAX_PATH)
+                continue;
+            char child[CONFIG_MAX_PATH];
+            memcpy(child, dir, dlen);
+            child[dlen] = '/';
+            memcpy(child + dlen + 1, name, nlen + 1);
+            struct stat st;
+            int have_st = (raw_syscall(__NR_newfstatat, AT_FDCWD_, (long)child, (long)&st,
+                                       AT_SYMLINK_NOFOLLOW_, 0, 0) == 0);
+            int is_dir = have_st ? ((st.st_mode & S_IFMT_) == S_IFDIR_) : (dtype == 4 /* DT_DIR */);
+            if (is_dir) {
+                rm_rf_dir_rec(child, depth + 1);
+                if (have_st && owners_enabled())
+                    owners_forget(&st);
+                raw_syscall(__NR_unlinkat, AT_FDCWD_, (long)child, AT_REMOVEDIR_, 0, 0, 0);
+            } else {
+                if (have_st && owners_enabled())
+                    owners_forget(&st);
+                raw_syscall(__NR_unlinkat, AT_FDCWD_, (long)child, 0, 0, 0, 0);
+            }
+        }
+    }
+    raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+    struct stat dst;
+    if (owners_enabled() &&
+        raw_syscall(__NR_newfstatat, AT_FDCWD_, (long)dir, (long)&dst, AT_SYMLINK_NOFOLLOW_, 0, 0) == 0)
+        owners_forget(&dst);
+    raw_syscall(__NR_unlinkat, AT_FDCWD_, (long)dir, AT_REMOVEDIR_, 0, 0, 0);
+}
+
+void mounts_rm_rf_scratch(const char *host_dir)
+{
+    if (g_payload_config.isolate || !is_scratch_tmpfs_dir(host_dir))
+        return;
+    rm_rf_dir_rec(host_dir, 0);
+}
+
+static int host_still_mounted(const struct mount_table *t, const char *host)
+{
+    uint32_t count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : t->count;
+    for (uint32_t i = 0; i < count; i++)
+        if (t->entries[i].guest[0] && !strcmp(t->entries[i].host, host))
+            return 1;
+    return 0;
+}
+
+int mounts_host_is_mounted(const char *host_dir)
+{
+    struct mount_table *t = table();
+    if (!t || !host_dir || !host_dir[0])
+        return 0;
+    for (;;) {
+        uint32_t v = read_begin(&t->lock, &t->version);
+        int hit = host_still_mounted(t, host_dir);
+        if (!read_retry(&t->version, v))
+            return hit;
+    }
+}
+
+long mounts_unmount_bind(const char *guest, int detach)
+{
+    if (!mounts_enabled() || !guest || !guest[0] || !strcmp(guest, "/"))
+        return -EINVAL;
+    if (mounts_ensure_writable() < 0)
+        return -ENOMEM;
+    struct mount_table *t = table();
+    if (!t)
+        return -EINVAL;
+    const payload_config_t *cfg = &g_payload_config;
+    int bc = cfg->bind_count < CONFIG_MAX_BINDS ? cfg->bind_count : CONFIG_MAX_BINDS;
+    char reap_dirs[16][CONFIG_MAX_PATH];
+    int reap_count = 0;
+    write_begin(&t->lock, &t->version);
+    int found = -1;
+    for (int i = 0; i < bc; i++) {
+        if (t->unmounted_binds[i >> 5] & (1u << (i & 31)))
+            continue;
+        if (!strcmp(cfg->binds[i].src, guest)) {
+            found = i;
+            break;
+        }
+    }
+    long rc = found < 0 ? -EINVAL : 0;
+    int count = t->count > MOUNT_TABLE_MAX ? MOUNT_TABLE_MAX : (int)t->count;
+    if (!rc && !detach) {
+        for (int i = 0; i < bc; i++) {
+            if (i == found || (t->unmounted_binds[i >> 5] & (1u << (i & 31))))
+                continue;
+            if (path_under(guest, cfg->binds[i].src, 1)) {
+                rc = -EBUSY;
+                break;
+            }
+        }
+        for (int i = 0; !rc && i < count; i++) {
+            if (t->entries[i].guest[0] && path_under(guest, t->entries[i].guest, 1)) {
+                rc = -EBUSY;
+                break;
+            }
+        }
+    }
+    if (!rc) {
+        t->unmounted_binds[found >> 5] |= (1u << (found & 31));
+        if (detach) {
+            for (int i = 0; i < bc; i++) {
+                if (t->unmounted_binds[i >> 5] & (1u << (i & 31)))
+                    continue;
+                if (path_under(guest, cfg->binds[i].src, 1))
+                    t->unmounted_binds[i >> 5] |= (1u << (i & 31));
+            }
+            for (int i = 0; i < count; i++) {
+                if (t->entries[i].guest[0] && path_under(guest, t->entries[i].guest, 1)) {
+                    if (t->entries[i].kind == MOUNT_TMPFS && reap_count < 16 &&
+                        is_scratch_tmpfs_dir(t->entries[i].host))
+                        strcpy(reap_dirs[reap_count++], t->entries[i].host);
+                    t->entries[i].guest[0] = 0;
+                }
+            }
+            while (t->count && !t->entries[t->count - 1].guest[0])
+                t->count--;
+        }
+    }
+    for (int r = 0; r < reap_count; r++)
+        if (host_still_mounted(t, reap_dirs[r]))
+            reap_dirs[r][0] = 0;
+    write_end(&t->lock, &t->version);
+    for (int r = 0; r < reap_count; r++)
+        if (reap_dirs[r][0])
+            mounts_rm_rf_scratch(reap_dirs[r]);
+    return rc;
 }
 
 int mounts_access(char *out, int max)
@@ -749,17 +997,32 @@ long mounts_remove(const char *guest, int detach)
             if (!detach)
                 rc = -EBUSY;
         }
+    char reap_dirs[16][CONFIG_MAX_PATH];
+    int reap_count = 0;
     if (!rc) {
         uint32_t id = t->entries[found].id;
         for (int i = 0; detach && i < count; i++)
             if (i != found && t->entries[i].guest[0] && t->entries[i].id > id &&
-                path_under(guest, t->entries[i].guest, 1))
+                path_under(guest, t->entries[i].guest, 1)) {
+                if (t->entries[i].kind == MOUNT_TMPFS && reap_count < 16 &&
+                    is_scratch_tmpfs_dir(t->entries[i].host))
+                    strcpy(reap_dirs[reap_count++], t->entries[i].host);
                 t->entries[i].guest[0] = 0;
+            }
+        if (t->entries[found].kind == MOUNT_TMPFS && reap_count < 16 &&
+            is_scratch_tmpfs_dir(t->entries[found].host))
+            strcpy(reap_dirs[reap_count++], t->entries[found].host);
         t->entries[found].guest[0] = 0;
         while (t->count && !t->entries[t->count - 1].guest[0])
             t->count--;
+        for (int r = 0; r < reap_count; r++)
+            if (host_still_mounted(t, reap_dirs[r]))
+                reap_dirs[r][0] = 0;
     }
     write_end(&t->lock, &t->version);
+    for (int r = 0; r < reap_count; r++)
+        if (reap_dirs[r][0])
+            mounts_rm_rf_scratch(reap_dirs[r]);
     return rc;
 }
 
@@ -1043,6 +1306,8 @@ long mounts_render(int fd, int info)
     payload_config_t *cfg = &g_payload_config;
     ensure_bind_meta(cfg);
     int count = mounts_snapshot(s->entries, MOUNT_TABLE_MAX), rows = 0;
+    uint32_t unmounted[4];
+    mounts_unmounted_binds(unmounted);
     const char *root = cfg->root[0] ? cfg->root : "/";
     uint32_t root_flags = 0;
     if (cfg->mount_access_observe[0] == 'r' && cfg->guard >= GUARD_PATHS)
@@ -1095,6 +1360,8 @@ long mounts_render(int fd, int info)
         const char *guest = cfg->binds[i].src;
         const char *host = cfg->binds[i].dst;
         if (cfg->binds[i].flags & BIND_FLAG_NOMNT)
+            continue;
+        if (unmounted[i >> 5] & (1u << (i & 31)))
             continue;
         if (is_ctr) {
             if (!bind_meta_is_dir[i])
@@ -1522,6 +1789,47 @@ long owners_check_access(const struct stat *st, unsigned mode, int use_effective
          * the owner bits while still strictly denying unprivileged W_OK. */
         if (!mode_from_db)
             perm |= ((fmode >> 6) & 5u);
+    }
+    return ((req & ~perm) == 0) ? 0 : -EACCES;
+}
+
+int owners_dac_active(void)
+{
+    if (!g_payload_config.enforce_dac)
+        return 0;
+    uint32_t cuid = fake_ids_fs(0);
+    if (cuid == 0 || cuid < g_payload_config.dac_min_uid)
+        return 0;
+    if (fake_ids_capable(1 /* CAP_DAC_OVERRIDE */))
+        return 0;
+    return 1;
+}
+
+long owners_check_dac(const struct stat *st, unsigned mode)
+{
+    unsigned req = mode & 7u; /* R_OK=4, W_OK=2, X_OK=1 */
+    if (!req || !g_payload_config.enforce_dac)
+        return 0;
+    uint32_t cuid = fake_ids_fs(0);
+    if (cuid == 0 || cuid < g_payload_config.dac_min_uid)
+        return 0;
+    uint32_t fuid, fgid, fmode;
+    owners_lookup(st, &fuid, &fgid, &fmode);
+    if (fake_ids_capable(1 /* CAP_DAC_OVERRIDE */)) {
+        if ((req & 1u) && (st->st_mode & S_IFMT_) != S_IFDIR_ && !(fmode & 0111u))
+            return -EACCES;
+        return 0;
+    }
+    if (!(req & 2u) && fake_ids_capable(2 /* CAP_DAC_READ_SEARCH */))
+        return 0;
+    uint32_t cgid = fake_ids_fs(1);
+    unsigned perm;
+    if (cuid == fuid) {
+        perm = (fmode >> 6) & 7u;
+    } else if (cgid == fgid || in_groups(fgid)) {
+        perm = (fmode >> 3) & 7u;
+    } else {
+        perm = fmode & 7u;
     }
     return ((req & ~perm) == 0) ? 0 : -EACCES;
 }

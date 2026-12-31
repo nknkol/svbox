@@ -24,6 +24,11 @@
  * mountpoint (a stack, as in the kernel); older means configured binds,
  * then smaller id. Writers hold lock and make version odd while writing;
  * readers copy the entries and retry if version moved. */
+/* Extra internal flag in mount_entry.flags (above Linux MS_* per-mount bits):
+ * propagated from BIND_FLAG_NODAC across MS_BIND / MS_REC so external shared
+ * storage submounts bypass virtual POSIX DAC just like FUSE/sdcardfs. */
+#define MOUNT_FLAG_NODAC 0x80000000u
+
 #define MOUNT_TABLE_MAX CONFIG_MAX_MOUNTS
 enum mount_kind {
     MOUNT_BIND = 1,  /* mount --bind: host is the source's host path */
@@ -66,7 +71,9 @@ struct mount_loop {
 struct mount_table {
     uint32_t lock, version, count, next_id;
     uint32_t overlays;   /* overlay mounts ever made: union views may exist */
-    uint32_t reserved[11];
+    uint32_t cow_watchers;        /* active COW child namespaces sharing this table */
+    uint32_t unmounted_binds[4];  /* bitmask (128 bits = CONFIG_MAX_BINDS) of unmounted CLI binds */
+    uint32_t reserved[6];
     struct mount_entry entries[MOUNT_TABLE_MAX];
     struct mount_overlay overlay[MOUNT_OVERLAYS];
     struct mount_loop loop[MOUNT_LOOPS];
@@ -77,6 +84,7 @@ _Static_assert(MOUNT_TABLE_SIZE == CONFIG_MOUNT_TABLE_BYTES, "the loader sizes t
 int mounts_enabled(void);
 uint64_t mounts_version(void);
 int mounts_unshare(void);
+int mounts_enter_global(void);
 int mounts_cow_unshare(void);
 int mounts_cow_prepare_parent(void);
 void mounts_cow_abort_parent(void);
@@ -95,6 +103,17 @@ int mounts_pin_unlinked_host(const char *host_path);
 /* Copies the used slots (count returned, at most max); free slots have an
  * empty guest. */
 int mounts_snapshot(struct mount_entry *out, int max);
+/* Copies the 128-bit mask of unmounted configured CLI binds for this mount ns. */
+void mounts_unmounted_binds(uint32_t out[4]);
+/* Detaches/unmounts a configured CLI bind at guest in this mount namespace
+ * (COW-isolated via mounts_ensure_writable). With detach!=0 also detaches any
+ * child CLI binds and dynamic mounts below guest. 0, -EBUSY, or -EINVAL. */
+long mounts_unmount_bind(const char *guest, int detach);
+/* Recursively removes an ephemeral tmpfs-* backing directory under mount_scratch,
+ * forgetting any owner.db records for entries inside before unlinking. */
+void mounts_rm_rf_scratch(const char *host_dir);
+/* Returns 1 if host_dir is referenced by any live slot in the current mount table. */
+int mounts_host_is_mounted(const char *host_dir);
 /* Whether entry i of a snapshot is hidden by a newer mount at or above its
  * mountpoint; a configured bind (guest path) by any live slot. */
 int mounts_hidden(const struct mount_entry *entries, int count, int i);
@@ -191,6 +210,11 @@ void owners_copied(const struct stat *from, const struct stat *to);
 void owners_lookup(const struct stat *st, uint32_t *uid, uint32_t *gid, uint32_t *mode);
 /* POSIX DAC check for faccessat/faccessat2 against virtual owner & mode. */
 long owners_check_access(const struct stat *st, unsigned mode, int use_effective);
+/* Fast check: whether --enforce-dac applies to the current caller's fs UID. */
+int owners_dac_active(void);
+/* Strict Linux inode_permission() DAC check (R_OK=4, W_OK=2, X_OK=1) against
+ * virtual owner/mode (owner.db + fake_ids) for --enforce-dac. */
+long owners_check_dac(const struct stat *st, unsigned mode);
 /* Virtual POSIX symlinks (backed by regular files when host denies symlink(2)). */
 int owners_has_symlinks(void);
 int owners_is_symlink(const struct stat *st);

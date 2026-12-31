@@ -125,7 +125,21 @@ real_entry:
      * a CLONE_NEWPID domain, route PID-sensitive syscalls to slow_path. */
     adrp    x16, g_ns_pid_active
     ldr     w17, [x16, :lo12:g_ns_pid_active]
+    cbnz    w17, .Lns_pid_slow_check
+    /* --enforce-dac: route cross-UID signal/ptrace syscalls to slow_path. */
+    adrp    x16, g_dac_signal_guard
+    ldr     w17, [x16, :lo12:g_dac_signal_guard]
     cbz     w17, fast_passthrough
+    cmp     x8, #__NR_kill
+    b.eq    slow_path
+    cmp     x8, #__NR_tgkill
+    b.eq    slow_path
+    cmp     x8, #__NR_tkill
+    b.eq    slow_path
+    cmp     x8, #__NR_ptrace
+    b.eq    slow_path
+    b       fast_passthrough
+.Lns_pid_slow_check:
     cmp     x8, #__NR_getpid
     b.eq    slow_path
     cmp     x8, #__NR_getppid

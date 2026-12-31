@@ -10,6 +10,7 @@
 #include "config.h"
 #include "binfmt_match.h"
 #include "fake_ids.h"
+#include "ksu.h"
 #include "container_state.h"
 #define PAYLOAD_BUILD 1
 #include "prof.h"
@@ -124,7 +125,8 @@ static int read_open_executable(const char *path, int nofollow, char header[256]
     return (int)ret;
 }
 
-static int read_executable(const char *path, int nofollow, char header[256], long *keep)
+static int read_executable_ex(const char *path, int nofollow, char header[256], long *keep,
+                              int bypass_dac)
 {
     if (g_payload_config.isolate)
         return read_open_executable(path, nofollow, header, keep);
@@ -138,6 +140,11 @@ static int read_executable(const char *path, int nofollow, char header[256], lon
         return -ELOOP;
     if ((st.st_mode & S_IFMT) != S_IFREG || !(st.st_mode & 0111))
         return -EACCES;
+    if (!bypass_dac && owners_dac_active()) {
+        long drc = owners_check_dac(&st, 1u /* X_OK */);
+        if (drc < 0)
+            return (int)drc;
+    }
     ret = raw_syscall(__NR_faccessat, AT_FDCWD, (long)path, 1, 0, 0, 0);
     if (ret < 0)
         return (int)ret;
@@ -150,6 +157,11 @@ static int read_executable(const char *path, int nofollow, char header[256], lon
         return (int)ret;
     header[ret] = 0;
     return (int)ret;
+}
+
+static int read_executable(const char *path, int nofollow, char header[256], long *keep)
+{
+    return read_executable_ex(path, nofollow, header, keep, 0);
 }
 
 static int elf_magic(const char *p, int n)
@@ -1081,6 +1093,8 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
      * FDs the broker opened; the child loader reads only those. */
     long target_fd = -1, interp_fd = -1;
     long binfmt_open_fd = -1;
+    int ksu_su_exec = 0;
+    long ksu_su_session_fd = -1;
     if (exec_fd >= 0) {
         /* The guest's FD may be close-on-exec: the chain gets its own copy,
          * which the child loader closes once it has opened the program. In
@@ -1095,10 +1109,26 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
                                          s->guest, s->host, sizeof(s->host), context);
         if (target_fd < 0) { ret = target_fd; goto done; }
     } else {
-        ret = vfs_resolve_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
-                                      s->guest, s->host, sizeof(s->host), context);
-        if (ret < 0)
-            goto done;
+        if (ksu_sucompat_match_path(path) && ksu_sucompat_allowed()) {
+            const char *su_tgt = ksu_sucompat_target_guest();
+            ret = vfs_resolve_exec_path_nodac(AT_FDCWD, su_tgt, true,
+                                              s->guest, s->host, sizeof(s->host), context);
+            if (ret == 0)
+                ksu_su_exec = 1;
+        }
+        if (!ksu_su_exec) {
+            ret = vfs_resolve_exec_path(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW),
+                                          s->guest, s->host, sizeof(s->host), context);
+            if (ret < 0)
+                goto done;
+            if (ksu_sucompat_match_path(s->guest) && ksu_sucompat_allowed()) {
+                const char *su_tgt = ksu_sucompat_target_guest();
+                ret = vfs_resolve_exec_path_nodac(AT_FDCWD, su_tgt, true,
+                                                  s->guest, s->host, sizeof(s->host), context);
+                if (ret == 0)
+                    ksu_su_exec = 1;
+            }
+        }
     }
     if (!strcmp(s->host, cfg->loader_path)) {
         ret = -EPERM;
@@ -1107,8 +1137,8 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
     /* fexecve already checked the FD's own object (fstat above); its
      * internal /proc/self/fd/N name is a magic link that must be followed,
      * whatever AT_SYMLINK_NOFOLLOW asked of the (empty) path. */
-    int n = read_executable(s->host, exec_fd < 0 && (flags & AT_SYMLINK_NOFOLLOW), s->header[0],
-                            &target_fd);
+    int n = read_executable_ex(s->host, !ksu_su_exec && exec_fd < 0 && (flags & AT_SYMLINK_NOFOLLOW),
+                               s->header[0], &target_fd, ksu_su_exec);
     if (n < 0) { ret = n; goto done; }
     char *target = s->host;
     /* Like the kernel, an interpreter may itself be a script: level i's
@@ -1254,6 +1284,11 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
             if (!elf_magic(magic, n)) { ret = -ELIBBAD; goto done; }
         }
     }
+    if (ksu_su_exec) {
+        int erc = ksu_escape_with_root_profile();
+        if (erc < 0) { ret = erc; goto done; }
+        ksu_su_session_fd = ksu_install_su_session_fd();
+    }
     /* Materialize any pending COW mount table before copying cfg into handoff. */
     extern void ns_domain_prepare_exec(void);
     ns_domain_prepare_exec();
@@ -1263,6 +1298,13 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
     s->handoff.version = SVBOX_HANDOFF_VERSION;
     s->handoff.size = sizeof(svbox_handoff_t);
     memcpy(&s->handoff.cfg, cfg, sizeof(s->handoff.cfg));
+    if (ksu_su_exec) {
+        s->handoff.cfg.ksu_su_fd = (int32_t)ksu_su_session_fd;
+    } else if (cfg->ksu_su_fd >= 0) {
+        long fl = raw_syscall(__NR_fcntl, cfg->ksu_su_fd, F_GETFD, 0, 0, 0, 0);
+        if (fl < 0 || (fl & FD_CLOEXEC))
+            s->handoff.cfg.ksu_su_fd = -1;
+    }
     s->handoff.cfg.guest_auxv_bytes = 0;
     s->handoff.cfg.protected_count = 0;
 
@@ -1459,6 +1501,7 @@ long vfs_execve_context(long number, long a[6], const struct vfs_path_context *c
     if (prof_enabled())
         prof_reset_flushed();
  done:
+    if (ksu_su_session_fd >= 0) raw_syscall(__NR_close, ksu_su_session_fd, 0, 0, 0, 0, 0);
     if (handoff_fd >= 0) raw_syscall(__NR_close, handoff_fd, 0, 0, 0, 0, 0);
     if (transport >= 0) raw_syscall(__NR_close, transport, 0, 0, 0, 0, 0);
     if (fd_copy >= 0) raw_syscall(__NR_close, fd_copy, 0, 0, 0, 0, 0);

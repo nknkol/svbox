@@ -984,6 +984,10 @@ int ns_domain_match_proc_file(const char *guest_path, uint8_t *kind_out)
 {
     if (!guest_path || strncmp(guest_path, "/proc/", 6) != 0)
         return 0;
+    if (g_payload_config.global_mount_table[0] && !strcmp(guest_path, "/proc/1/ns/mnt")) {
+        if (kind_out) *kind_out = VFD_NS_GLOBAL_MNT;
+        return 1;
+    }
     const char *cur = guest_path + 6;
     if (!strncmp(cur, "self/", 5)) {
         cur += 5;
@@ -1040,6 +1044,9 @@ long ns_domain_proc_open(const char *guest_path, int flags, uint8_t *kind_out)
     uint8_t kind = VFD_NS_NONE;
     if (!ns_domain_match_proc_file(guest_path, &kind))
         return -ENOENT;
+    if (kind == VFD_NS_GLOBAL_MNT && !fake_ids_capable(21 /* CAP_SYS_ADMIN */) &&
+        fake_ids_effective(0) != 0)
+        return -EACCES;
     if (kind_out) *kind_out = kind;
 
     long mfd = raw_syscall(__NR_memfd_create, (long)"proc-ns",
@@ -1164,6 +1171,23 @@ long ns_domain_proc_write(uint8_t kind, const char *buf, size_t len)
     }
 
     return -EINVAL;
+}
+
+long ns_domain_setns(int fd, int nstype)
+{
+    extern uint8_t vfs_vfd_ns_kind(int fd);
+    uint8_t k = vfs_vfd_ns_kind(fd);
+    if (k == VFD_NS_GLOBAL_MNT) {
+        if (nstype != 0 && (unsigned long)nstype != SV_CLONE_NEWNS)
+            return -EINVAL;
+        if (!fake_ids_capable(21 /* CAP_SYS_ADMIN */) && fake_ids_effective(0) != 0)
+            return -EPERM;
+        long rc = mounts_enter_global();
+        if (rc == 0)
+            vfs_dentry_invalidate();
+        return rc;
+    }
+    return platform_has_cap(PLAT_CAP_SANDBOX_BLOCKED_EXT) ? -ENOSYS : -EINVAL;
 }
 
 static int ns_parse_proc_ns_path(const char *guest_path, const char **type_out,

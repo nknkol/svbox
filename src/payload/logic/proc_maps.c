@@ -48,10 +48,10 @@ int path_is_internal_runtime(const char *path, size_t len)
             return 1;
     }
     static const char *const suffixes[] = {
-        "/.svbox_svc_cache", "/owner.db", "/memfd:mounts", "/memfd:mounts-ns",
-        "/memfd:elf-mounts", "/memfd:svbox_net_state",
+        "/.svbox_svc_cache", "/owner.db", "/proctab.bin", "/ksu_state.bin", "/.svbox_ptytab",
+        "/memfd:mounts", "/memfd:mounts-ns", "/memfd:elf-mounts", "/memfd:svbox_net_state",
         "/memfd:svbox-handoff", "/memfd:svbox-proctab", "/memfd:svbox-arena",
-        "/memfd:elf-fd-state", "/memfd:broker-channel", "/memfd:guest-auxv"
+        "/memfd:svbox-vfs-cache", "/memfd:elf-fd-state", "/memfd:broker-channel", "/memfd:guest-auxv"
     };
     for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
         size_t sl = strlen(suffixes[s]);

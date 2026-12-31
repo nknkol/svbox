@@ -162,6 +162,8 @@ static void add_bind(payload_config_t *cfg, char *bind_modes, const char *spec)
 			size_t tok_len = comma ? (size_t)(comma - optp) : z_strlen(optp);
 			if (tok_len == 5 && z_strncmp(optp, "nomnt", 5) == 0) {
 				bflags |= BIND_FLAG_NOMNT;
+			} else if (tok_len == 5 && z_strncmp(optp, "nodac", 5) == 0) {
+				bflags |= BIND_FLAG_NODAC;
 			} else if (!mode_set && tok_len < 16) {
 				char tok[16];
 				z_memcpy(tok, optp, tok_len);
@@ -432,6 +434,11 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->hybrid_bridge, sizeof(hc->hybrid_bridge)) ||
 	    !has_nul(hc->hybrid_rpc_sock, sizeof(hc->hybrid_rpc_sock)) ||
 	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
+	    !has_nul(hc->selinux_default_ctx, sizeof(hc->selinux_default_ctx)) ||
+	    !has_nul(hc->global_mount_table, sizeof(hc->global_mount_table)) ||
+	    !has_nul(hc->ksu_shm_path, sizeof(hc->ksu_shm_path)) ||
+	    !has_nul(hc->ksu_persist_path, sizeof(hc->ksu_persist_path)) ||
+	    !has_nul(hc->ksu_su_bin, sizeof(hc->ksu_su_bin)) ||
 	    !has_nul(hc->prof_path, sizeof(hc->prof_path)) ||
 	    !has_nul(hc->ns.uts_hostname, sizeof(hc->ns.uts_hostname)) ||
 	    !has_nul(hc->ns.uts_domainname, sizeof(hc->ns.uts_domainname)) ||
@@ -612,6 +619,7 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 	cfg->proctab_fd = -1;
 	cfg->vfs_cache_fd = -1;
 	cfg->ns.pidns_fd = -1;
+	cfg->ksu_su_fd = -1;
 	cfg->nice_val = 0x7fffffff;
 	cfg->sched_policy = -1;
 
@@ -787,6 +795,26 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			copy_cstr(cfg->deny_memfd_prefix, sizeof(cfg->deny_memfd_prefix), v);
 		} else if (is(arg, "--mount-table")) {
 			opt->mount_table = value(argc, argv, &i);
+			if (opt->mount_table[0] != '/' || z_strlen(opt->mount_table) >= CONFIG_MAX_PATH)
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->global_mount_table, CONFIG_MAX_PATH, opt->mount_table);
+		} else if (is(arg, "--ksu")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->ksu_shm_path, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--ksu-persist")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->ksu_persist_path, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--ksu-su-bin")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->ksu_su_bin, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--ksu-allow-shell")) {
+			cfg->ksu_allow_shell = 1;
 		} else if (is(arg, "--mount-scratch")) {
 			const char *v = value(argc, argv, &i);
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH - 48)
@@ -801,6 +829,20 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			opt->owner_db = value(argc, argv, &i);
 		} else if (is(arg, "--owner-default-user")) {
 			cfg->owner_default_user = 1;
+		} else if (is(arg, "--enforce-dac")) {
+			cfg->enforce_dac = 1;
+			if (cfg->dac_min_uid == 0)
+				cfg->dac_min_uid = 1;
+		} else if (is(arg, "--enforce-dac-min-uid")) {
+			const char *v = value(argc, argv, &i);
+			unsigned long n = number(v, 0xfffffffful, "--enforce-dac-min-uid value");
+			cfg->enforce_dac = 1;
+			cfg->dac_min_uid = n > 0 ? (uint32_t)n : 1u;
+		} else if (is(arg, "--selinux-default-context")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || z_strlen(v) >= sizeof(cfg->selinux_default_ctx))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->selinux_default_ctx, sizeof(cfg->selinux_default_ctx), v);
 		} else if (is(arg, "--proctab")) {
 			opt->proctab = value(argc, argv, &i);
 		} else if (is(arg, "--abstract-ns")) {

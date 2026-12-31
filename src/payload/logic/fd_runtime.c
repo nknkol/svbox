@@ -1153,9 +1153,10 @@ long fd_runtime_dispatch(long n,long a[6])
         return -ENOSYS;
 #endif
     }
-    /* TIOCGPTPEER returns a new FD; do not treat it as an ordinary ioctl.
-     * Native success is not available in this sandbox, so keep it unsupported. */
-    if(n==__NR_ioctl && (unsigned)a[1]==TIOCGPTPEER)return -ENOSYS;
+    /* TIOCGPTPEER returns a new FD; keep it unsupported under file/read
+     * guards (guard >= GUARD_FILES), and track it as a creator otherwise so
+     * dispatch.c can emulate it when host kernels/LSMs reject it. */
+    if(n==__NR_ioctl && (unsigned)a[1]==TIOCGPTPEER && g_payload_config.guard>=GUARD_FILES)return -ENOSYS;
     if(n==__NR_close)return close_descriptor(s,t,(int)a[0]);
     unsigned long openat2_flags=0,openat2_mode=0,openat2_resolve=0;
     if(n==__NR_openat2) {
@@ -1185,7 +1186,8 @@ long fd_runtime_dispatch(long n,long a[6])
         n==__NR_epoll_create1 || n==__NR_timerfd_create || n==__NR_socket ||
         n==__NR_accept || n==__NR_accept4 || n==__NR_inotify_init1 ||
         n==__NR_pidfd_open || n==__NR_pidfd_getfd ||
-        (n==__NR_signalfd4 && (int)a[0]==-1);
+        (n==__NR_signalfd4 && (int)a[0]==-1) ||
+        (n==__NR_ioctl && (unsigned)a[1]==TIOCGPTPEER);
     /* signalfd4 with an existing FD updates its mask, not its identity/flags.
      * Let the kernel validate it without requiring a new metadata slot. */
     int pair=n==__NR_pipe2 || n==__NR_socketpair;

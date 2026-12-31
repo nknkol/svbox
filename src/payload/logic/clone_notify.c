@@ -67,6 +67,7 @@ __attribute__((weak)) void sysv_ipc_post_fork(void) {}
 __attribute__((weak)) void async_io_post_fork(void) {}
 __attribute__((weak)) void ro_file_map_post_fork(void) {}
 __attribute__((weak)) void integrity_post_fork(void) {}
+__attribute__((weak)) void fake_ids_post_fork(void) {}
 
 void clone_reset_child_locks(void)
 {
@@ -82,6 +83,7 @@ void clone_reset_child_locks(void)
     async_io_post_fork();
     ro_file_map_post_fork();
     integrity_post_fork();
+    fake_ids_post_fork();
     lazy_exec_post_fork();
     prof_post_fork();
     seccomp_emu_post_fork();

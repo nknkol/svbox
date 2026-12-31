@@ -332,7 +332,8 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                             return count;
                         }
                         if (vfs_vfd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
-                            if (vfs_vfd_is_procfs(fdn)) {
+                            extern uint8_t vfs_vfd_ksu_kind(int fd);
+                            if (vfs_vfd_is_procfs(fdn) || vfs_vfd_ksu_kind(fdn) != 0) {
                                 *slash = '/';
                                 if (raw_syscall(__NR_fcntl, fdn, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) {
                                     vfs_vfd_close(fdn);
@@ -1959,6 +1960,19 @@ long vfs_proc_filter_pids(int fd, void *buffer, long length)
                 }
             } else {
                 keep = proc_pid_is_container(name, self_pid, loader, loader_len);
+                if (keep && owners_dac_active() &&
+                    !fake_ids_capable(19 /* CAP_SYS_PTRACE */) &&
+                    !fake_ids_in_group(3009 /* AID_READPROC */)) {
+                    long rpid = 0;
+                    for (const char *p = name; *p; p++) rpid = rpid * 10 + (*p - '0');
+                    if (rpid != self_pid) {
+                        uint32_t tids[8];
+                        fake_ids_read_pid_ids(rpid, tids);
+                        uint32_t me = fake_ids_effective(0);
+                        if (tids[0] != me && tids[1] != me)
+                            keep = 0;
+                    }
+                }
             }
         }
         if (keep) {

@@ -27,8 +27,20 @@ uint32_t fake_ids_effective(int group);
 uint32_t fake_ids_fs(int group);
 /* r/e/s/fs uid then gid; returns whether any differs from root. */
 int fake_ids_current(uint32_t out[8]);
+/* Whether gid matches caller's effective/fs gid or any supplementary group. */
+int fake_ids_in_group(uint32_t gid);
+/* Read another container process's virtual ids from mount_scratch/.pid_ids/<pid>.
+ * Returns 1 if found, 0 on fallback to g_payload_config.fake_ids. */
+int fake_ids_read_pid_ids(long pid, uint32_t out[8]);
+/* Publish child's inherited virtual ids to .pid_ids/<child_pid> after fork(). */
+void fake_ids_post_fork(void);
 /* Stage 4A: CLONE_NEWUSER virtual capabilities & uid_map/gid_map remap. */
 void fake_ids_grant_userns_caps(void);
 void fake_ids_apply_userns_map(int group, uint32_t mapped_id);
+/* KernelSU-compatible privilege escalation according to root_profile. */
+void fake_ids_ksu_escalate(uint32_t uid, uint32_t gid,
+                           const uint32_t *gids, int ngids,
+                           uint64_t cap_eff_in, uint64_t cap_prm_in,
+                           uint64_t cap_inh_in);
 
 #endif /* FAKE_IDS_H */
