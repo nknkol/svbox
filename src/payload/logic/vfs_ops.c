@@ -1491,6 +1491,55 @@ static long socket_address(Bridge *b, long number, long a[6])
         if (nrc < 0)
             return nrc;
     }
+    if (number == __NR_bind && g_payload_config.loopback_bind_port != 0 &&
+        !net_enabled() && name && length <= 128) {
+        uint16_t want_be = (uint16_t)((g_payload_config.loopback_bind_port << 8) |
+                                      (g_payload_config.loopback_bind_port >> 8));
+        if (family == AF_INET && length >= 8) {
+            unsigned char lo[128];
+            memcpy(lo, name, length);
+            uint16_t port_be = 0;
+            uint32_t addr_be = 0;
+            memcpy(&port_be, lo + 2, 2);
+            memcpy(&addr_be, lo + 4, 4);
+            if (port_be == want_be && addr_be == 0) {
+                lo[4] = 127; lo[5] = 0; lo[6] = 0; lo[7] = 1;
+                return raw_syscall(__NR_bind, a[0], (long)lo, length, 0, 0, 0);
+            }
+        } else if (family == AF_INET6 && length >= 24) {
+            unsigned char lo[128];
+            memcpy(lo, name, length);
+            uint16_t port_be = 0;
+            memcpy(&port_be, lo + 2, 2);
+            if (port_be == want_be) {
+                const unsigned char *ip6 = lo + 8;
+                bool all_zero = true;
+                for (int i = 0; i < 16; i++)
+                    if (ip6[i] != 0) { all_zero = false; break; }
+                bool v4_any = (!all_zero &&
+                    ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 0 &&
+                    ip6[4] == 0 && ip6[5] == 0 && ip6[6] == 0 && ip6[7] == 0 &&
+                    ip6[8] == 0 && ip6[9] == 0 && ip6[10] == 0xff && ip6[11] == 0xff &&
+                    ip6[12] == 0 && ip6[13] == 0 && ip6[14] == 0 && ip6[15] == 0);
+                if (all_zero || v4_any) {
+                    int v6only = 0;
+                    unsigned optlen = sizeof(v6only);
+                    raw_syscall(__NR_getsockopt, a[0], 41 /* IPPROTO_IPV6 */,
+                                26 /* IPV6_V6ONLY */, (long)&v6only, (long)&optlen, 0);
+                    memset(lo + 8, 0, 16);
+                    if (v4_any || !v6only) {
+                        /* Dual-stack or v4-mapped wildcard -> ::ffff:127.0.0.1 so
+                         * local IPv4 127.0.0.1:PORT clients connect while LAN is blocked. */
+                        lo[8 + 10] = 0xff; lo[8 + 11] = 0xff;
+                        lo[8 + 12] = 127;  lo[8 + 15] = 1;
+                    } else {
+                        lo[8 + 15] = 1; /* ::1 */
+                    }
+                    return raw_syscall(__NR_bind, a[0], (long)lo, length, 0, 0, 0);
+                }
+            }
+        }
+    }
     if (net_enabled() && (family == AF_INET || family == AF_INET6)) {
         unsigned char moved[128];
         unsigned moved_length;

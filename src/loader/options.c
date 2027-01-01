@@ -575,6 +575,7 @@ void options_print_help(int fd)
 		"  --net-addr IP                  Virtual container IPv4 address (127.128.0.0/9)\n"
 		"  --net-peers FILE               Peer container mapping file\n"
 		"  --net-sock PATH                Userspace virtual network & TUN daemon socket\n"
+		"  --loopback-bind-port PORT      Restrict wildcard IPv4/IPv6 bind() on PORT to loopback\n"
 		"\n"
 		"Advanced:\n"
 		"  --binfmt MATCH:INTERP[:FLAGS]  Cross-arch / binfmt_misc dispatch (MATCH: arm|x86_64|i386|riscv64|riscv32|magic@OFF=HEX[/MASK]; FLAGS: H|G|P|0|O)\n"
@@ -977,6 +978,12 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
 				z_errx(1, "--net-sock needs an absolute host socket path");
 			copy_cstr(cfg->net_sock, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--loopback-bind-port")) {
+			const char *v = value(argc, argv, &i);
+			unsigned long p = number(v, 65535ul, "--loopback-bind-port value");
+			if (p == 0)
+				z_errx(1, "--loopback-bind-port needs a port in 1..65535");
+			cfg->loopback_bind_port = (uint16_t)p;
 		} else if (is(arg, "--binfmt")) {
 			add_binfmt(cfg, value(argc, argv, &i));
 		} else if (is(arg, "--fault-log")) {

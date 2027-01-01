@@ -430,7 +430,11 @@ typedef struct payload_config {
     int32_t  ksu_allow_shell;
     int32_t  ksu_su_fd;
     uint8_t  ksu_no_escape;
-    uint8_t  _ksu_pad[7];
+    uint8_t  _ksu_pad[1];
+    /* --loopback-bind-port PORT: rewrite wildcard AF_INET/AF_INET6 bind() on
+     * this port (host byte order) to loopback (127.0.0.1 / ::ffff:127.0.0.1 / ::1). */
+    uint16_t loopback_bind_port;
+    uint8_t  _loop_pad[4];
 } payload_config_t;
 
 extern payload_config_t g_payload_config;
