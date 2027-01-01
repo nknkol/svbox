@@ -4,6 +4,7 @@
  * generated from the R4 table. */
 #include "vfs_procfs_internal.h"
 #include "ns_domain.h"
+#include "vpty.h"
 #include "seccomp_emu.h"
 #include "fd_runtime.h"
 #include "sysv_ipc.h"
@@ -326,6 +327,13 @@ long vfs_proc_readlink(Bridge *b, long a[6])
                         if (vg && strlen(vg) < sizeof(b->cwd)) {
                             *slash = '/';
                             strcpy(b->cwd, vg);
+                            count = (long)strlen(b->cwd);
+                            if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
+                            memcpy((void *)a[2], b->cwd, (size_t)count);
+                            return count;
+                        }
+                        if (vpty_enabled() && vpty_fd_guest_path(fdn, b->cwd, sizeof(b->cwd)) == 0) {
+                            *slash = '/';
                             count = (long)strlen(b->cwd);
                             if ((unsigned long)a[3] < (unsigned long)count) count = (long)a[3];
                             memcpy((void *)a[2], b->cwd, (size_t)count);
@@ -1037,9 +1045,183 @@ long vfs_proc_environ(Bridge *b, int flags)
 
 /* Container LSM isolation: when running in a container without an active
  * LSM namespace, do not expose the host's /proc/<pid>/attr/<context> label. */
+static char g_lsm_proc_ctx[96];
+
+static const char *lsm_current_proc_ctx(void)
+{
+    if (g_lsm_proc_ctx[0])
+        return g_lsm_proc_ctx;
+    if (g_payload_config.selinux_proc_ctx[0])
+        return g_payload_config.selinux_proc_ctx;
+    if (g_payload_config.selinux_default_ctx[0])
+        return g_payload_config.selinux_default_ctx;
+    return "system_u:system_r:unconfined_t:s0";
+}
+
+static long lsm_make_memfd(const char *name, const void *data, size_t len, int open_flags)
+{
+    long mfd = raw_syscall(__NR_memfd_create, (long)name,
+                           (open_flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+    if (mfd < 0) return mfd;
+    if (data && len > 0) {
+        long w = write_all_fd((int)mfd, (const char *)data, len);
+        if (w < 0) {
+            raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+            return w;
+        }
+        raw_syscall(__NR_lseek, mfd, 0, 0, 0, 0, 0);
+    }
+    return mfd;
+}
+
+long vfs_lsm_write(uint8_t kind, int fd, const char *buf, size_t len)
+{
+    if (!buf && len > 0) return -EFAULT;
+    if (kind == VFD_NS_LSM_ACCESS) {
+        static const char kAllow[] = "ffffffff ffffffff 0 0 1 1\n";
+        raw_syscall(__NR_ftruncate, fd, 0, 0, 0, 0, 0);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        write_all_fd(fd, kAllow, sizeof(kAllow) - 1);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        return (long)len;
+    }
+    if (kind == VFD_NS_LSM_CONTEXT) {
+        size_t n = len < 255 ? len : 255;
+        raw_syscall(__NR_ftruncate, fd, 0, 0, 0, 0, 0);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        if (n > 0) write_all_fd(fd, buf, n);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        return (long)len;
+    }
+    if (kind == VFD_NS_LSM_CREATE) {
+        const char *ctx = lsm_current_proc_ctx();
+        size_t n = strlen(ctx) + 1;
+        raw_syscall(__NR_ftruncate, fd, 0, 0, 0, 0, 0);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        write_all_fd(fd, ctx, n);
+        raw_syscall(__NR_lseek, fd, 0, 0, 0, 0, 0);
+        return (long)len;
+    }
+    if (kind == VFD_NS_LSM_ATTR) {
+        size_t n = len;
+        while (n > 0 && (buf[n - 1] == '\0' || buf[n - 1] == '\n')) n--;
+        if (n > 0 && n < sizeof(g_lsm_proc_ctx)) {
+            memcpy(g_lsm_proc_ctx, buf, n);
+            g_lsm_proc_ctx[n] = '\0';
+        }
+        return (long)len;
+    }
+    return -EINVAL;
+}
+
+long vfs_lsm_selinuxfs_call(const char *guest, long number, const long a[6])
+{
+    if (!g_payload_config.emulate_selinux_permissive || !guest)
+        return -ENOENT;
+    if (strcmp(guest, "/sys/fs/selinux") != 0 && strncmp(guest, "/sys/fs/selinux/", 16) != 0)
+        return -ENOENT;
+    const char *rel = (guest[15] == '/') ? (guest + 16) : "";
+    bool is_dir = (rel[0] == '\0' || strcmp(rel, "class") == 0);
+    if (!is_dir && strncmp(rel, "class/", 6) == 0) {
+        const char *sub = rel + 6;
+        const char *sl = strchr(sub, '/');
+        if (!sl || strcmp(sl, "/perms") == 0)
+            is_dir = true;
+    }
+
+    if (number == __NR_faccessat || number == __NR_faccessat2)
+        return 0;
+
+    if (number == __NR_newfstatat) {
+        if (!a[2]) return -EFAULT;
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_mode = is_dir ? (uint32_t)(S_IFDIR | 0555u) : (uint32_t)(S_IFREG | 0666u);
+        st.st_nlink = is_dir ? 2 : 1;
+        st.st_blksize = 4096;
+        if (strcmp(rel, "status") == 0) st.st_size = 4096;
+        memcpy((void *)a[2], &st, sizeof(st));
+        return 0;
+    }
+
+    if (number == __NR_statx) {
+        if (!a[4]) return -EFAULT;
+        unsigned char sx[256];
+        memset(sx, 0, sizeof(sx));
+        uint32_t mask = 0x7ffu;
+        uint32_t blksize = 4096;
+        uint32_t nlink = is_dir ? 2u : 1u;
+        uint16_t mode = is_dir ? (uint16_t)(S_IFDIR | 0555u) : (uint16_t)(S_IFREG | 0666u);
+        uint64_t sz = (strcmp(rel, "status") == 0) ? 4096ULL : 0ULL;
+        memcpy(sx + 0, &mask, 4);
+        memcpy(sx + 4, &blksize, 4);
+        memcpy(sx + 16, &nlink, 4);
+        memcpy(sx + 28, &mode, 2);
+        memcpy(sx + 40, &sz, 8);
+        memcpy((void *)a[4], sx, sizeof(sx));
+        return 0;
+    }
+
+    if (number != __NR_openat)
+        return -ENOENT;
+
+    int flags = (int)a[2];
+    if (strcmp(rel, "status") == 0) {
+        uint32_t page[1024];
+        memset(page, 0, sizeof(page));
+        page[0] = 1u; /* SELINUX_KERNEL_STATUS_VERSION */
+        page[1] = 0u; /* sequence */
+        page[2] = 0u; /* enforcing = permissive */
+        page[3] = 1u; /* policyload */
+        page[4] = 0u; /* deny_unknown */
+        long mfd = lsm_make_memfd("selinux-status", page, sizeof(page), flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, guest);
+        return mfd;
+    }
+    if (strcmp(rel, "enforce") == 0 || strcmp(rel, "deny_unknown") == 0 ||
+        strcmp(rel, "checkreqprot") == 0) {
+        long mfd = lsm_make_memfd("selinux-zero", "0", 1, flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, guest);
+        return mfd;
+    }
+    if (strcmp(rel, "mls") == 0) {
+        long mfd = lsm_make_memfd("selinux-mls", "1", 1, flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, guest);
+        return mfd;
+    }
+    if (strcmp(rel, "policyvers") == 0) {
+        long mfd = lsm_make_memfd("selinux-policyvers", "33", 2, flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, guest);
+        return mfd;
+    }
+    if (strcmp(rel, "access") == 0) {
+        static const char kAllow[] = "ffffffff ffffffff 0 0 1 1\n";
+        long mfd = lsm_make_memfd("selinux-access", kAllow, sizeof(kAllow) - 1, flags);
+        if (mfd >= 0) vfs_vfd_record_ns((int)mfd, guest, VFD_NS_LSM_ACCESS);
+        return mfd;
+    }
+    if (strcmp(rel, "context") == 0) {
+        long mfd = lsm_make_memfd("selinux-context", NULL, 0, flags);
+        if (mfd >= 0) vfs_vfd_record_ns((int)mfd, guest, VFD_NS_LSM_CONTEXT);
+        return mfd;
+    }
+    if (strcmp(rel, "create") == 0) {
+        const char *ctx = lsm_current_proc_ctx();
+        long mfd = lsm_make_memfd("selinux-create", ctx, strlen(ctx) + 1, flags);
+        if (mfd >= 0) vfs_vfd_record_ns((int)mfd, guest, VFD_NS_LSM_CREATE);
+        return mfd;
+    }
+    if (strncmp(rel, "class/", 6) == 0 && !is_dir) {
+        /* class/<name>/index or class/<name>/perms/<perm> -> "1" */
+        long mfd = lsm_make_memfd("selinux-class", "1", 1, flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, guest);
+        return mfd;
+    }
+    return -ENOENT;
+}
+
 long vfs_proc_attr(Bridge *b, int flags)
 {
-    (void)flags;
     long self_pid = raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
     long pid = 0;
     const char *sub = parse_proc_pid_subpath(b->guest, self_pid, &pid);
@@ -1049,8 +1231,22 @@ long vfs_proc_attr(Bridge *b, int flags)
     if (!strcmp(attr, "current") || !strcmp(attr, "prev") ||
         !strcmp(attr, "exec") || !strcmp(attr, "fscreate") ||
         !strcmp(attr, "keycreate") || !strcmp(attr, "sockcreate") ||
-        !strncmp(attr, "smack/", 6) || !strncmp(attr, "apparmor/", 9))
-        return -EINVAL;
+        !strncmp(attr, "smack/", 6) || !strncmp(attr, "apparmor/", 9)) {
+        if (!g_payload_config.emulate_selinux_permissive)
+            return -EINVAL;
+        if (!strcmp(attr, "current") || !strcmp(attr, "prev")) {
+            const char *ctx = lsm_current_proc_ctx();
+            long mfd = lsm_make_memfd("proc-attr", ctx, strlen(ctx) + 1, flags);
+            if (mfd >= 0) {
+                vfs_vfd_record_ns((int)mfd, b->guest,
+                                  !strcmp(attr, "current") ? VFD_NS_LSM_ATTR : VFD_NS_NONE);
+            }
+            return mfd;
+        }
+        long mfd = lsm_make_memfd("proc-attr-opt", NULL, 0, flags);
+        if (mfd >= 0) vfs_vfd_record((int)mfd, b->guest);
+        return mfd;
+    }
     return -ENOENT;
 }
 

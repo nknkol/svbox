@@ -1545,6 +1545,10 @@ long dispatch_syscall(long number, long a[6])
         lazy_exec_init_from_config();
         ns_domain_init();
         ksu_init_inherited_fd();
+        {
+            extern void vpty_bootstrap_stdio(void);
+            vpty_bootstrap_stdio();
+        }
         __atomic_store_n(&g_dac_signal_guard, g_payload_config.enforce_dac ? 1 : 0, __ATOMIC_RELEASE);
         int need_clone_hook = (g_payload_config.isolate ||
                                g_payload_config.guard != GUARD_NONE ||
@@ -2050,6 +2054,14 @@ long dispatch_syscall(long number, long a[6])
             long rc = passthrough(number, a);
             return platform_netlink_uevent_fallback(a, rc);
         }
+        if (a[0] == 15 /* AF_KEY */ && g_payload_config.emulate_bpf) {
+            long rc = passthrough(number, a);
+            if (rc == -EACCES || rc == -EPERM || rc == -EAFNOSUPPORT)
+                return raw_syscall(__NR_socket, 1 /* AF_UNIX */,
+                                   2 /* SOCK_DGRAM */ | (a[1] & (02000000L | 04000L)),
+                                   0, 0, 0, 0);
+            return rc;
+        }
         return passthrough(number, a);
     /* Per-thread robust futex list tracking (needed when host kernel denies
      * get_robust_list or omits robust-list storage, e.g. Steam IPC mutexes). */
@@ -2155,6 +2167,8 @@ long dispatch_syscall(long number, long a[6])
         return platform_has_cap(PLAT_CAP_DENY_PRIV_SYSCALLS) ? -EPERM : passthrough(number, a);
     case __NR_write: {
         uint8_t nsk = vfs_vfd_ns_kind((int)a[0]);
+        if (nsk >= VFD_NS_LSM_ACCESS)
+            return vfs_lsm_write(nsk, (int)a[0], (const char *)a[1], (size_t)a[2]);
         if (nsk != VFD_NS_NONE)
             return ns_domain_proc_write(nsk, (const char *)a[1], (size_t)a[2]);
         long rc = passthrough(number, a);

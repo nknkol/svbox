@@ -216,6 +216,8 @@ long vfs_proc_status(Bridge *b, int flags);
 long vfs_proc_cgroup(Bridge *b, int flags);
 long vfs_proc_environ(Bridge *b, int flags);
 long vfs_proc_attr(Bridge *b, int flags);
+long vfs_lsm_selinuxfs_call(const char *guest, long number, const long a[6]);
+long vfs_lsm_write(uint8_t kind, int fd, const char *buf, size_t len);
 long vfs_proc_maps(Bridge *b, int flags);
 long vfs_proc_stat(Bridge *b, int flags);
 long vfs_proc_cpuinfo(Bridge *b, int flags);

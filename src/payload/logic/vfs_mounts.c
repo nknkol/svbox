@@ -1109,6 +1109,10 @@ long vfs_proc_filesystems(Bridge *b, int flags)
         text[at + 6 + n] = '\n';
         at += 7 + n;
     }
+    if (g_payload_config.emulate_selinux_permissive && at + 16 < sizeof(text)) {
+        memcpy(text + at, "nodev\tselinuxfs\n", 16);
+        at += 16;
+    }
     memcpy(text + at, "\terofs\n", 7);
     at += 7;
     long rc = raw_syscall(__NR_write, fd, (long)text, (long)at, 0, 0, 0);

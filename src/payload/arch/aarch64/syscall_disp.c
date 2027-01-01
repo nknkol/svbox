@@ -20,6 +20,7 @@
 #include "platform.h"
 #include "prof.h"
 #include "vdev.h"
+#include "vpty.h"
 #include "ns_domain.h"
 #include "seccomp_emu.h"
 
@@ -47,6 +48,9 @@ static int pre_dispatch_device_hooks(long sys_no, long a[6], long *ret)
         return 1;
     /* Generic userspace virtual network & TUN stack (--net-sock PATH). */
     if (net_stack_enabled() && net_stack_pre_syscall(sys_no, a, ret))
+        return 1;
+    /* Generic userspace virtual Unix98 PTY subsystem (--pty-sock PATH). */
+    if (vpty_enabled() && vpty_fd_call(sys_no, a, ret))
         return 1;
     /* Stage 4B: virtual NETLINK_ROUTE loopback setup under CLONE_NEWNET. */
     if (ns_net_active() && ns_net_rtnl_syscall(sys_no, a, ret))
@@ -187,7 +191,7 @@ static long syscall_dispatcher_body(long sys_no, pt_regs *regs)
         }
     }
     platform_fixup_memfd_stat(sys_no, a, &ret);
-    if (!ret) {
+    if (!ret && !(vpty_enabled() && vpty_post_stat(sys_no, a))) {
         fake_ids_stat_owner(sys_no, a);
         if (sys_no == __NR_getsockopt)
             fake_ids_peercred(a);

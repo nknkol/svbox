@@ -9,7 +9,7 @@ PATH_SRC := ../path
 
 SRC := $(addprefix logic/, config.c prof.c dispatch.c async_io.c bpf_emu.c integrity.c platform.c libc_shim.c broker_client.c hook_runtime.c fake_ids.c \
 	container_state.c union_view.c lazy_layer.c net_view.c net_stack.c \
-	vdev_core.c vdev_binder.c vdev_compat32.c sysv_ipc.c \
+	vdev_core.c vdev_binder.c vdev_compat32.c vpty.c sysv_ipc.c \
 	clone_notify.c vfs_cache.c vfs_glue.c vfs_walk.c vfs_ops.c vfs_bridge.c \
 	ro_file_map.c hybrid_exec.c lazy_exec.c ns_domain.c seccomp_emu.c ksu.c \
 	vfs_mounts.c vfs_procfs.c proctab.c vfd_table.c proc_maps.c vfs_exec.c vfs_auxv.c \

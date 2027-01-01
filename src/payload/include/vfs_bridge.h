@@ -79,7 +79,7 @@ unsigned char vfs_vfd_ns_kind(int fd);
 long vfs_proc_filter_pids(int fd, void *buffer, long length);
 /* Restricted host PTY compatibility: synthesize /dev/ptmx fstat/statx when
  * host SELinux denies getattr on a live ptmx master fd (verified via TIOCGPTN),
- * track shared PTY session/pgrp/winsize state, emulate normal_hap-blocked TTY
+ * track shared PTY session/pgrp/winsize state, emulate sandbox-blocked TTY
  * ioctls, and forward Ctrl-C/Quit/Z signals when host kworker is SELinux-blocked. */
 long vfs_ptmx_fstat_fallback(int fd, void *buf, int is_statx);
 void vfs_pty_on_ptmx_open(int fd, int ptn);

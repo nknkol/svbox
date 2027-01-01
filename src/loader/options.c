@@ -428,6 +428,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->mount_scratch, sizeof(hc->mount_scratch)) ||
 	    !has_nul(hc->net_peers, sizeof(hc->net_peers)) ||
 	    !has_nul(hc->net_sock, sizeof(hc->net_sock)) ||
+	    !has_nul(hc->pty_sock, sizeof(hc->pty_sock)) ||
 	    !has_nul(hc->fault_log, sizeof(hc->fault_log)) ||
 	    !has_nul(hc->ro_file_map, sizeof(hc->ro_file_map)) ||
 	    !has_nul(hc->exec_deny_log, sizeof(hc->exec_deny_log)) ||
@@ -435,6 +436,7 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 	    !has_nul(hc->hybrid_rpc_sock, sizeof(hc->hybrid_rpc_sock)) ||
 	    !has_nul(hc->abstract_ns, sizeof(hc->abstract_ns)) ||
 	    !has_nul(hc->selinux_default_ctx, sizeof(hc->selinux_default_ctx)) ||
+	    !has_nul(hc->selinux_proc_ctx, sizeof(hc->selinux_proc_ctx)) ||
 	    !has_nul(hc->global_mount_table, sizeof(hc->global_mount_table)) ||
 	    !has_nul(hc->ksu_shm_path, sizeof(hc->ksu_shm_path)) ||
 	    !has_nul(hc->ksu_persist_path, sizeof(hc->ksu_persist_path)) ||
@@ -453,6 +455,13 @@ static void read_handoff(int fd, payload_config_t *cfg, struct loader_options *o
 		if (!has_nul(hc->binds[i].src, sizeof(hc->binds[i].src)) ||
 		    !has_nul(hc->binds[i].dst, sizeof(hc->binds[i].dst)))
 			z_errx(1, "unterminated bind in child handoff");
+	}
+	if (hc->selinux_rule_count > CONFIG_MAX_SELINUX_RULES)
+		z_errx(1, "invalid selinux rule count in child handoff");
+	for (uint32_t i = 0; i < hc->selinux_rule_count; i++) {
+		if (!has_nul(hc->selinux_rules[i].prefix, sizeof(hc->selinux_rules[i].prefix)) ||
+		    !has_nul(hc->selinux_rules[i].ctx, sizeof(hc->selinux_rules[i].ctx)))
+			z_errx(1, "unterminated selinux rule in child handoff");
 	}
 	for (int i = 0; i < hc->lower_count; i++) {
 		if (!has_nul(hc->lower[i], sizeof(hc->lower[i])) ||
@@ -575,6 +584,7 @@ void options_print_help(int fd)
 		"  --net-addr IP                  Virtual container IPv4 address (127.128.0.0/9)\n"
 		"  --net-peers FILE               Peer container mapping file\n"
 		"  --net-sock PATH                Userspace virtual network & TUN daemon socket\n"
+		"  --pty-sock PATH                Userspace virtual Unix98 PTY daemon socket\n"
 		"  --loopback-bind-port PORT      Restrict wildcard IPv4/IPv6 bind() on PORT to loopback\n"
 		"\n"
 		"Advanced:\n"
@@ -844,6 +854,30 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (!v[0] || z_strlen(v) >= sizeof(cfg->selinux_default_ctx))
 				z_errx(1, "invalid value for %s", arg);
 			copy_cstr(cfg->selinux_default_ctx, sizeof(cfg->selinux_default_ctx), v);
+		} else if (is(arg, "--selinux-process-context")) {
+			const char *v = value(argc, argv, &i);
+			if (!v[0] || z_strlen(v) >= sizeof(cfg->selinux_proc_ctx))
+				z_errx(1, "invalid value for %s", arg);
+			copy_cstr(cfg->selinux_proc_ctx, sizeof(cfg->selinux_proc_ctx), v);
+			cfg->emulate_selinux_permissive = 1;
+		} else if (is(arg, "--emulate-selinux-permissive")) {
+			cfg->emulate_selinux_permissive = 1;
+		} else if (is(arg, "--selinux-context-rule")) {
+			const char *v = value(argc, argv, &i);
+			const char *eq = z_strchr(v, '=');
+			if (!eq || eq == v || !eq[1])
+				z_errx(1, "--selinux-context-rule needs PREFIX=CTX");
+			if (cfg->selinux_rule_count >= CONFIG_MAX_SELINUX_RULES)
+				z_errx(1, "too many --selinux-context-rule entries");
+			size_t plen = (size_t)(eq - v);
+			size_t clen = z_strlen(eq + 1);
+			if (plen >= sizeof(cfg->selinux_rules[0].prefix) ||
+			    clen >= sizeof(cfg->selinux_rules[0].ctx))
+				z_errx(1, "invalid value for %s", arg);
+			uint32_t idx = cfg->selinux_rule_count++;
+			z_memcpy(cfg->selinux_rules[idx].prefix, v, plen);
+			cfg->selinux_rules[idx].prefix[plen] = '\0';
+			copy_cstr(cfg->selinux_rules[idx].ctx, sizeof(cfg->selinux_rules[idx].ctx), eq + 1);
 		} else if (is(arg, "--proctab")) {
 			opt->proctab = value(argc, argv, &i);
 		} else if (is(arg, "--abstract-ns")) {
@@ -978,6 +1012,11 @@ void options_parse(int argc, char **argv, payload_config_t *cfg, struct loader_o
 			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
 				z_errx(1, "--net-sock needs an absolute host socket path");
 			copy_cstr(cfg->net_sock, CONFIG_MAX_PATH, v);
+		} else if (is(arg, "--pty-sock")) {
+			const char *v = value(argc, argv, &i);
+			if (v[0] != '/' || z_strlen(v) >= CONFIG_MAX_PATH)
+				z_errx(1, "--pty-sock needs an absolute host socket path");
+			copy_cstr(cfg->pty_sock, CONFIG_MAX_PATH, v);
 		} else if (is(arg, "--loopback-bind-port")) {
 			const char *v = value(argc, argv, &i);
 			unsigned long p = number(v, 65535ul, "--loopback-bind-port value");

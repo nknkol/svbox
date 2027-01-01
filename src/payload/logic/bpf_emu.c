@@ -46,8 +46,8 @@ enum {
 #define SV_BPF_MAX_MAPS 128
 #define SV_BPF_MAX_FDS  256
 #define SV_BPF_PATH_MAX 256
-#define SV_BPF_MAX_KEY  128
-#define SV_BPF_MAX_VAL  256
+#define SV_BPF_MAX_KEY  256
+#define SV_BPF_MAX_VAL  4096
 #define SV_BPF_SLOT_CAP 256
 
 /* Standard Linux struct bpf_map_info prefix (matches kernel UAPI layout). */
@@ -101,6 +101,9 @@ struct bpf_map_slot {
     size_t   store_bytes;
     uint32_t slot_cap;
     uint32_t stride; /* 8-byte aligned: [uint8_t occupied, key..., val...] */
+    /* Backing memfd (stored as fd + 1 so 0 means unset) for BPF_MAP_TYPE_RINGBUF mmap(2). */
+    int32_t  ringbuf_memfd_p1;
+    size_t   ringbuf_size;
 };
 
 struct bpf_fd_entry {
@@ -623,6 +626,51 @@ int bpf_emu_syscall(long number, long a[6], long *result)
         }
         return 0;
     }
+#ifdef __NR_mmap
+    if (number == __NR_mmap && (int)a[4] >= 0 &&
+        __atomic_load_n(&g_bpf_fd_count, __ATOMIC_RELAXED) > 0) {
+        int fd = (int)a[4];
+        bpf_lock();
+        struct bpf_emu_state *s = g_state;
+        int idx = find_fd_map(s, fd);
+        if (idx >= 0 && !s->maps[idx].is_prog &&
+            s->maps[idx].type == SV_BPF_MAP_TYPE_RINGBUF) {
+            struct bpf_map_slot *m = &s->maps[idx];
+            size_t len = (size_t)a[1];
+            size_t off = (size_t)a[5];
+            size_t ringsz = m->max_entries ? (size_t)m->max_entries : 4096u;
+            size_t need = 8192u + ringsz * 2u;
+            if (len + off > need) need = len + off;
+            need = (need + 4095u) & ~4095u;
+            if (m->ringbuf_memfd_p1 <= 0) {
+                long mfd = raw_syscall(__NR_memfd_create, (long)"bpf-ringbuf",
+                                       1 /* MFD_CLOEXEC */, 0, 0, 0, 0);
+                if (mfd >= 0) {
+                    if (raw_syscall(__NR_ftruncate, mfd, (long)need, 0, 0, 0, 0) == 0) {
+                        m->ringbuf_memfd_p1 = (int32_t)mfd + 1;
+                        m->ringbuf_size = need;
+                    } else {
+                        raw_syscall(__NR_close, mfd, 0, 0, 0, 0, 0);
+                    }
+                }
+            } else if (need > m->ringbuf_size) {
+                int mfd = m->ringbuf_memfd_p1 - 1;
+                if (raw_syscall(__NR_ftruncate, mfd, (long)need, 0, 0, 0, 0) == 0) {
+                    m->ringbuf_size = need;
+                }
+            }
+            int mfd = m->ringbuf_memfd_p1 - 1;
+            bpf_unlock();
+            if (mfd < 0) {
+                *result = -ENOMEM;
+                return 1;
+            }
+            *result = raw_syscall(__NR_mmap, a[0], a[1], a[2], a[3], (long)mfd, a[5]);
+            return 1;
+        }
+        bpf_unlock();
+    }
+#endif
 
 #ifdef __NR_bpf
     if (number != __NR_bpf)

@@ -31,6 +31,10 @@
 #define VFD_NS_GID_MAP      2u
 #define VFD_NS_SETGROUPS    3u
 #define VFD_NS_GLOBAL_MNT   5u
+#define VFD_NS_LSM_ACCESS   6u
+#define VFD_NS_LSM_CONTEXT  7u
+#define VFD_NS_LSM_CREATE   8u
+#define VFD_NS_LSM_ATTR     9u
 
 /* Global flag read by entry.S (Stage 4B) and clone_notify. */
 extern int g_ns_pid_active;

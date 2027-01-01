@@ -59,7 +59,7 @@ static void slot_record_fda_from_br(struct vdev_open_slot *slot, const uint8_t *
         uint32_t br_asz = binder_bc_arg_size(br_cmd);
         if (pos + 4 + br_asz > br_len)
             break;
-        if ((br_cmd == SV_BR_TRANSACTION || br_cmd == SV_BR_REPLY) &&
+        if ((br_cmd == SV_BR_TRANSACTION || br_cmd == SV_BR_TRANSACTION_SEC_CTX || br_cmd == SV_BR_REPLY) &&
             br_asz >= sizeof(struct sv_binder_transaction_data)) {
             struct sv_binder_transaction_data txn;
             memcpy(&txn, br + pos + 4, sizeof(txn));

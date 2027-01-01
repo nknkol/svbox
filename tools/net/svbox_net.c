@@ -606,7 +606,7 @@ static void nl_broadcast_link(struct net_daemon *d, uint16_t msg_type, const str
     size_t len = nl_build_link_msg(msg, sizeof(msg), msg_type, 0, 0, 0, f);
     if (!len) return;
     for (int i = 0; i < NET_MAX_NLS; i++) {
-        if (d->nls[i].active && (d->nls[i].groups & NL_RTMGRP_LINK) && d->nls[i].fd >= 0)
+        if (d->nls[i].active && d->nls[i].proto == 0 && (d->nls[i].groups & NL_RTMGRP_LINK) && d->nls[i].fd >= 0)
             (void)send(d->nls[i].fd, msg, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 }
@@ -618,7 +618,7 @@ static void nl_broadcast_addr4(struct net_daemon *d, uint16_t msg_type, const st
     size_t len = nl_build_addr4_msg(msg, sizeof(msg), msg_type, 0, 0, 0, f);
     if (!len) return;
     for (int i = 0; i < NET_MAX_NLS; i++) {
-        if (d->nls[i].active && (d->nls[i].groups & NL_RTMGRP_IPV4_IFADDR) && d->nls[i].fd >= 0)
+        if (d->nls[i].active && d->nls[i].proto == 0 && (d->nls[i].groups & NL_RTMGRP_IPV4_IFADDR) && d->nls[i].fd >= 0)
             (void)send(d->nls[i].fd, msg, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 }
@@ -630,7 +630,7 @@ static void nl_broadcast_addr6(struct net_daemon *d, uint16_t msg_type, const st
     size_t len = nl_build_addr6_msg(msg, sizeof(msg), msg_type, 0, 0, 0, f);
     if (!len) return;
     for (int i = 0; i < NET_MAX_NLS; i++) {
-        if (d->nls[i].active && (d->nls[i].groups & NL_RTMGRP_IPV6_IFADDR) && d->nls[i].fd >= 0)
+        if (d->nls[i].active && d->nls[i].proto == 0 && (d->nls[i].groups & NL_RTMGRP_IPV6_IFADDR) && d->nls[i].fd >= 0)
             (void)send(d->nls[i].fd, msg, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 }
@@ -663,6 +663,14 @@ static void nl_handle_packet(struct net_daemon *d, struct nl_client *nc,
         const uint8_t *body = buf + off + sizeof(req);
         size_t blen = req.len - sizeof(req);
         uint32_t pid = req.pid ? req.pid : nc->pid;
+
+        if (nc->proto == 16u /* NETLINK_GENERIC */) {
+            /* No Generic Netlink kernel families are registered in userspace net stack;
+             * reply with standard NLMSG_ERROR(-ENOENT) so CTRL_CMD_GETFAMILY resolves cleanly. */
+            nl_send_ack(nc->fd, &req, pid, -ENOENT);
+            off += NL_ALIGN(req.len);
+            continue;
+        }
 
         if (req.type == NL_RTM_GETLINK) {
             uint8_t out[8192];
@@ -1424,6 +1432,7 @@ static void handle_ctl_client(struct net_daemon *d, int cfd)
         nc->active = 1;
         nc->nl_id = d->next_nl_id++;
         nc->pid = (uint32_t)hdr.arg0;
+        nc->proto = (uint32_t)hdr.arg1;
         nc->fd = sv[1];
         nc->tag.kind = EP_NL_SOCK;
         nc->tag.idx = slot;

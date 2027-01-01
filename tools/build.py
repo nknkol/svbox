@@ -55,5 +55,12 @@ subprocess.run(['clang', '-O2', '-Wall', '-Wextra',
                 str(repo / 'tools/net/tcp_stack.c'),
                 '-o', str(net_daemon)], check=True)
 manifest['net_daemon_sha256'] = hashlib.sha256(net_daemon.read_bytes()).hexdigest()
+# Generic userspace virtual Unix98 PTY daemon (tools/pty).
+pty_daemon = build / 'svbox-pty'
+subprocess.run(['clang', '-O2', '-Wall', '-Wextra',
+                '-I', str(repo / 'src/payload/include'),
+                str(repo / 'tools/pty/svbox_pty.c'),
+                '-o', str(pty_daemon)], check=True)
+manifest['pty_daemon_sha256'] = hashlib.sha256(pty_daemon.read_bytes()).hexdigest()
 (build / f'{name}.json').write_text(json.dumps(manifest, indent=2))
-print('Built', binary, 'and', net_daemon)
+print('Built', binary, ',', net_daemon, 'and', pty_daemon)

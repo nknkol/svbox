@@ -1224,7 +1224,7 @@ static void put_row(struct out *o, const struct row *r, int info)
     put(o, r->flags & MS_RDONLY_ ? " ro\n" : " rw\n");
 }
 
-#define ROWS (3 + CONFIG_MAX_BINDS + MOUNT_TABLE_MAX)
+#define ROWS (8 + CONFIG_MAX_BINDS + MOUNT_TABLE_MAX)
 struct render_scratch {
     struct mount_entry entries[MOUNT_TABLE_MAX];
     struct row rows[ROWS];
@@ -1315,26 +1315,38 @@ long mounts_render(int fd, int info)
     s->rows[rows++] = (struct row){"/", root, "overlay", "overlay", root_flags, 20, 1};
 
     int is_ctr = (cfg->mode == CONFIG_MODE_CONTAINER);
-    int have_dev = 0, have_sys = 0, want_dev = 0, want_sys = 0;
+    int have_dev = 0, have_sys = 0, have_selinux = 0, have_pts = 0, want_dev = 0, want_sys = 0;
     if (is_ctr) {
+        if (cfg->emulate_selinux_permissive) want_sys = 1;
+        if (cfg->pty_sock[0]) want_dev = 1;
         for (int i = 0; i < cfg->bind_count && i < CONFIG_MAX_BINDS; i++) {
             const char *g = cfg->binds[i].src;
             if (!strcmp(g, "/dev")) have_dev = 1;
             else if (!strncmp(g, "/dev/", 5)) want_dev = 1;
+            if (!strcmp(g, "/dev/pts")) have_pts = 1;
             if (!strcmp(g, "/sys")) have_sys = 1;
             else if (!strncmp(g, "/sys/", 5)) want_sys = 1;
+            if (!strcmp(g, "/sys/fs/selinux")) have_selinux = 1;
         }
         for (int i = 0; i < count; i++) {
             const char *g = s->entries[i].guest;
             if (!g[0]) continue;
             if (!strcmp(g, "/dev")) have_dev = 1;
+            if (!strcmp(g, "/dev/pts")) have_pts = 1;
             if (!strcmp(g, "/sys")) have_sys = 1;
+            if (!strcmp(g, "/sys/fs/selinux")) have_selinux = 1;
         }
         if (!have_dev && want_dev)
             s->rows[rows++] = (struct row){"/dev", root, "tmpfs", "tmpfs", MS_NOSUID_, 18, 20};
+        if (cfg->pty_sock[0] && !have_pts)
+            s->rows[rows++] = (struct row){"/dev/pts", root, "devpts", "devpts",
+                                           MS_NOSUID_ | MS_NOEXEC_, 16, have_dev ? 20 : 18};
         if (!have_sys && want_sys)
             s->rows[rows++] = (struct row){"/sys", root, "sysfs", "sysfs",
                                            MS_NOSUID_ | MS_NODEV_ | MS_NOEXEC_, 19, 20};
+        if (cfg->emulate_selinux_permissive && !have_selinux)
+            s->rows[rows++] = (struct row){"/sys/fs/selinux", root, "selinuxfs", "selinuxfs",
+                                           0, 17, 19};
     }
 
     /* Emit configured binds in ascending guest path-length order so parent
@@ -1813,8 +1825,14 @@ long owners_check_dac(const struct stat *st, unsigned mode)
     uint32_t cuid = fake_ids_fs(0);
     if (cuid == 0 || cuid < g_payload_config.dac_min_uid)
         return 0;
-    uint32_t fuid, fgid, fmode;
-    owners_lookup(st, &fuid, &fgid, &fmode);
+    struct owner_record rec;
+    int hit = find(st, &rec);
+    int mode_from_db = hit && (rec.flags & OWNER_MODE);
+    uint32_t fuid = (hit && (rec.flags & OWNER_IDS)) ? rec.uid
+                  : (fake_ids_host_owned(st->st_uid, 0) ? default_owner_id(0) : (uint32_t)st->st_uid);
+    uint32_t fgid = (hit && (rec.flags & OWNER_IDS)) ? rec.gid
+                  : (fake_ids_host_owned(st->st_gid, 1) ? default_owner_id(1) : (uint32_t)st->st_gid);
+    uint32_t fmode = mode_from_db ? rec.mode : (uint32_t)(st->st_mode & 07777u);
     if (fake_ids_capable(1 /* CAP_DAC_OVERRIDE */)) {
         if ((req & 1u) && (st->st_mode & S_IFMT_) != S_IFDIR_ && !(fmode & 0111u))
             return -EACCES;
@@ -1830,6 +1848,12 @@ long owners_check_dac(const struct stat *st, unsigned mode)
         perm = (fmode >> 3) & 7u;
     } else {
         perm = fmode & 7u;
+        /* Unrecorded host files/dirs whose host umask or mount masks 'other'
+         * bits (e.g. 0770/0750/0660) while keeping group bits non-zero:
+         * preserve read/exec visibility from owner bits while still strictly
+         * denying unprivileged W_OK and keeping owner-only 0700/0600 private. */
+        if (!mode_from_db && (fmode & 0070u) != 0u)
+            perm |= ((fmode >> 6) & 5u);
     }
     return ((req & ~perm) == 0) ? 0 : -EACCES;
 }

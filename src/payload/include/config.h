@@ -287,6 +287,8 @@ typedef struct payload_config {
     char net_peers[CONFIG_MAX_PATH];
     /* Generic userspace virtual network daemon socket (--net-sock PATH). */
     char net_sock[CONFIG_MAX_PATH];
+    /* Generic userspace virtual Unix98 PTY daemon socket (--pty-sock PATH). */
+    char pty_sock[CONFIG_MAX_PATH];
     /* --pass-fd (guarded build). */
     int32_t passed_count;
     struct passed_fd passed[CONFIG_MAX_PASSED_FDS];
@@ -417,6 +419,20 @@ typedef struct payload_config {
     /* --selinux-default-context CTX: optional default security.selinux xattr
      * returned by getxattr/lgetxattr/fgetxattr in container mode (empty = -ENODATA). */
     char     selinux_default_ctx[96];
+    /* --selinux-process-context CTX / --emulate-selinux-permissive: optional
+     * generic permissive selinuxfs (/sys/fs/selinux/*) & /proc/<pid>/attr/*
+     * emulation so unmodified libselinux clients operate cleanly in containers. */
+    char     selinux_proc_ctx[96];
+    uint8_t  emulate_selinux_permissive;
+    uint8_t  _selinux_pad[3];
+    /* --selinux-context-rule PREFIX=CTX: optional generic path-prefix security.selinux
+     * labeling rules evaluated (longest-prefix match) before selinux_default_ctx. */
+#define CONFIG_MAX_SELINUX_RULES 16
+    uint32_t selinux_rule_count;
+    struct {
+        char prefix[128];
+        char ctx[64];
+    } selinux_rules[CONFIG_MAX_SELINUX_RULES];
     /* Stage 4: parallel namespace isolation domain state (inherited via handoff). */
     struct svbox_ns_state ns;
     /* Global mount-table backing file (--mount-table PATH) so setns(/proc/1/ns/mnt)

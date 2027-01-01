@@ -132,6 +132,7 @@ struct sv_drm_version {
 
 #define SV_BR_ERROR                       0x80047200u
 #define SV_BR_OK                          0x00007201u
+#define SV_BR_TRANSACTION_SEC_CTX         0x80487202u
 #define SV_BR_TRANSACTION                 0x80407202u
 #define SV_BR_REPLY                       0x80407203u
 #define SV_BR_DEAD_REPLY                  0x00007205u
@@ -156,6 +157,7 @@ struct sv_drm_version {
 
 #define SV_TF_ONE_WAY                     0x01u
 #define SV_TF_ACCEPT_FDS                  0x10u
+#define SV_FLAT_BINDER_FLAG_TXN_SECURITY_CTX 0x1000u
 
 struct sv_binder_write_read {
     uint64_t write_size;
@@ -185,6 +187,11 @@ struct sv_binder_transaction_data {
         } ptr;
         uint8_t buf[8];
     } data;
+};
+
+struct sv_binder_transaction_data_secctx {
+    struct sv_binder_transaction_data transaction_data;
+    uint64_t secctx;
 };
 
 struct sv_binder_transaction_data_sg {

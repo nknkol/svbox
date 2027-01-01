@@ -2,6 +2,7 @@
 /* Virtualized procfs/sysfs/ro-map FD guest-path tracking table. */
 #include "vfs_procfs_internal.h"
 #include "ns_domain.h"
+#include "vpty.h"
 
 static long current_id(long number)
 {
@@ -154,6 +155,7 @@ void vfs_vfd_close(int fd)
     if (fd < 0)
         return;
     ns_net_on_close(fd);
+    vpty_on_close(fd);
     if (!__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
     vfd_lock();
@@ -176,6 +178,7 @@ void vfs_vfd_close(int fd)
 
 void vfs_vfd_close_range(unsigned first, unsigned last)
 {
+    vpty_on_close_range(first, last);
     if (first > last || !__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
     vfd_lock();
@@ -200,6 +203,7 @@ void vfs_vfd_dup(int oldfd, int newfd)
 {
     if (oldfd < 0 || newfd < 0 || oldfd == newfd)
         return;
+    vpty_on_dup(oldfd, newfd);
     if (!__atomic_load_n(&g_vfd_active, __ATOMIC_ACQUIRE))
         return;
     char copy[VFD_PATH_MAX];
@@ -315,7 +319,7 @@ uint8_t vfs_vfd_ksu_kind(int fd)
 /* ---- Cross-process shared PTY state table (restricted-sandbox compat) ----
  * Under strict app-sandbox LSM policies, allowxperm denies TIOCGPGRP, TIOCGSID,
  * TCSETSF, TCFLSH, TIOCOUTQ, ptm TIOCGWINSZ, and ptm FIONREAD with -EACCES,
- * and denies kworker->normal_hap signal delivery from n_tty isig() (Ctrl-C/Quit/Z)
+ * and denies kworker->sandbox signal delivery from n_tty isig() (Ctrl-C/Quit/Z)
  * even though caller-context kill() and TIOCSWINSZ succeed natively.
  * Share a lazy 4 KiB MAP_SHARED table under mount_scratch/glue_dir so all
  * container processes (master + slave + /dev/tty) share exact sid/fg_pgrp/winsize. */

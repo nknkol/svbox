@@ -2,6 +2,7 @@
 /* VFS syscall dispatch: path mutations, R5 ownership/mode emulation,
  * AF_UNIX/AF_INET socket address translation, and main vfs_dispatch(). */
 #include "vfs_bridge_internal.h"
+#include "vpty.h"
 #include "ns_domain.h"
 #include "platform.h"
 #include "vdev.h"
@@ -1786,8 +1787,25 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         if ((number == __NR_getxattr || number == __NR_lgetxattr) &&
             g_payload_config.mode == CONFIG_MODE_CONTAINER && a[1] &&
             !strcmp((const char *)a[1], "security.selinux")) {
-            if (g_payload_config.selinux_default_ctx[0]) {
-                size_t need = strlen(g_payload_config.selinux_default_ctx) + 1;
+            const char *ctx = NULL;
+            size_t best_len = 0;
+            uint32_t rc = g_payload_config.selinux_rule_count;
+            if (rc > CONFIG_MAX_SELINUX_RULES) rc = CONFIG_MAX_SELINUX_RULES;
+            for (uint32_t i = 0; i < rc; i++) {
+                const char *pfx = g_payload_config.selinux_rules[i].prefix;
+                size_t plen = strlen(pfx);
+                if (plen == 0 || plen < best_len) continue;
+                if (!strncmp(b->guest, pfx, plen) &&
+                    (b->guest[plen] == '\0' || b->guest[plen] == '/' ||
+                     (plen == 1 && pfx[0] == '/'))) {
+                    best_len = plen;
+                    ctx = g_payload_config.selinux_rules[i].ctx;
+                }
+            }
+            if (!ctx && g_payload_config.selinux_default_ctx[0])
+                ctx = g_payload_config.selinux_default_ctx;
+            if (ctx) {
+                size_t need = strlen(ctx) + 1;
                 size_t cap = (size_t)a[3];
                 if (cap == 0)
                     return (long)need;
@@ -1795,7 +1813,7 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
                     return -ERANGE;
                 if (!a[2])
                     return -EFAULT;
-                memcpy((void *)a[2], g_payload_config.selinux_default_ctx, need);
+                memcpy((void *)a[2], ctx, need);
                 return (long)need;
             }
             return -ENODATA;
@@ -1921,8 +1939,19 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
     }
     if (number == __NR_statfs || number == __NR_truncate) {
         if (!a[0]) return -EFAULT;
+        if (number == __NR_statfs && vpty_enabled() &&
+            ((const char *)a[0])[0] == '/' && vpty_match_path((const char *)a[0]))
+            return vpty_path_call(number, (const char *)a[0], a);
+        if (number == __NR_statfs && g_payload_config.emulate_selinux_permissive &&
+            a[1] && path_under_prefix((const char *)a[0], "/sys/fs/selinux"))
+            return vfs_pty_dev_statfs_fallback(0xf97cff8cULL /* SELINUX_MAGIC */, (void *)a[1]);
         ret = vfs_resolve(b, AT_FDCWD, (const char *)a[0], true);
         if (ret < 0) return ret;
+        if (number == __NR_statfs && vpty_enabled() && vpty_match_path(b->guest))
+            return vpty_path_call(number, b->guest, a);
+        if (number == __NR_statfs && g_payload_config.emulate_selinux_permissive &&
+            a[1] && path_under_prefix(b->guest, "/sys/fs/selinux"))
+            return vfs_pty_dev_statfs_fallback(0xf97cff8cULL /* SELINUX_MAGIC */, (void *)a[1]);
         if (number == __NR_truncate && owners_dac_active() && !dac_skip_path(b, b->guest)) {
             struct stat tst;
             if (host_stat(b->host, true, &tst) == 0) {
@@ -1953,6 +1982,9 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             return raw_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
         if (!a[1]) return -EFAULT;
         const char *path = (const char *)a[1];
+        if (number == __NR_fchownat && vpty_enabled() &&
+            path[0] == '/' && vpty_match_path(path))
+            return vpty_path_call(number, path, a);
         if (number == __NR_fchownat && owners_enabled()) {
             struct stat st;
             if (!*path && (flags & AT_EMPTY_PATH)) {
@@ -1963,6 +1995,8 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
                 if (ret == -EXDEV)
                     ret = resolve_detached_dirfd(b, (int)a[0], path, !(flags & AT_SYMLINK_NOFOLLOW), true);
                 if (ret < 0) return ret;
+                if (vpty_enabled() && vpty_match_path(b->guest))
+                    return vpty_path_call(number, b->guest, a);
                 ret = host_stat(b->host, !(flags & AT_SYMLINK_NOFOLLOW), &st);
             }
             long orc = ret < 0 ? ret : owners_chown(&st, (int)a[2], (int)a[3]);
@@ -1996,10 +2030,15 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         return mutate(b, number, a);
     if (number == __NR_fchmodat && owners_enabled()) {
         if (!a[1]) return -EFAULT;
+        if (vpty_enabled() && ((const char *)a[1])[0] == '/' &&
+            vpty_match_path((const char *)a[1]))
+            return vpty_path_call(number, (const char *)a[1], a);
         ret = vfs_resolve(b, (int)a[0], (const char *)a[1], true);
         if (ret == -EXDEV)
             ret = resolve_detached_dirfd(b, (int)a[0], (const char *)a[1], true, true);
         if (ret < 0) return ret;
+        if (vpty_enabled() && vpty_match_path(b->guest))
+            return vpty_path_call(number, b->guest, a);
         struct stat st;
         ret = host_stat(b->host, true, &st);
         if (ret < 0) return ret;
@@ -2136,6 +2175,10 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
             return vdev_path_call(number, a, vd);
         }
     }
+    if (vpty_enabled() && path[0] == '/' && vpty_match_path(path)) {
+        b->defer_final = false;
+        return vpty_path_call(number, path, a);
+    }
     if (mounts_enabled() && path[0] == '/') {
         int dev = vfs_loop_device(path);
         if (dev != -1) {
@@ -2223,6 +2266,14 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         if (nsrc != -ENOENT) {
             b->defer_final = false;
             return nsrc;
+        }
+    }
+    if (g_payload_config.emulate_selinux_permissive && path[0] == '/' &&
+        path_under_prefix(path, "/sys/fs/selinux")) {
+        long lrc = vfs_lsm_selinuxfs_call(path, number, a);
+        if (lrc != -ENOENT) {
+            b->defer_final = false;
+            return lrc;
         }
     }
     if (number == __NR_readlinkat && path[0] == '/' && !strncmp(path, "/proc/", 6)) {
@@ -2397,6 +2448,8 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         int vd = vdev_match_path(b->guest);
         if (vd != -1) return vdev_path_call(number, a, vd);
     }
+    if (vpty_enabled() && vpty_match_path(b->guest))
+        return vpty_path_call(number, b->guest, a);
     if (mounts_enabled()) {
         int device = vfs_loop_device(b->guest);
         if (device != -1) return vfs_loop_path_call(number, a, device);
@@ -2406,7 +2459,16 @@ long vfs_dispatch(Bridge *b, long number, long a[6], struct vfs_open_origin *ori
         if (vfs_proc_map_files_guard(b, number, a, &mfrc))
             return mfrc;
     }
+    if (g_payload_config.emulate_selinux_permissive && b->guest[0] == '/' &&
+        path_under_prefix(b->guest, "/sys/fs/selinux")) {
+        long lrc = vfs_lsm_selinuxfs_call(b->guest, number, a);
+        if (lrc != -ENOENT) return lrc;
+    }
     if (number == __NR_openat && b->guest[0] == '/' && !strncmp(b->guest, "/proc/", 6)) {
+        if (g_payload_config.emulate_selinux_permissive) {
+            long arc = vfs_proc_attr(b, (int)a[2]);
+            if (arc != -ENOENT) return arc;
+        }
         uint8_t nsk = 0;
         if (ns_domain_match_proc_file(b->guest, &nsk)) {
             long vfd = ns_domain_proc_open(b->guest, (int)a[2], &nsk);

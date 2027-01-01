@@ -32,6 +32,7 @@ extern long raw_syscall(long number, long a1, long a2, long a3, long a4, long a5
 #define AF_INET6_         10
 #define AF_NETLINK_       16
 #define NETLINK_ROUTE_    0
+#define NETLINK_GENERIC_  16
 #define SOCK_STREAM_      1
 #define SOCK_DGRAM_       2
 #define SOCK_NONBLOCK_    00004000
@@ -991,13 +992,14 @@ int net_stack_pre_syscall(long number, long a[6], long *out)
     if (!net_stack_enabled())
         return 0;
 
-    /* 1. Virtual AF_NETLINK / NETLINK_ROUTE socket creation. */
-    if (number == __NR_socket && a[0] == AF_NETLINK_ && a[2] == NETLINK_ROUTE_) {
+    /* 1. Virtual AF_NETLINK / NETLINK_ROUTE & NETLINK_GENERIC socket creation. */
+    if (number == __NR_socket && a[0] == AF_NETLINK_ &&
+        (a[2] == NETLINK_ROUTE_ || a[2] == NETLINK_GENERIC_)) {
         struct vdev_hdr rep;
         int nfd = -1;
         uint32_t my_pid = (uint32_t)raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
         long rc = ns_rpc(NET_OP_OPEN_NETLINK, 0, (uint64_t)my_pid,
-                         0, NULL, 0, NULL, 0, NULL, &rep, &nfd);
+                         (uint64_t)a[2], NULL, 0, NULL, 0, NULL, &rep, &nfd);
         if (rc < 0 || nfd < 0) {
             if (nfd >= 0) raw_syscall(__NR_close, nfd, 0, 0, 0, 0, 0);
             return 0; /* Fall back to host kernel if daemon unavailable. */

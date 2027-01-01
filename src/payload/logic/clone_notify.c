@@ -58,6 +58,7 @@ __attribute__((weak)) void lazy_exec_post_fork(void)
 __attribute__((weak)) void vfs_cache_post_fork(void) {}
 __attribute__((weak)) void hook_runtime_post_fork(void) {}
 __attribute__((weak)) void vdev_core_post_fork(void) {}
+__attribute__((weak)) void vpty_post_fork(void) {}
 __attribute__((weak)) void dispatch_post_fork(void) {}
 __attribute__((weak)) void platform_post_fork(void) {}
 __attribute__((weak)) void vfs_bridge_post_fork(void) {}
@@ -74,6 +75,7 @@ void clone_reset_child_locks(void)
     vfs_cache_post_fork();
     hook_runtime_post_fork();
     vdev_core_post_fork();
+    vpty_post_fork();
     dispatch_post_fork();
     platform_post_fork();
     vfs_bridge_post_fork();

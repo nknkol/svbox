@@ -53,6 +53,7 @@ struct nl_client {
     uint32_t nl_id;
     uint32_t pid;
     uint32_t groups;
+    uint32_t proto;       /* 0 = NETLINK_ROUTE, 16 = NETLINK_GENERIC */
     int      fd;          /* host end of SOCK_SEQPACKET pair */
     struct ep_tag tag;
 };
